@@ -1,0 +1,444 @@
+// E2E テスト
+//
+// ローカルにモック IMAP サーバー(hoodiecrow)とモック SMTP サーバーを立て、
+// アプリ本体を起動し、Playwright(Chromium)で実際の UI を操作して検証する。
+//
+//   node test/e2e.js
+//
+// 検証内容:
+//   1. Thunderbird プロファイルの自動検出 → アカウント+アドレス帳のインポート
+//   2. パスワード入力 → IMAP 接続 → 受信トレイの表示
+//   3. メッセージを開く → 本文表示 & 既読フラグがサーバーに同期される
+//   4. 返信・新規作成 → SMTP 送信 & アドレス帳からの補完
+//   5. アドレス帳タブ: 一覧・検索・追加・削除
+//   6. 未読に戻す / メッセージ削除
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const hoodiecrow = require('hoodiecrow-imap');
+const { SMTPServer } = require('smtp-server');
+const { ImapFlow } = require('imapflow');
+const initSqlJs = require('sql.js');
+const { chromium } = require('playwright-core');
+
+const APP_PORT = 3999;
+const IMAP_PORT = 3143;
+const SMTP_PORT = 3025;
+const USER = 'testuser@example.com';
+const PASS = 'testpass';
+const ROOT = path.join(__dirname, '..');
+const SHOT_DIR = process.env.SHOT_DIR || path.join(os.tmpdir(), 'mailapp-e2e');
+
+let failures = 0;
+let checks = 0;
+function assert(cond, label) {
+  checks++;
+  if (cond) {
+    console.log(`  ✅ ${label}`);
+  } else {
+    failures++;
+    console.log(`  ❌ ${label}`);
+  }
+}
+
+function chromiumExecutable() {
+  const direct = '/opt/pw-browsers/chromium';
+  if (fs.existsSync(direct)) return direct;
+  return undefined; // playwright-core のデフォルト解決に任せる
+}
+
+// ---- 偽の Thunderbird プロファイルを作る ----
+
+async function makeThunderbirdProfile(homeDir) {
+  const profileDir = path.join(homeDir, '.thunderbird', 'abc123.default-release');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, '.thunderbird', 'profiles.ini'),
+    [
+      '[Profile0]',
+      'Name=default-release',
+      'IsRelative=1',
+      'Path=abc123.default-release',
+      'Default=1',
+      '',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(profileDir, 'prefs.js'),
+    [
+      'user_pref("mail.accountmanager.accounts", "account1,account2");',
+      '// IMAP アカウント',
+      'user_pref("mail.account.account1.server", "server1");',
+      'user_pref("mail.account.account1.identities", "id1");',
+      'user_pref("mail.identity.id1.useremail", "testuser@example.com");',
+      'user_pref("mail.identity.id1.fullName", "テスト 太郎");',
+      'user_pref("mail.identity.id1.smtpServer", "smtp1");',
+      'user_pref("mail.server.server1.type", "imap");',
+      'user_pref("mail.server.server1.hostname", "127.0.0.1");',
+      `user_pref("mail.server.server1.port", ${IMAP_PORT});`,
+      'user_pref("mail.server.server1.socketType", 0);',
+      'user_pref("mail.server.server1.userName", "testuser@example.com");',
+      'user_pref("mail.smtpserver.smtp1.hostname", "127.0.0.1");',
+      `user_pref("mail.smtpserver.smtp1.port", ${SMTP_PORT});`,
+      'user_pref("mail.smtpserver.smtp1.try_ssl", 0);',
+      'user_pref("mail.smtpserver.smtp1.username", "testuser@example.com");',
+      '// POP3 アカウント(スキップされるべき)',
+      'user_pref("mail.account.account2.server", "server2");',
+      'user_pref("mail.server.server2.type", "pop3");',
+      'user_pref("mail.server.server2.hostname", "pop.example.com");',
+      '',
+    ].join('\n')
+  );
+
+  // abook.sqlite (TB78 形式 + TB102 の vCard 形式を混在させる)
+  const SQL = await initSqlJs({
+    locateFile: (f) => path.join(ROOT, 'node_modules/sql.js/dist', f),
+  });
+  const db = new SQL.Database();
+  db.run('CREATE TABLE properties (card TEXT, name TEXT, value TEXT)');
+  const ins = 'INSERT INTO properties VALUES (?, ?, ?)';
+  db.run(ins, ['c1', 'DisplayName', '佐藤 花子']);
+  db.run(ins, ['c1', 'PrimaryEmail', 'hanako@example.jp']);
+  db.run(ins, ['c2', 'FirstName', 'Bob']);
+  db.run(ins, ['c2', 'LastName', 'Smith']);
+  db.run(ins, ['c2', 'PrimaryEmail', 'bob@example.com']);
+  db.run(ins, [
+    'c3',
+    '_vCard',
+    'BEGIN:VCARD\r\nVERSION:4.0\r\nFN:鈴木 一郎\r\nEMAIL;PREF=1:ichiro@example.jp\r\nEND:VCARD',
+  ]);
+  fs.writeFileSync(path.join(profileDir, 'abook.sqlite'), Buffer.from(db.export()));
+  db.close();
+  return profileDir;
+}
+
+// ---- モックサーバー ----
+
+function startImap() {
+  const server = hoodiecrow({
+    plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE'],
+    storage: {
+      INBOX: {
+        messages: [
+          {
+            raw:
+              'From: alice@example.com\r\nTo: testuser@example.com\r\n' +
+              'Subject: Meeting notes\r\nDate: Mon, 13 Jul 2026 10:00:00 +0900\r\n\r\n' +
+              'Here are the meeting notes.',
+            flags: ['\\Seen'],
+          },
+          {
+            // hoodiecrow はマルチバイトの生データを扱えないため、
+            // 実メールでも一般的な base64 エンコード(ASCIIのみ)で格納する
+            raw:
+              'From: =?UTF-8?B?5L2Q6Jek?= <sato@example.jp>\r\nTo: testuser@example.com\r\n' +
+              'Subject: =?UTF-8?B?44GU56K66KqN44GK6aGY44GE44GX44G+44GZ?=\r\n' +
+              'Date: Tue, 14 Jul 2026 11:30:00 +0900\r\n' +
+              'Content-Type: text/plain; charset=utf-8\r\n' +
+              'Content-Transfer-Encoding: base64\r\n\r\n' +
+              Buffer.from('お世話になります。添付の件、ご確認ください。', 'utf8').toString('base64'),
+          },
+          {
+            raw:
+              'From: newsletter@example.org\r\nTo: testuser@example.com\r\n' +
+              'Subject: Weekly digest\r\nDate: Wed, 15 Jul 2026 09:00:00 +0900\r\n' +
+              'Content-Type: text/html; charset=utf-8\r\n\r\n' +
+              '<html><body><h1>Digest</h1><p>HTML mail body</p></body></html>',
+          },
+        ],
+      },
+      '': {
+        separator: '/',
+        folders: {
+          Sent: { 'special-use': '\\Sent' },
+          Trash: { 'special-use': '\\Trash' },
+        },
+      },
+    },
+    users: { [USER]: { password: PASS } },
+  });
+  return new Promise((resolve) =>
+    server.listen(IMAP_PORT, '127.0.0.1', () => resolve(server))
+  );
+}
+
+function startSmtp(received) {
+  const server = new SMTPServer({
+    secure: false,
+    disabledCommands: ['STARTTLS'],
+    allowInsecureAuth: true,
+    onAuth(auth, session, cb) {
+      if (auth.username === USER && auth.password === PASS) {
+        return cb(null, { user: auth.username });
+      }
+      cb(new Error('auth failed'));
+    },
+    onData(stream, session, cb) {
+      const chunks = [];
+      stream.on('data', (c) => chunks.push(c));
+      stream.on('end', () => {
+        received.push({
+          to: session.envelope.rcptTo.map((r) => r.address),
+          raw: Buffer.concat(chunks).toString('utf8'),
+        });
+        cb();
+      });
+    },
+  });
+  return new Promise((resolve) =>
+    server.listen(SMTP_PORT, '127.0.0.1', () => resolve(server))
+  );
+}
+
+function startApp(env) {
+  const proc = spawn('node', [path.join(ROOT, 'server.js')], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr.on('data', (d) => process.stderr.write(`[app] ${d}`));
+  return new Promise((resolve, reject) => {
+    proc.stdout.on('data', (d) => {
+      if (String(d).includes('起動しました')) resolve(proc);
+    });
+    proc.on('exit', (code) => reject(new Error(`app exited: ${code}`)));
+    setTimeout(() => reject(new Error('app start timeout')), 10000);
+  });
+}
+
+// IMAP に直接接続して状態を検証するヘルパー(=「別のPC」から見た状態)
+async function imapCheck(fn) {
+  const client = new ImapFlow({
+    host: '127.0.0.1',
+    port: IMAP_PORT,
+    secure: false,
+    auth: { user: USER, pass: PASS },
+    logger: false,
+  });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+// ---- メイン ----
+
+(async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mailapp-e2e-'));
+  const homeDir = path.join(tmp, 'home');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(SHOT_DIR, { recursive: true });
+
+  console.log('== 準備: モックサーバーと偽 Thunderbird プロファイル ==');
+  await makeThunderbirdProfile(homeDir);
+  const imapServer = await startImap();
+  const smtpReceived = [];
+  const smtpServer = await startSmtp(smtpReceived);
+  const appProc = await startApp({
+    PORT: String(APP_PORT),
+    DATA_DIR: dataDir,
+    HOME: homeDir,
+  });
+
+  const browser = await chromium.launch({
+    executablePath: chromiumExecutable(),
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.on('dialog', (d) => d.accept()); // confirm() は常に OK
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+
+  try {
+    console.log('== 1. 初回起動 → インポートダイアログ ==');
+    await page.goto(`http://localhost:${APP_PORT}/`);
+    await page.waitForSelector('#import-dialog[open]', { timeout: 5000 });
+    assert(true, '未設定時にインポートダイアログが自動で開く');
+
+    console.log('== 2. Thunderbird プロファイルの検出とインポート ==');
+    await page.click('#detect-btn');
+    await page.waitForSelector('#profiles-result .profile', { timeout: 10000 });
+    const summary = await page.textContent('#profiles-result .profile .summary');
+    assert(summary.includes(USER), `検出結果にアカウント (${USER}) が表示される`);
+    assert(summary.includes('連絡先: 3 件'), `検出結果に連絡先 3 件が表示される (実際: ${summary.trim()})`);
+
+    await page.click('#profiles-result .profile button.primary');
+    await page.waitForSelector('#import-result.ok', { timeout: 10000 });
+    const importText = await page.textContent('#import-result');
+    assert(importText.includes('アカウント 1 件'), 'IMAP アカウント 1 件がインポートされる');
+    assert(importText.includes('連絡先 3 件'), `連絡先 3 件(重複除去後)がインポートされる (実際: ${importText.trim()})`);
+    assert(importText.includes('POP3'), 'POP3 アカウントのスキップが通知される');
+
+    console.log('== 3. パスワード入力 → 接続 ==');
+    await page.waitForSelector('#password-dialog[open]', { timeout: 5000 });
+    assert(true, 'インポート後にパスワード入力ダイアログが開く');
+    await page.fill('#password-input', PASS);
+    await page.click('#password-form button.primary');
+    await page.waitForSelector('#folder-pane .folder.active', { timeout: 10000 });
+    const folders = await page.textContent('#folder-pane');
+    assert(folders.includes('受信トレイ'), 'フォルダペインに受信トレイが表示される');
+    assert(folders.includes('送信済み'), '送信済みフォルダが日本語名で表示される');
+    assert(folders.includes('テスト 太郎'), 'アカウント表示名が prefs.js から取り込まれる');
+
+    console.log('== 4. 受信トレイの一覧 ==');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const rows = await page.$$('#list-items tr[data-uid]');
+    assert(rows.length === 3, `メッセージが 3 件表示される (実際: ${rows.length})`);
+    const unread = await page.$$('#list-items tr.unread');
+    assert(unread.length === 2, `未読が 2 件 (実際: ${unread.length})`);
+    const listText = await page.textContent('#list-items');
+    assert(listText.includes('ご確認お願いします'), '日本語件名(MIMEエンコード)がデコードされる');
+    await page.screenshot({ path: path.join(SHOT_DIR, '1-inbox.png') });
+
+    console.log('== 5. メッセージを開く → 既読がサーバーに同期 ==');
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const previewText = await page.textContent('#preview-pane');
+    assert(previewText.includes('お世話になります'), '本文が表示される');
+    const seenOnServer = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        let count = 0;
+        for await (const msg of client.fetch('1:*', { flags: true })) {
+          if (msg.flags.has('\\Seen')) count++;
+        }
+        return count;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(seenOnServer === 2, `既読フラグが IMAP サーバーに反映される(=他のPCに同期) (実際: ${seenOnServer})`);
+    await page.screenshot({ path: path.join(SHOT_DIR, '2-preview.png') });
+
+    console.log('== 6. HTML メールの表示 ==');
+    await page.click('#list-items tr[data-uid] >> nth=0'); // 最新 = HTML メール
+    await page.waitForSelector('#preview-pane iframe', { timeout: 10000 });
+    const frame = await (await page.$('#preview-pane iframe')).contentFrame();
+    const h1 = await frame.textContent('h1');
+    assert(h1 === 'Digest', 'HTML メールが sandbox iframe で描画される');
+
+    console.log('== 7. 返信 → SMTP 送信 → 送信済みへ保存 ==');
+    await page.click('#reply-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    const replyTo = await page.inputValue('#compose-to');
+    const replySubject = await page.inputValue('#compose-subject');
+    assert(replyTo === 'newsletter@example.org', `返信の宛先が自動入力される (実際: ${replyTo})`);
+    assert(replySubject.startsWith('Re:'), `件名に Re: が付く (実際: ${replySubject})`);
+    await page.fill('#compose-text', '返信本文です。\nよろしくお願いします。');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), { timeout: 10000 });
+    await page.waitForTimeout(500);
+    assert(smtpReceived.length === 1, 'SMTP サーバーがメールを受信する');
+    assert(
+      smtpReceived[0]?.to.includes('newsletter@example.org'),
+      '宛先が正しい'
+    );
+    const { simpleParser } = require('mailparser');
+    const sentParsed = await simpleParser(smtpReceived[0]?.raw || '');
+    assert(
+      (sentParsed.text || '').includes('返信本文です'),
+      `本文(日本語)が送信される (実際: ${(sentParsed.text || '').slice(0, 30)})`
+    );
+    const sentCount = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('Sent');
+      try {
+        return client.mailbox.exists;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(sentCount === 1, `送信済みフォルダに保存される(=他のPCからも見える) (実際: ${sentCount})`);
+
+    console.log('== 8. アドレス帳 ==');
+    await page.click('.tab[data-view="abook"]');
+    await page.waitForSelector('#abook-view:not([hidden])');
+    let contactRows = await page.$$('#contact-items tr');
+    assert(contactRows.length === 3, `インポートした連絡先 3 件が表示される (実際: ${contactRows.length})`);
+    const contactsText = await page.textContent('#contact-items');
+    assert(contactsText.includes('佐藤 花子'), 'DisplayName 形式の連絡先が表示される');
+    assert(contactsText.includes('Bob Smith'), 'FirstName+LastName 形式の連絡先が表示される');
+    assert(contactsText.includes('鈴木 一郎'), 'vCard 形式 (TB102+) の連絡先が表示される');
+
+    await page.fill('#contact-search', '佐藤');
+    contactRows = await page.$$('#contact-items tr');
+    assert(contactRows.length === 1, '検索で絞り込める');
+    await page.fill('#contact-search', '');
+
+    await page.click('#new-contact-btn');
+    await page.fill('#contact-name', '新規 追加');
+    await page.fill('#contact-email', 'new@example.com');
+    await page.click('#contact-form button.primary');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#contact-items tr').length === 4,
+      { timeout: 5000 }
+    );
+    assert(true, '連絡先を手動追加できる');
+    await page.screenshot({ path: path.join(SHOT_DIR, '3-abook.png') });
+
+    console.log('== 9. アドレス帳からメール作成(補完) ==');
+    await page.click('#contact-items tr >> nth=0 >> button[title="メールを作成"]');
+    await page.waitForSelector('#compose-dialog[open]');
+    const composeTo = await page.inputValue('#compose-to');
+    assert(composeTo.includes('@'), `連絡先の ✉️ から宛先が入る (実際: ${composeTo})`);
+    const datalistCount = await page.$$eval('#contacts-datalist option', (o) => o.length);
+    assert(datalistCount === 4, `宛先補完リストに全連絡先が入る (実際: ${datalistCount})`);
+    await page.click('#compose-dialog .cancel');
+
+    console.log('== 10. 未読に戻す / 削除 ==');
+    await page.click('.tab[data-view="mail"]');
+    await page.click('#list-items tr[data-uid] >> nth=1');
+    await page.waitForSelector('#unread-btn');
+    await page.click('#unread-btn');
+    // API 完了後に行へ .unread が付くのを待つ
+    await page.waitForSelector('#list-items tr.unread', { timeout: 10000 });
+    const unreadOnServer = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        let count = 0;
+        for await (const msg of client.fetch('1:*', { flags: true })) {
+          if (!msg.flags.has('\\Seen')) count++;
+        }
+        return count;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(unreadOnServer >= 1, '未読フラグがサーバーに反映される');
+
+    await page.click('#list-items tr[data-uid] >> nth=2');
+    await page.waitForSelector('#delete-btn');
+    await page.click('#delete-btn');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 2,
+      { timeout: 10000 }
+    );
+    const totalOnServer = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        return client.mailbox.exists;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(totalOnServer === 2, `削除がサーバーに反映される (実際: ${totalOnServer})`);
+
+    assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
+  } catch (err) {
+    failures++;
+    console.error(`  ❌ 例外: ${err.message}`);
+    await page.screenshot({ path: path.join(SHOT_DIR, 'error.png') }).catch(() => {});
+  } finally {
+    await browser.close().catch(() => {});
+    appProc.kill();
+    imapServer.close();
+    smtpServer.close();
+  }
+
+  console.log(`\n結果: ${checks - failures}/${checks} 成功, 失敗 ${failures}`);
+  console.log(`スクリーンショット: ${SHOT_DIR}`);
+  process.exit(failures ? 1 : 0);
+})();

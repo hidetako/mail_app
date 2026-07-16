@@ -6,88 +6,227 @@
   <title>シンプル同期メール</title>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
-  <header>
-    <h1>📮 シンプル同期メール</h1>
-    <div class="header-actions">
-      <button id="compose-btn">✏️ 新規作成</button>
-      <button id="refresh-btn">🔄 更新</button>
-      <button id="settings-btn">⚙️ 設定</button>
-    </div>
-  </header>
+<body data-view="mail">
+  <!-- タブバー(Thunderbird風) -->
+  <div id="tabbar">
+    <div class="tab active" data-view="mail">📥 メール</div>
+    <div class="tab" data-view="abook">📇 アドレス帳</div>
+  </div>
 
-  <main>
-    <nav id="mailboxes"></nav>
-    <section id="message-list">
-      <div id="list-items"></div>
-      <div id="pager">
-        <button id="prev-page">← 前へ</button>
-        <span id="page-info"></span>
-        <button id="next-page">次へ →</button>
-      </div>
-    </section>
-    <section id="message-view">
-      <div class="placeholder">メールを選択してください</div>
+  <!-- ツールバー -->
+  <div id="toolbar">
+    <button id="refresh-btn" class="tool mail-only" title="新着メッセージを受信">
+      <span class="icon">🔄</span>受信
+    </button>
+    <button id="compose-btn" class="tool accent" title="新しいメッセージを作成">
+      <span class="icon">✏️</span>メッセージ作成
+    </button>
+    <button id="new-contact-btn" class="tool abook-only">
+      <span class="icon">👤</span>新しい連絡先
+    </button>
+    <input type="search" id="contact-search" class="abook-only" placeholder="連絡先を検索…">
+    <div class="spacer"></div>
+    <button id="import-btn" class="tool" title="Thunderbirdからアカウントとアドレス帳を取り込む">
+      <span class="icon">📦</span>インポート
+    </button>
+    <button id="settings-btn" class="tool" title="アカウント設定">
+      <span class="icon">⚙️</span>アカウント設定
+    </button>
+  </div>
+
+  <!-- メールビュー(3ペイン) -->
+  <main id="mail-view">
+    <aside id="folder-pane"></aside>
+    <div id="mail-right">
+      <section id="list-pane">
+        <div id="list-scroll">
+        <table id="message-table">
+          <thead>
+            <tr>
+              <th class="col-dot" title="未読">●</th>
+              <th class="col-subject">件名</th>
+              <th class="col-corr">通信相手</th>
+              <th class="col-date">日付</th>
+            </tr>
+          </thead>
+          <tbody id="list-items"></tbody>
+        </table>
+        </div>
+        <div id="pager">
+          <button id="prev-page">←</button>
+          <span id="page-info"></span>
+          <button id="next-page">→</button>
+        </div>
+      </section>
+      <section id="preview-pane">
+        <div class="placeholder">メッセージを選択してください</div>
+      </section>
+    </div>
+  </main>
+
+  <!-- アドレス帳ビュー -->
+  <main id="abook-view" hidden>
+    <aside id="abook-side">
+      <div class="box active">📇 すべての連絡先</div>
+    </aside>
+    <section id="abook-main">
+      <table id="contacts-table">
+        <thead>
+          <tr><th>名前</th><th>メールアドレス</th><th class="col-actions"></th></tr>
+        </thead>
+        <tbody id="contact-items"></tbody>
+      </table>
     </section>
   </main>
 
-  <!-- 設定ダイアログ -->
+  <!-- ステータスバー -->
+  <div id="statusbar"><span id="status">準備完了</span></div>
+
+  <!-- アカウント設定ダイアログ -->
   <dialog id="settings-dialog">
-    <form id="settings-form" method="dialog">
-      <h2>アカウント設定</h2>
-      <p class="hint">
-        同じ設定を各PCに入れるだけで、既読・送信・削除がすべてのPCで同期されます。<br>
-        Gmail の場合は「アプリパスワード」を使用してください。
-      </p>
-      <label>メールアドレス
-        <input type="email" id="cfg-user" required placeholder="you@gmail.com">
-      </label>
+    <h2>⚙️ アカウント設定</h2>
+    <div id="account-list"></div>
+    <form id="settings-form">
+      <input type="hidden" id="cfg-id">
+      <div class="row">
+        <label>表示名
+          <input type="text" id="cfg-name" placeholder="山田 太郎">
+        </label>
+        <label>メールアドレス
+          <input type="email" id="cfg-user" required placeholder="you@gmail.com">
+        </label>
+      </div>
       <label>パスワード(アプリパスワード)
-        <input type="password" id="cfg-pass" required>
+        <input type="password" id="cfg-pass" placeholder="編集時は空欄で現在の値を維持">
       </label>
       <div class="row">
         <label>IMAPホスト
           <input type="text" id="cfg-imap-host" required placeholder="imap.gmail.com">
         </label>
-        <label>ポート
+        <label class="narrow">ポート
           <input type="number" id="cfg-imap-port" value="993">
+        </label>
+        <label class="narrow">接続の保護
+          <select id="cfg-imap-sec">
+            <option value="ssl">SSL/TLS</option>
+            <option value="plain">STARTTLS/なし</option>
+          </select>
         </label>
       </div>
       <div class="row">
         <label>SMTPホスト
           <input type="text" id="cfg-smtp-host" required placeholder="smtp.gmail.com">
         </label>
-        <label>ポート
+        <label class="narrow">ポート
           <input type="number" id="cfg-smtp-port" value="465">
         </label>
+        <label class="narrow">接続の保護
+          <select id="cfg-smtp-sec">
+            <option value="ssl">SSL/TLS</option>
+            <option value="plain">STARTTLS/なし</option>
+          </select>
+        </label>
       </div>
+      <p class="hint">
+        同じアカウントを各PCに設定するだけで、既読・送信・削除が全PCで同期されます。
+        Gmail は<a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>を使用してください。
+      </p>
       <div class="dialog-actions">
-        <button type="button" class="cancel">キャンセル</button>
+        <button type="button" id="account-delete-btn" class="danger" hidden>削除</button>
+        <div class="spacer"></div>
+        <button type="button" class="cancel">閉じる</button>
         <button type="submit" class="primary">接続して保存</button>
       </div>
       <p class="error" id="settings-error"></p>
     </form>
   </dialog>
 
-  <!-- 新規作成ダイアログ -->
+  <!-- パスワード入力ダイアログ(インポート直後用) -->
+  <dialog id="password-dialog">
+    <form id="password-form">
+      <h2>🔑 パスワードの入力</h2>
+      <p>アカウント <strong id="password-account-label"></strong> のパスワードを入力してください。</p>
+      <p class="hint">Thunderbird のパスワードは暗号化されているため取り込めません。
+        このPCで一度だけ入力が必要です(Gmail はアプリパスワード)。</p>
+      <label>パスワード
+        <input type="password" id="password-input" required autofocus>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" class="cancel">あとで</button>
+        <button type="submit" class="primary">接続して保存</button>
+      </div>
+      <p class="error" id="password-error"></p>
+    </form>
+  </dialog>
+
+  <!-- 作成ダイアログ -->
   <dialog id="compose-dialog">
-    <form id="compose-form" method="dialog">
-      <h2>新規メール</h2>
+    <form id="compose-form">
+      <h2>✏️ 作成</h2>
+      <label>差出人
+        <select id="compose-from"></select>
+      </label>
       <label>宛先
-        <input type="email" id="compose-to" required placeholder="to@example.com">
+        <input type="text" id="compose-to" required list="contacts-datalist"
+               placeholder="to@example.com(アドレス帳から補完できます)">
+        <datalist id="contacts-datalist"></datalist>
       </label>
       <label>件名
         <input type="text" id="compose-subject">
       </label>
       <label>本文
-        <textarea id="compose-text" rows="10" required></textarea>
+        <textarea id="compose-text" rows="12" required></textarea>
       </label>
       <div class="dialog-actions">
         <button type="button" class="cancel">キャンセル</button>
-        <button type="submit" class="primary">送信</button>
+        <button type="submit" class="primary">📨 送信</button>
       </div>
       <p class="error" id="compose-error"></p>
     </form>
+  </dialog>
+
+  <!-- 連絡先追加ダイアログ -->
+  <dialog id="contact-dialog">
+    <form id="contact-form">
+      <h2>👤 新しい連絡先</h2>
+      <label>名前
+        <input type="text" id="contact-name">
+      </label>
+      <label>メールアドレス
+        <input type="email" id="contact-email" required>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+      <p class="error" id="contact-error"></p>
+    </form>
+  </dialog>
+
+  <!-- インポートダイアログ -->
+  <dialog id="import-dialog">
+    <h2>📦 Thunderbird からインポート</h2>
+    <section class="import-section">
+      <h3>このPCのプロファイルから</h3>
+      <button id="detect-btn">🔍 Thunderbird プロファイルを検索</button>
+      <div id="profiles-result"></div>
+    </section>
+    <section class="import-section">
+      <h3>ファイルを指定して</h3>
+      <label>アカウント設定 (プロファイル内の <code>prefs.js</code>)
+        <input type="file" id="file-prefs" accept=".js">
+      </label>
+      <label>アドレス帳 (<code>abook.sqlite</code> / エクスポートした <code>.ldif</code> <code>.csv</code>)
+        <input type="file" id="file-abook" multiple accept=".sqlite,.ldif,.csv">
+      </label>
+      <button id="import-files-btn" class="primary">ファイルからインポート</button>
+    </section>
+    <p class="hint">パスワードは Thunderbird 側で暗号化されているため取り込めません。
+      インポート後に各アカウントへパスワードを入力してください。</p>
+    <p id="import-result"></p>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">閉じる</button>
+    </div>
   </dialog>
 
   <script src="app.js"></script>

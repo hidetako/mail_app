@@ -1,60 +1,123 @@
-// シンプル同期メールアプリ - サーバー
+// シンプル同期メール - サーバー
 //
 // メールの実体と状態(既読/削除/送信済み)はすべて IMAP/SMTP サーバー側に
 // 保存されるため、複数の PC から同じアカウントを設定するだけで同期されます。
+// Thunderbird のプロファイル(prefs.js / abook.sqlite)からアカウントと
+// アドレス帳をインポートできます。
 
 const express = require('express');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
+const initSqlJs = require('sql.js');
 
 const PORT = process.env.PORT || 3000;
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替え可能
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const CONTACTS_PATH = path.join(DATA_DIR, 'contacts.json');
 
 const app = express();
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '30mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ---- 設定の読み書き ----
 
 function loadConfig() {
+  let config;
   try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   } catch {
-    return null;
+    return { accounts: [] };
   }
+  // 旧形式(単一アカウント)からの移行
+  if (config.user && !config.accounts) {
+    config = {
+      accounts: [
+        {
+          id: crypto.randomUUID(),
+          name: config.user,
+          email: config.user,
+          user: config.user,
+          pass: config.pass,
+          imap: config.imap,
+          smtp: config.smtp,
+        },
+      ],
+    };
+    saveConfig(config);
+  }
+  if (!Array.isArray(config.accounts)) config.accounts = [];
+  return config;
 }
 
 function saveConfig(config) {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600 });
 }
 
+function loadContacts() {
+  try {
+    return JSON.parse(fs.readFileSync(CONTACTS_PATH, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function saveContacts(contacts) {
+  fs.writeFileSync(CONTACTS_PATH, JSON.stringify(contacts, null, 2));
+}
+
+function accountSummary(a) {
+  return {
+    id: a.id,
+    name: a.name || a.email || a.user,
+    email: a.email || a.user,
+    user: a.user,
+    imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
+    smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
+    hasPass: Boolean(a.pass),
+  };
+}
+
 // ---- IMAP 接続 ----
 
-function createImapClient(config) {
+function createImapClient(account) {
   return new ImapFlow({
-    host: config.imap.host,
-    port: config.imap.port,
-    secure: config.imap.secure !== false,
-    auth: { user: config.user, pass: config.pass },
+    host: account.imap.host,
+    port: account.imap.port,
+    secure: account.imap.secure !== false,
+    auth: { user: account.user, pass: account.pass },
     logger: false,
   });
 }
 
-// リクエストごとに接続を張り、必ず閉じる
-async function withImap(fn) {
+function getAccount(accountId) {
   const config = loadConfig();
-  if (!config) {
-    const err = new Error('アカウントが未設定です');
-    err.status = 400;
+  const account = config.accounts.find((a) => a.id === accountId);
+  if (!account) {
+    const err = new Error('アカウントが見つかりません');
+    err.status = 404;
     throw err;
   }
-  const client = createImapClient(config);
+  if (!account.pass) {
+    const err = new Error('このアカウントのパスワードが未設定です。設定画面から入力してください');
+    err.status = 400;
+    err.code = 'NO_PASSWORD';
+    throw err;
+  }
+  return account;
+}
+
+// リクエストごとに接続を張り、必ず閉じる
+async function withImap(accountId, fn) {
+  const account = getAccount(accountId);
+  const client = createImapClient(account);
   await client.connect();
   try {
-    return await fn(client, config);
+    return await fn(client, account);
   } finally {
     await client.logout().catch(() => {});
   }
@@ -67,55 +130,594 @@ function addressToText(addr) {
     .join(', ');
 }
 
-// ---- API ----
+// ---- Thunderbird インポート: prefs.js の解析 ----
 
-// 設定状態の取得(パスワードは返さない)
+function parsePrefsValue(raw) {
+  if (raw.startsWith('"')) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw.slice(1, -1);
+    }
+  }
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  return Number(raw);
+}
+
+function parsePrefs(text) {
+  const prefs = {};
+  const re = /user_pref\(\s*"([^"]+)"\s*,\s*("(?:[^"\\]|\\.)*"|-?\d+|true|false)\s*\)/g;
+  let m;
+  while ((m = re.exec(text))) prefs[m[1]] = parsePrefsValue(m[2]);
+
+  const accountIds = String(prefs['mail.accountmanager.accounts'] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const accounts = [];
+  let skipped = 0;
+
+  for (const accId of accountIds) {
+    const serverKey = prefs[`mail.account.${accId}.server`];
+    if (!serverKey) continue;
+    const type = prefs[`mail.server.${serverKey}.type`];
+    if (type !== 'imap') {
+      // POP3 / ローカルフォルダ / RSS などは対象外
+      if (type === 'pop3') skipped++;
+      continue;
+    }
+
+    const identityKey = String(prefs[`mail.account.${accId}.identities`] || '')
+      .split(',')[0]
+      .trim();
+    const email = prefs[`mail.identity.${identityKey}.useremail`] || '';
+    const fullName = prefs[`mail.identity.${identityKey}.fullName`] || '';
+
+    const imapHost = prefs[`mail.server.${serverKey}.hostname`];
+    if (!imapHost) continue;
+    const socketType = prefs[`mail.server.${serverKey}.socketType`];
+    const imapSecure = socketType === undefined ? true : socketType === 3;
+    const imapPort =
+      Number(prefs[`mail.server.${serverKey}.port`]) || (imapSecure ? 993 : 143);
+    const user = prefs[`mail.server.${serverKey}.userName`] || email;
+
+    // 対応する SMTP サーバー(identity 指定 → デフォルト → 最初の定義の順)
+    let smtpKey =
+      prefs[`mail.identity.${identityKey}.smtpServer`] ||
+      prefs['mail.smtp.defaultserver'];
+    if (!smtpKey || !prefs[`mail.smtpserver.${smtpKey}.hostname`]) {
+      const anyKey = Object.keys(prefs).find((k) =>
+        /^mail\.smtpserver\.smtp\d+\.hostname$/.test(k)
+      );
+      smtpKey = anyKey ? anyKey.split('.')[2] : null;
+    }
+    let smtp = null;
+    if (smtpKey && prefs[`mail.smtpserver.${smtpKey}.hostname`]) {
+      const trySsl = prefs[`mail.smtpserver.${smtpKey}.try_ssl`];
+      const smtpPort =
+        Number(prefs[`mail.smtpserver.${smtpKey}.port`]) ||
+        (trySsl === 3 ? 465 : 587);
+      smtp = {
+        host: prefs[`mail.smtpserver.${smtpKey}.hostname`],
+        port: smtpPort,
+        secure: trySsl === 3 || smtpPort === 465,
+      };
+    }
+    if (!smtp) continue;
+
+    accounts.push({
+      name: fullName || prefs[`mail.server.${serverKey}.name`] || email || user,
+      email: email || user,
+      user,
+      imap: { host: imapHost, port: imapPort, secure: imapSecure },
+      smtp,
+    });
+  }
+
+  return { accounts, skipped };
+}
+
+// ---- Thunderbird インポート: アドレス帳の解析 ----
+
+let sqlJsPromise = null;
+function getSqlJs() {
+  if (!sqlJsPromise) {
+    sqlJsPromise = initSqlJs({
+      locateFile: (f) => path.join(__dirname, 'node_modules/sql.js/dist', f),
+    });
+  }
+  return sqlJsPromise;
+}
+
+function unfoldLines(text) {
+  return text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
+}
+
+function parseVCard(vcard) {
+  const contacts = [];
+  let name = '';
+  const emails = [];
+  for (const line of unfoldLines(vcard).split('\n')) {
+    let m = line.match(/^FN(?:;[^:]*)?:(.+)$/i);
+    if (m) name = m[1].trim();
+    m = line.match(/^EMAIL(?:;[^:]*)?:(.+)$/i);
+    if (m) emails.push(m[1].trim());
+  }
+  for (const email of emails) contacts.push({ name, email });
+  return contacts;
+}
+
+// Thunderbird 78+ の abook.sqlite / history.sqlite(properties テーブル)
+async function parseAbookSqlite(buffer) {
+  const SQL = await getSqlJs();
+  const contacts = [];
+  let db;
+  try {
+    db = new SQL.Database(new Uint8Array(buffer));
+    const res = db.exec('SELECT card, name, value FROM properties');
+    if (!res.length) return contacts;
+    const cards = new Map();
+    for (const [card, name, value] of res[0].values) {
+      if (!cards.has(card)) cards.set(card, {});
+      cards.get(card)[name] = value;
+    }
+    for (const props of cards.values()) {
+      if (props._vCard) {
+        // TB 102+ は vCard 形式で保存
+        contacts.push(...parseVCard(props._vCard));
+        continue;
+      }
+      const name =
+        props.DisplayName ||
+        [props.FirstName, props.LastName].filter(Boolean).join(' ');
+      for (const email of [props.PrimaryEmail, props.SecondEmail].filter(Boolean)) {
+        contacts.push({ name, email });
+      }
+    }
+  } finally {
+    if (db) db.close();
+  }
+  return contacts;
+}
+
+// Thunderbird の LDIF エクスポート
+function parseLdif(text) {
+  const contacts = [];
+  for (const block of unfoldLines(text).split(/\n\s*\n/)) {
+    let name = '';
+    const emails = [];
+    for (const line of block.split('\n')) {
+      const m = line.match(/^(\w[\w-]*)(::?)\s*(.*)$/);
+      if (!m) continue;
+      const [, attr, sep, rawValue] = m;
+      const value =
+        sep === '::' ? Buffer.from(rawValue, 'base64').toString('utf8') : rawValue;
+      const key = attr.toLowerCase();
+      if (key === 'mail' || key === 'mozillasecondemail') emails.push(value.trim());
+      if ((key === 'cn' || key === 'displayname') && !name) name = value.trim();
+    }
+    for (const email of emails) contacts.push({ name, email });
+  }
+  return contacts;
+}
+
+// Thunderbird の CSV エクスポート
+function parseCsvLine(line) {
+  const cells = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      cells.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur);
+  return cells;
+}
+
+function parseCsv(text) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim());
+  if (lines.length < 2) return [];
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
+  const emailCol = headers.findIndex((h) => /primary e-?mail|^e-?mail|メール/.test(h));
+  const nameCol = headers.findIndex((h) => /display name|表示名/.test(h));
+  const firstCol = headers.findIndex((h) => /^first name$|^名$/.test(h));
+  const lastCol = headers.findIndex((h) => /^last name$|^姓$/.test(h));
+  if (emailCol === -1) return [];
+  const contacts = [];
+  for (const line of lines.slice(1)) {
+    const cells = parseCsvLine(line);
+    const email = (cells[emailCol] || '').trim();
+    if (!email) continue;
+    let name = nameCol !== -1 ? (cells[nameCol] || '').trim() : '';
+    if (!name) {
+      name = [
+        lastCol !== -1 ? cells[lastCol] : '',
+        firstCol !== -1 ? cells[firstCol] : '',
+      ]
+        .map((s) => (s || '').trim())
+        .filter(Boolean)
+        .join(' ');
+    }
+    contacts.push({ name, email });
+  }
+  return contacts;
+}
+
+// ---- Thunderbird プロファイルの自動検出 ----
+
+function thunderbirdBaseDirs() {
+  const home = os.homedir();
+  const dirs = [
+    path.join(home, '.thunderbird'),
+    path.join(home, '.icedove'),
+    path.join(home, 'snap/thunderbird/common/.thunderbird'),
+    path.join(home, '.var/app/org.mozilla.Thunderbird/.thunderbird'),
+    path.join(home, 'Library/Thunderbird'), // macOS
+  ];
+  if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'Thunderbird')); // Windows
+  return dirs.filter((d) => {
+    try {
+      return fs.statSync(d).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function findProfileDirs() {
+  const profiles = [];
+  for (const base of thunderbirdBaseDirs()) {
+    const ini = path.join(base, 'profiles.ini');
+    let found = false;
+    try {
+      const text = fs.readFileSync(ini, 'utf8');
+      let section = null;
+      let cur = {};
+      const flush = () => {
+        if (section && /^Profile/i.test(section) && cur.Path) {
+          const dir =
+            cur.IsRelative === '0' ? cur.Path : path.join(base, cur.Path);
+          profiles.push({ dir, name: cur.Name || path.basename(dir) });
+          found = true;
+        }
+      };
+      for (const line of text.split(/\r?\n/)) {
+        const sec = line.match(/^\[(.+)\]$/);
+        if (sec) {
+          flush();
+          section = sec[1];
+          cur = {};
+          continue;
+        }
+        const kv = line.match(/^(\w+)=(.*)$/);
+        if (kv) cur[kv[1]] = kv[2];
+      }
+      flush();
+    } catch {
+      // profiles.ini が無い場合は prefs.js を持つサブディレクトリを探す
+    }
+    if (!found) {
+      try {
+        for (const entry of fs.readdirSync(base)) {
+          const dir = path.join(base, entry);
+          if (fs.existsSync(path.join(dir, 'prefs.js'))) {
+            profiles.push({ dir, name: entry });
+          }
+        }
+      } catch {}
+    }
+  }
+  // 実在するものだけ・重複除去
+  const seen = new Set();
+  return profiles.filter((p) => {
+    if (seen.has(p.dir) || !fs.existsSync(path.join(p.dir, 'prefs.js'))) return false;
+    seen.add(p.dir);
+    return true;
+  });
+}
+
+function abookFilesIn(dir) {
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => /^(abook|history).*\.sqlite$/.test(f))
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+// ---- インポートの共通処理 ----
+
+function importAccounts(parsedAccounts) {
+  const config = loadConfig();
+  let added = 0;
+  for (const acc of parsedAccounts) {
+    const exists = config.accounts.some(
+      (a) => a.user === acc.user && a.imap.host === acc.imap.host
+    );
+    if (exists) continue;
+    config.accounts.push({ id: crypto.randomUUID(), pass: '', ...acc });
+    added++;
+  }
+  saveConfig(config);
+  return added;
+}
+
+function importContacts(parsedContacts) {
+  const contacts = loadContacts();
+  const seen = new Set(contacts.map((c) => c.email.toLowerCase()));
+  let added = 0;
+  for (const c of parsedContacts) {
+    const email = (c.email || '').trim();
+    if (!email || !email.includes('@')) continue;
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    contacts.push({
+      id: crypto.randomUUID(),
+      name: (c.name || '').trim() || email,
+      email,
+    });
+    added++;
+  }
+  contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+  saveContacts(contacts);
+  return added;
+}
+
+// ---- API: 設定・アカウント ----
+
 app.get('/api/config', (req, res) => {
   const config = loadConfig();
-  if (!config) return res.json({ configured: false });
   res.json({
-    configured: true,
-    user: config.user,
-    imap: { host: config.imap.host, port: config.imap.port },
-    smtp: { host: config.smtp.host, port: config.smtp.port },
+    configured: config.accounts.length > 0,
+    accounts: config.accounts.map(accountSummary),
   });
 });
 
-// 設定の保存(保存前に IMAP 接続テスト)
-app.post('/api/config', async (req, res) => {
-  const { user, pass, imap, smtp } = req.body || {};
-  if (!user || !pass || !imap?.host || !smtp?.host) {
-    return res.status(400).json({ error: 'メールアドレス・パスワード・IMAP/SMTPホストは必須です' });
+// アカウントの追加・更新
+app.post('/api/accounts', async (req, res) => {
+  const { id, name, email, user, pass, imap, smtp } = req.body || {};
+  if (!user || !imap?.host || !smtp?.host) {
+    return res
+      .status(400)
+      .json({ error: 'メールアドレス・IMAP/SMTPホストは必須です' });
   }
-  const config = {
+  const config = loadConfig();
+  const existing = id ? config.accounts.find((a) => a.id === id) : null;
+  const account = {
+    id: existing?.id || crypto.randomUUID(),
+    name: name || email || user,
+    email: email || user,
     user,
-    pass,
-    imap: { host: imap.host, port: Number(imap.port) || 993, secure: true },
-    smtp: { host: smtp.host, port: Number(smtp.port) || 465, secure: Number(smtp.port) !== 587 },
+    pass: pass || existing?.pass || '',
+    imap: {
+      host: imap.host,
+      port: Number(imap.port) || 993,
+      secure: imap.secure !== undefined ? Boolean(imap.secure) : Number(imap.port) !== 143,
+    },
+    smtp: {
+      host: smtp.host,
+      port: Number(smtp.port) || 465,
+      secure: smtp.secure !== undefined ? Boolean(smtp.secure) : Number(smtp.port) === 465,
+    },
   };
-  const client = createImapClient(config);
+  if (account.pass) {
+    const client = createImapClient(account);
+    try {
+      await client.connect();
+      await client.logout().catch(() => {});
+    } catch (err) {
+      return res
+        .status(400)
+        .json({ error: `IMAPサーバーに接続できませんでした: ${err.message}` });
+    }
+  }
+  if (existing) {
+    Object.assign(existing, account);
+  } else {
+    config.accounts.push(account);
+  }
+  saveConfig(config);
+  res.json({ ok: true, account: accountSummary(account) });
+});
+
+// パスワードのみ設定(インポート直後用)
+app.post('/api/accounts/:id/password', async (req, res) => {
+  const { pass } = req.body || {};
+  if (!pass) return res.status(400).json({ error: 'パスワードを入力してください' });
+  const config = loadConfig();
+  const account = config.accounts.find((a) => a.id === req.params.id);
+  if (!account) return res.status(404).json({ error: 'アカウントが見つかりません' });
+  const client = createImapClient({ ...account, pass });
   try {
     await client.connect();
     await client.logout().catch(() => {});
   } catch (err) {
-    return res.status(400).json({ error: `IMAPサーバーに接続できませんでした: ${err.message}` });
+    return res
+      .status(400)
+      .json({ error: `接続できませんでした: ${err.message}` });
+  }
+  account.pass = pass;
+  saveConfig(config);
+  res.json({ ok: true });
+});
+
+app.delete('/api/accounts/:id', (req, res) => {
+  const config = loadConfig();
+  const before = config.accounts.length;
+  config.accounts = config.accounts.filter((a) => a.id !== req.params.id);
+  if (config.accounts.length === before) {
+    return res.status(404).json({ error: 'アカウントが見つかりません' });
   }
   saveConfig(config);
   res.json({ ok: true });
 });
 
-// メールボックス一覧
+// ---- API: Thunderbird インポート ----
+
+// このPCのプロファイルを検出してプレビューを返す
+app.get('/api/import/thunderbird/profiles', async (req, res) => {
+  const results = [];
+  for (const profile of findProfileDirs()) {
+    let accounts = [];
+    try {
+      const text = fs.readFileSync(path.join(profile.dir, 'prefs.js'), 'utf8');
+      accounts = parsePrefs(text).accounts;
+    } catch {}
+    let contactCount = 0;
+    for (const file of abookFilesIn(profile.dir)) {
+      try {
+        contactCount += (await parseAbookSqlite(fs.readFileSync(file))).length;
+      } catch {}
+    }
+    results.push({
+      dir: profile.dir,
+      name: profile.name,
+      accounts: accounts.map((a) => a.email || a.user),
+      contactCount,
+    });
+  }
+  res.json(results);
+});
+
+// 検出したプロファイルからインポート
+app.post('/api/import/thunderbird', async (req, res, next) => {
+  try {
+    const { dir } = req.body || {};
+    const valid = findProfileDirs().some((p) => p.dir === dir);
+    if (!valid) return res.status(400).json({ error: 'プロファイルが見つかりません' });
+
+    const text = fs.readFileSync(path.join(dir, 'prefs.js'), 'utf8');
+    const { accounts, skipped } = parsePrefs(text);
+    const accountsAdded = importAccounts(accounts);
+
+    let parsedContacts = [];
+    for (const file of abookFilesIn(dir)) {
+      try {
+        parsedContacts.push(...(await parseAbookSqlite(fs.readFileSync(file))));
+      } catch {}
+    }
+    const contactsAdded = importContacts(parsedContacts);
+
+    res.json({ ok: true, accountsAdded, contactsAdded, skippedPop3: skipped });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// アップロードされたファイルからインポート
+// body: { prefs?: string, books?: [{ name, type: 'sqlite'|'ldif'|'csv', data }] }
+// sqlite の data は base64、それ以外はテキスト
+app.post('/api/import/files', async (req, res, next) => {
+  try {
+    const { prefs, books } = req.body || {};
+    let accountsAdded = 0;
+    let skipped = 0;
+    if (prefs) {
+      const parsed = parsePrefs(prefs);
+      accountsAdded = importAccounts(parsed.accounts);
+      skipped = parsed.skipped;
+    }
+    const parsedContacts = [];
+    for (const book of books || []) {
+      try {
+        if (book.type === 'sqlite') {
+          parsedContacts.push(
+            ...(await parseAbookSqlite(Buffer.from(book.data, 'base64')))
+          );
+        } else if (book.type === 'ldif') {
+          parsedContacts.push(...parseLdif(book.data));
+        } else if (book.type === 'csv') {
+          parsedContacts.push(...parseCsv(book.data));
+        }
+      } catch (err) {
+        console.error(`アドレス帳の解析に失敗 (${book.name}): ${err.message}`);
+      }
+    }
+    const contactsAdded = importContacts(parsedContacts);
+    res.json({ ok: true, accountsAdded, contactsAdded, skippedPop3: skipped });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---- API: アドレス帳 ----
+
+app.get('/api/contacts', (req, res) => {
+  res.json(loadContacts());
+});
+
+app.post('/api/contacts', (req, res) => {
+  const { name, email } = req.body || {};
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: '有効なメールアドレスを入力してください' });
+  }
+  const contacts = loadContacts();
+  const contact = {
+    id: crypto.randomUUID(),
+    name: (name || '').trim() || email,
+    email: email.trim(),
+  };
+  contacts.push(contact);
+  contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+  saveContacts(contacts);
+  res.json(contact);
+});
+
+app.delete('/api/contacts/:id', (req, res) => {
+  const contacts = loadContacts();
+  const filtered = contacts.filter((c) => c.id !== req.params.id);
+  if (filtered.length === contacts.length) {
+    return res.status(404).json({ error: '連絡先が見つかりません' });
+  }
+  saveContacts(filtered);
+  res.json({ ok: true });
+});
+
+// ---- API: メール ----
+
+const SPECIAL_ORDER = ['INBOX', '\\Drafts', '\\Sent', '\\Archive', '\\Junk', '\\Trash', '\\All'];
+
 app.get('/api/mailboxes', async (req, res, next) => {
   try {
-    const boxes = await withImap(async (client) => {
+    const boxes = await withImap(req.query.account, async (client) => {
       const list = await client.list();
       return list
         .filter((b) => !b.flags?.has('\\Noselect'))
         .map((b) => ({
           path: b.path,
           name: b.name,
+          delimiter: b.delimiter,
           specialUse: b.specialUse || null,
-        }));
+        }))
+        .sort((a, b) => {
+          const rank = (x) => {
+            if (x.path === 'INBOX') return 0;
+            const i = SPECIAL_ORDER.indexOf(x.specialUse);
+            return i === -1 ? SPECIAL_ORDER.length : i;
+          };
+          return rank(a) - rank(b) || a.path.localeCompare(b.path);
+        });
     });
     res.json(boxes);
   } catch (err) {
@@ -127,9 +729,9 @@ app.get('/api/mailboxes', async (req, res, next) => {
 app.get('/api/messages', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   const page = Math.max(1, Number(req.query.page) || 1);
-  const pageSize = 30;
+  const pageSize = 50;
   try {
-    const result = await withImap(async (client) => {
+    const result = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
         const total = client.mailbox.exists;
@@ -170,7 +772,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   const uid = Number(req.params.uid);
   try {
-    const message = await withImap(async (client) => {
+    const message = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
         const raw = await client.download(String(uid), undefined, { uid: true });
@@ -210,7 +812,7 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
   const uid = String(Number(req.params.uid));
   const { seen } = req.body || {};
   try {
-    await withImap(async (client) => {
+    await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
         if (seen) {
@@ -233,7 +835,7 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   const uid = String(Number(req.params.uid));
   try {
-    await withImap(async (client) => {
+    await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
         await client.messageDelete(uid, { uid: true });
@@ -249,22 +851,23 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
 
 // メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
 app.post('/api/send', async (req, res, next) => {
-  const { to, subject, text } = req.body || {};
+  const { account: accountId, to, subject, text } = req.body || {};
   if (!to || !text) {
     return res.status(400).json({ error: '宛先と本文は必須です' });
   }
   try {
-    const config = loadConfig();
-    if (!config) return res.status(400).json({ error: 'アカウントが未設定です' });
-
+    const account = getAccount(accountId);
     const transporter = nodemailer.createTransport({
-      host: config.smtp.host,
-      port: config.smtp.port,
-      secure: config.smtp.secure,
-      auth: { user: config.user, pass: config.pass },
+      host: account.smtp.host,
+      port: account.smtp.port,
+      secure: account.smtp.secure,
+      auth: { user: account.user, pass: account.pass },
     });
+    const from = account.name
+      ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
+      : account.email || account.user;
     const info = await transporter.sendMail({
-      from: config.user,
+      from,
       to,
       subject: subject || '(件名なし)',
       text,
@@ -272,14 +875,14 @@ app.post('/api/send', async (req, res, next) => {
 
     // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い)
     try {
-      await withImap(async (client) => {
+      await withImap(accountId, async (client) => {
         const list = await client.list();
         const sent =
           list.find((b) => b.specialUse === '\\Sent') ||
           list.find((b) => /sent/i.test(b.path));
         if (sent) {
           const raw = [
-            `From: ${config.user}`,
+            `From: ${account.email || account.user}`,
             `To: ${to}`,
             `Subject: ${subject || ''}`,
             `Date: ${new Date().toUTCString()}`,
@@ -304,7 +907,7 @@ app.post('/api/send', async (req, res, next) => {
 // エラーハンドラ
 app.use((err, req, res, next) => {
   console.error(err.message);
-  res.status(err.status || 500).json({ error: err.message });
+  res.status(err.status || 500).json({ error: err.message, code: err.code });
 });
 
 app.listen(PORT, '127.0.0.1', () => {
