@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>シンプル同期メール</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>📮 シンプル同期メール</h1>
+    <div class="header-actions">
+      <button id="compose-btn">✏️ 新規作成</button>
+      <button id="refresh-btn">🔄 更新</button>
+      <button id="settings-btn">⚙️ 設定</button>
+    </div>
+  </header>
+
+  <main>
+    <nav id="mailboxes"></nav>
+    <section id="message-list">
+      <div id="list-items"></div>
+      <div id="pager">
+        <button id="prev-page">← 前へ</button>
+        <span id="page-info"></span>
+        <button id="next-page">次へ →</button>
+      </div>
+    </section>
+    <section id="message-view">
+      <div class="placeholder">メールを選択してください</div>
+    </section>
+  </main>
+
+  <!-- 設定ダイアログ -->
+  <dialog id="settings-dialog">
+    <form id="settings-form" method="dialog">
+      <h2>アカウント設定</h2>
+      <p class="hint">
+        同じ設定を各PCに入れるだけで、既読・送信・削除がすべてのPCで同期されます。<br>
+        Gmail の場合は「アプリパスワード」を使用してください。
+      </p>
+      <label>メールアドレス
+        <input type="email" id="cfg-user" required placeholder="you@gmail.com">
+      </label>
+      <label>パスワード(アプリパスワード)
+        <input type="password" id="cfg-pass" required>
+      </label>
+      <div class="row">
+        <label>IMAPホスト
+          <input type="text" id="cfg-imap-host" required placeholder="imap.gmail.com">
+        </label>
+        <label>ポート
+          <input type="number" id="cfg-imap-port" value="993">
+        </label>
+      </div>
+      <div class="row">
+        <label>SMTPホスト
+          <input type="text" id="cfg-smtp-host" required placeholder="smtp.gmail.com">
+        </label>
+        <label>ポート
+          <input type="number" id="cfg-smtp-port" value="465">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary">接続して保存</button>
+      </div>
+      <p class="error" id="settings-error"></p>
+    </form>
+  </dialog>
+
+  <!-- 新規作成ダイアログ -->
+  <dialog id="compose-dialog">
+    <form id="compose-form" method="dialog">
+      <h2>新規メール</h2>
+      <label>宛先
+        <input type="email" id="compose-to" required placeholder="to@example.com">
+      </label>
+      <label>件名
+        <input type="text" id="compose-subject">
+      </label>
+      <label>本文
+        <textarea id="compose-text" rows="10" required></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary">送信</button>
+      </div>
+      <p class="error" id="compose-error"></p>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
