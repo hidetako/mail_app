@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
 const hoodiecrow = require('hoodiecrow-imap');
@@ -26,6 +27,9 @@ const { chromium } = require('playwright-core');
 const APP_PORT = 3999;
 const IMAP_PORT = 3143;
 const SMTP_PORT = 3025;
+const CLAUDE_PORT = 3888;
+const AI_DRAFT =
+  'いつもお世話になっております。\n\nご連絡いただいた件、承知いたしました。詳細を確認のうえ、改めてご連絡いたします。\n\nよろしくお願いいたします。';
 const USER = 'testuser@example.com';
 const PASS = 'testpass';
 const ROOT = path.join(__dirname, '..');
@@ -192,6 +196,38 @@ function startSmtp(received) {
   );
 }
 
+// Claude API (/v1/messages) のモック
+function startClaudeMock(captured) {
+  const server = http.createServer((req, res) => {
+    if (req.method !== 'POST' || !req.url.includes('/v1/messages')) {
+      res.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      captured.push({ headers: req.headers, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'msg_test',
+          type: 'message',
+          role: 'assistant',
+          model: body.model,
+          content: [{ type: 'text', text: AI_DRAFT }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 100, output_tokens: 50 },
+        })
+      );
+    });
+  });
+  return new Promise((resolve) =>
+    server.listen(CLAUDE_PORT, '127.0.0.1', () => resolve(server))
+  );
+}
+
 function startApp(env) {
   const proc = spawn('node', [path.join(ROOT, 'server.js')], {
     env: { ...process.env, ...env },
@@ -239,10 +275,13 @@ async function imapCheck(fn) {
   const imapServer = await startImap();
   const smtpReceived = [];
   const smtpServer = await startSmtp(smtpReceived);
+  const claudeRequests = [];
+  const claudeMock = await startClaudeMock(claudeRequests);
   const appProc = await startApp({
     PORT: String(APP_PORT),
     DATA_DIR: dataDir,
     HOME: homeDir,
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
   const browser = await chromium.launch({
@@ -426,6 +465,82 @@ async function imapCheck(fn) {
     });
     assert(totalOnServer === 2, `削除がサーバーに反映される (実際: ${totalOnServer})`);
 
+    console.log('== 11. AI返信アシスト (Claude API) ==');
+    // AI設定: APIキーとパターン
+    await page.click('#ai-settings-btn');
+    await page.waitForSelector('#ai-dialog[open]');
+    let patternRows = await page.$$('#ai-pattern-list .ai-pattern-row');
+    assert(patternRows.length === 4, `デフォルトの返信パターンが 4 件表示される (実際: ${patternRows.length})`);
+    const labels = await page.$$eval('#ai-pattern-list .p-label', (els) => els.map((e) => e.value));
+    assert(
+      labels.includes('院内用') && labels.includes('外部用'),
+      `院内用・外部用パターンがある (実際: ${labels.join(', ')})`
+    );
+    await page.fill('#ai-key', 'test-api-key');
+    await page.click('#ai-add-pattern');
+    const newRow = await page.$('#ai-pattern-list .ai-pattern-row:last-child');
+    await (await newRow.$('.p-label')).fill('英語で');
+    await (await newRow.$('.p-instruction')).fill('英語のビジネスメールとして返信してください。');
+    await page.click('#ai-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#ai-dialog[open]'), { timeout: 5000 });
+    assert(true, 'APIキーとカスタムパターンを保存できる');
+
+    // 返信 → パターン選択 → 生成
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#reply-btn');
+    await page.click('#reply-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    const chips = await page.$$('#ai-patterns .chip');
+    assert(chips.length === 5, `パターンチップが 5 件表示される (実際: ${chips.length})`);
+    const genEnabled = await page.$eval('#ai-generate-btn', (b) => !b.disabled);
+    assert(genEnabled, 'APIキー設定後は生成ボタンが有効');
+
+    await page.click('#ai-patterns .chip:has-text("外部用")');
+    await page.fill('#ai-instructions', '来週の水曜に伺うと伝えてください');
+    await page.click('#ai-generate-btn');
+    await page.waitForFunction(
+      () => document.querySelector('#compose-text').value.includes('お世話になっております'),
+      { timeout: 10000 }
+    );
+    const bodyText = await page.inputValue('#compose-text');
+    assert(bodyText.includes(AI_DRAFT.slice(0, 20)), '生成された下書きが本文に入る');
+    assert(bodyText.includes('----- 元のメッセージ -----'), '元メッセージの引用が下書きの後に残る');
+
+    assert(claudeRequests.length === 1, `Claude API が 1 回呼ばれる (実際: ${claudeRequests.length})`);
+    const req1 = claudeRequests[0];
+    assert(req1.headers['x-api-key'] === 'test-api-key', 'APIキーがリクエストに使われる');
+    assert(req1.body.model === 'claude-opus-4-8', `モデルが claude-opus-4-8 (実際: ${req1.body.model})`);
+    assert(
+      String(req1.body.system).includes('いつもお世話になっております'),
+      '外部用パターンの指示が system プロンプトに入る'
+    );
+    assert(
+      String(req1.body.system).includes('来週の水曜'),
+      '追加指示が system プロンプトに入る'
+    );
+    const userMsg1 = req1.body.messages[0].content;
+    assert(
+      String(userMsg1).includes('お世話になります。添付の件'),
+      '元メールの本文が文脈として渡される'
+    );
+
+    // パターンを切り替えて再生成
+    await page.click('#ai-patterns .chip:has-text("院内用")');
+    await page.fill('#ai-instructions', '');
+    await page.click('#ai-generate-btn');
+    // 生成完了(ボタンが元の表示に戻る)を待つ
+    await page.waitForFunction(
+      () => document.querySelector('#ai-generate-btn').textContent.includes('下書きを生成'),
+      { timeout: 10000 }
+    );
+    assert(claudeRequests.length === 2, `再生成で Claude API が 2 回目も呼ばれる (実際: ${claudeRequests.length})`);
+    assert(
+      String(claudeRequests[1].body.system).includes('お疲れ様です'),
+      '院内用パターンに切り替わった指示が使われる'
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, '4-ai-compose.png') });
+    await page.click('#compose-dialog .cancel');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -436,6 +551,7 @@ async function imapCheck(fn) {
     appProc.kill();
     imapServer.close();
     smtpServer.close();
+    claudeMock.close();
   }
 
   console.log(`\n結果: ${checks - failures}/${checks} 成功, 失敗 ${failures}`);

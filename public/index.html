@@ -29,6 +29,9 @@
     <button id="import-btn" class="tool" title="Thunderbirdからアカウントとアドレス帳を取り込む">
       <span class="icon">📦</span>インポート
     </button>
+    <button id="ai-settings-btn" class="tool" title="Claude APIによる返信アシストの設定">
+      <span class="icon">🤖</span>AI設定
+    </button>
     <button id="settings-btn" class="tool" title="アカウント設定">
       <span class="icon">⚙️</span>アカウント設定
     </button>
@@ -174,6 +177,19 @@
       <label>件名
         <input type="text" id="compose-subject">
       </label>
+      <fieldset id="ai-panel">
+        <legend>🤖 AI返信アシスト</legend>
+        <div id="ai-patterns"></div>
+        <div class="ai-row">
+          <input type="text" id="ai-instructions"
+                 placeholder="追加の指示(任意)例: 金曜は都合が悪いと伝える">
+          <button type="button" id="ai-generate-btn">✨ 下書きを生成</button>
+        </div>
+        <p class="hint" id="ai-hint" hidden>
+          利用するにはツールバーの「🤖 AI設定」から Claude APIキーを設定してください。
+        </p>
+        <p class="error" id="ai-compose-error"></p>
+      </fieldset>
       <label>本文
         <textarea id="compose-text" rows="12" required></textarea>
       </label>
@@ -200,6 +216,29 @@
         <button type="submit" class="primary">保存</button>
       </div>
       <p class="error" id="contact-error"></p>
+    </form>
+  </dialog>
+
+  <!-- AI設定ダイアログ -->
+  <dialog id="ai-dialog">
+    <form id="ai-form">
+      <h2>🤖 AI設定 (Claude API)</h2>
+      <label>Claude APIキー
+        <input type="password" id="ai-key" placeholder="sk-ant-…(設定済みの場合は空欄で維持)">
+      </label>
+      <p class="hint">
+        APIキーは <a href="https://console.anthropic.com/settings/keys" target="_blank">Anthropic Console</a>
+        で取得できます。キーはこのPCの config.json にのみ保存されます。
+        モデル: <code id="ai-model-label"></code>
+      </p>
+      <h3>返信パターン</h3>
+      <div id="ai-pattern-list"></div>
+      <button type="button" id="ai-add-pattern">＋ パターンを追加</button>
+      <div class="dialog-actions">
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+      <p class="error" id="ai-settings-error"></p>
     </form>
   </dialog>
 

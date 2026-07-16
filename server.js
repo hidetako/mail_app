@@ -14,6 +14,7 @@ const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
 const initSqlJs = require('sql.js');
+const Anthropic = require('@anthropic-ai/sdk');
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替え可能
@@ -483,6 +484,141 @@ function importContacts(parsedContacts) {
   saveContacts(contacts);
   return added;
 }
+
+// ---- AI 返信アシスト (Claude API) ----
+
+const AI_MODEL = 'claude-opus-4-8';
+
+// デフォルトの返信パターン(AI設定画面で編集・追加可能)
+const DEFAULT_AI_PATTERNS = [
+  {
+    id: 'internal',
+    label: '院内用',
+    instruction:
+      '院内の同僚・他部署のスタッフ宛の返信です。過度にかしこまらず、簡潔で要点がすぐ伝わる文面にしてください。冒頭は「お疲れ様です。」で始めてください。',
+  },
+  {
+    id: 'external',
+    label: '外部用',
+    instruction:
+      '院外の取引先・関係機関宛の返信です。「いつもお世話になっております。」で始まる丁寧なビジネス敬語で、失礼のない文面にしてください。',
+  },
+  {
+    id: 'patient',
+    label: '患者様向け',
+    instruction:
+      '患者様やそのご家族宛の返信です。専門用語を避け、わかりやすく丁寧で、安心感のある文面にしてください。',
+  },
+  {
+    id: 'brief',
+    label: '簡潔に',
+    instruction: 'できるだけ短く、要点のみを簡潔に伝える返信にしてください。挨拶は最小限で構いません。',
+  },
+];
+
+function getAiSettings() {
+  const config = loadConfig();
+  const ai = config.ai || {};
+  return {
+    apiKey: ai.apiKey || process.env.ANTHROPIC_API_KEY || '',
+    patterns:
+      Array.isArray(ai.patterns) && ai.patterns.length ? ai.patterns : DEFAULT_AI_PATTERNS,
+  };
+}
+
+// APIキーは返さない
+app.get('/api/ai/config', (req, res) => {
+  const ai = getAiSettings();
+  res.json({ configured: Boolean(ai.apiKey), model: AI_MODEL, patterns: ai.patterns });
+});
+
+app.post('/api/ai/config', (req, res) => {
+  const { apiKey, patterns } = req.body || {};
+  const config = loadConfig();
+  if (!config.ai) config.ai = {};
+  if (apiKey) config.ai.apiKey = apiKey.trim();
+  if (Array.isArray(patterns)) {
+    const cleaned = patterns
+      .map((p) => ({
+        id: p.id || crypto.randomUUID(),
+        label: String(p.label || '').trim(),
+        instruction: String(p.instruction || '').trim(),
+      }))
+      .filter((p) => p.label && p.instruction);
+    if (!cleaned.length) {
+      return res.status(400).json({ error: '返信パターンを1つ以上設定してください' });
+    }
+    config.ai.patterns = cleaned;
+  }
+  saveConfig(config);
+  const ai = getAiSettings();
+  res.json({ ok: true, configured: Boolean(ai.apiKey), patterns: ai.patterns });
+});
+
+// 返信下書きの生成
+app.post('/api/ai/reply', async (req, res) => {
+  const { original, patternId, instructions, senderName } = req.body || {};
+  const ai = getAiSettings();
+  if (!ai.apiKey) {
+    return res
+      .status(400)
+      .json({ error: 'Claude APIキーが未設定です。「AI設定」から入力してください', code: 'NO_API_KEY' });
+  }
+  const pattern = ai.patterns.find((p) => p.id === patternId) || ai.patterns[0];
+
+  const system = [
+    'あなたは日本語のメール返信を下書きするアシスタントです。',
+    '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
+    '差出人の署名は「' + (senderName || '') + '」名義を想定し、末尾に簡単な結びを入れてください。',
+    '',
+    '## 返信のトーン・スタイル指定',
+    pattern.instruction,
+    instructions ? '\n## ユーザーからの追加指示\n' + instructions : '',
+  ].join('\n');
+
+  const userContent = original?.text
+    ? [
+        '以下のメールへの返信を下書きしてください。',
+        '',
+        `差出人: ${original.from || ''}`,
+        `件名: ${original.subject || ''}`,
+        `日時: ${original.date || ''}`,
+        '--- 本文 ---',
+        original.text,
+      ].join('\n')
+    : '新規メールの本文を下書きしてください。内容は追加指示に従ってください。';
+
+  const client = new Anthropic({ apiKey: ai.apiKey });
+  try {
+    const response = await client.messages.create({
+      model: AI_MODEL,
+      max_tokens: 4096,
+      system,
+      messages: [{ role: 'user', content: userContent }],
+    });
+    if (response.stop_reason === 'refusal') {
+      return res.status(400).json({ error: 'AIがこの内容の生成を拒否しました' });
+    }
+    const draft = response.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (!draft) return res.status(500).json({ error: '下書きを生成できませんでした' });
+    res.json({ draft, pattern: pattern.label });
+  } catch (err) {
+    if (err instanceof Anthropic.AuthenticationError) {
+      return res.status(400).json({ error: 'Claude APIキーが無効です。「AI設定」を確認してください' });
+    }
+    if (err instanceof Anthropic.RateLimitError) {
+      return res.status(429).json({ error: 'Claude APIのレート制限に達しました。少し待ってから再試行してください' });
+    }
+    if (err instanceof Anthropic.APIError) {
+      return res.status(502).json({ error: `Claude APIエラー: ${err.message}` });
+    }
+    return res.status(502).json({ error: `Claude APIに接続できませんでした: ${err.message}` });
+  }
+});
 
 // ---- API: 設定・アカウント ----
 

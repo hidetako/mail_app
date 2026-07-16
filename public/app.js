@@ -12,6 +12,9 @@ const state = {
   pageSize: 50,
   selectedUid: null,
   contacts: [],
+  ai: { configured: false, patterns: [] },
+  aiPatternId: null,
+  replyContext: null, // 返信時の元メール(AI生成の文脈に使う)
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -306,11 +309,19 @@ async function openMessage(msgMeta, rowEl) {
     }
 
     $('#reply-btn').onclick = () => {
-      openCompose({
-        to: extractEmail(msg.from),
-        subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
-        text: `\n\n----- 元のメッセージ -----\n${msg.text}`,
-      });
+      openCompose(
+        {
+          to: extractEmail(msg.from),
+          subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
+          text: `\n\n----- 元のメッセージ -----\n${msg.text}`,
+        },
+        {
+          from: msg.from,
+          subject: msg.subject,
+          date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
+          text: msg.text,
+        }
+      );
     };
     $('#unread-btn').onclick = async () => {
       await api(
@@ -339,7 +350,8 @@ async function openMessage(msgMeta, rowEl) {
 
 // ---- 作成 ----
 
-function openCompose(prefill = {}) {
+function openCompose(prefill = {}, replyContext = null) {
+  state.replyContext = replyContext;
   const select = $('#compose-from');
   select.innerHTML = '';
   for (const acc of state.accounts.filter((a) => a.hasPass)) {
@@ -358,6 +370,9 @@ function openCompose(prefill = {}) {
   $('#compose-subject').value = prefill.subject || '';
   $('#compose-text').value = prefill.text || '';
   $('#compose-error').textContent = '';
+  $('#ai-instructions').value = '';
+  $('#ai-compose-error').textContent = '';
+  renderAiPanel();
   renderContactsDatalist();
   $('#compose-dialog').showModal();
 }
@@ -389,6 +404,135 @@ $('#compose-form').onsubmit = async (e) => {
     });
     $('#compose-dialog').close();
     toast('送信しました');
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+};
+
+// ---- AI 返信アシスト ----
+
+async function reloadAiConfig() {
+  try {
+    state.ai = await api('/api/ai/config');
+    if (!state.ai.patterns.find((p) => p.id === state.aiPatternId)) {
+      state.aiPatternId = state.ai.patterns[0]?.id || null;
+    }
+  } catch {
+    state.ai = { configured: false, patterns: [] };
+  }
+}
+
+function renderAiPanel() {
+  const box = $('#ai-patterns');
+  box.innerHTML = '';
+  for (const p of state.ai.patterns) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip' + (p.id === state.aiPatternId ? ' selected' : '');
+    chip.textContent = p.label;
+    chip.title = p.instruction;
+    chip.dataset.patternId = p.id;
+    chip.onclick = () => {
+      state.aiPatternId = p.id;
+      renderAiPanel();
+    };
+    box.appendChild(chip);
+  }
+  $('#ai-hint').hidden = state.ai.configured;
+  $('#ai-generate-btn').disabled = !state.ai.configured;
+}
+
+$('#ai-generate-btn').onclick = async () => {
+  const btn = $('#ai-generate-btn');
+  const errEl = $('#ai-compose-error');
+  errEl.textContent = '';
+  btn.disabled = true;
+  btn.textContent = '⏳ 生成中…';
+  try {
+    const fromAcc = state.accounts.find((a) => a.id === $('#compose-from').value);
+    const r = await api('/api/ai/reply', {
+      method: 'POST',
+      body: JSON.stringify({
+        patternId: state.aiPatternId,
+        instructions: $('#ai-instructions').value.trim(),
+        senderName: fromAcc?.name || '',
+        original: state.replyContext,
+      }),
+    });
+    let text = r.draft;
+    if (state.replyContext) {
+      text += `\n\n----- 元のメッセージ -----\n${state.replyContext.text}`;
+    }
+    $('#compose-text').value = text;
+    toast(`「${r.pattern}」の下書きを生成しました。内容を確認・編集して送信してください`);
+  } catch (err) {
+    errEl.textContent = err.message;
+  } finally {
+    btn.disabled = !state.ai.configured;
+    btn.textContent = '✨ 下書きを生成';
+  }
+};
+
+// AI設定ダイアログ
+
+function openAiSettings() {
+  $('#ai-key').value = '';
+  $('#ai-key').placeholder = state.ai.configured
+    ? '設定済み(変更する場合のみ入力)'
+    : 'sk-ant-…';
+  $('#ai-model-label').textContent = state.ai.model || '';
+  $('#ai-settings-error').textContent = '';
+  renderAiPatternEditor();
+  $('#ai-dialog').showModal();
+}
+
+function renderAiPatternEditor() {
+  const list = $('#ai-pattern-list');
+  list.innerHTML = '';
+  for (const p of state.ai.patterns) {
+    list.appendChild(aiPatternRow(p));
+  }
+}
+
+function aiPatternRow(p = { id: '', label: '', instruction: '' }) {
+  const row = document.createElement('div');
+  row.className = 'ai-pattern-row';
+  row.dataset.patternId = p.id;
+  row.innerHTML = `
+    <input type="text" class="p-label" placeholder="名前" value="${escapeHtml(p.label)}">
+    <input type="text" class="p-instruction" placeholder="AIへの指示(トーン・書き出し・注意点など)"
+           value="${escapeHtml(p.instruction)}">
+    <button type="button" class="p-delete" title="削除">🗑️</button>`;
+  row.querySelector('.p-delete').onclick = () => row.remove();
+  return row;
+}
+
+$('#ai-add-pattern').onclick = () => {
+  $('#ai-pattern-list').appendChild(aiPatternRow());
+};
+
+$('#ai-settings-btn').onclick = openAiSettings;
+
+$('#ai-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const errEl = $('#ai-settings-error');
+  errEl.textContent = '保存中…';
+  const patterns = [...$$('#ai-pattern-list .ai-pattern-row')].map((row) => ({
+    id: row.dataset.patternId || undefined,
+    label: row.querySelector('.p-label').value.trim(),
+    instruction: row.querySelector('.p-instruction').value.trim(),
+  }));
+  try {
+    await api('/api/ai/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        apiKey: $('#ai-key').value.trim() || undefined,
+        patterns,
+      }),
+    });
+    await reloadAiConfig();
+    $('#ai-dialog').close();
+    toast('AI設定を保存しました');
   } catch (err) {
     errEl.textContent = err.message;
   }
@@ -734,6 +878,7 @@ $$('dialog .cancel').forEach((btn) => {
 
 async function init() {
   await reloadContacts().catch(() => {});
+  await reloadAiConfig();
   const config = await api('/api/config');
   state.accounts = config.accounts;
   if (!config.configured) {
