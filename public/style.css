@@ -490,11 +490,16 @@ dialog .row label.narrow { flex: 0 0 100px; }
 .ai-pattern-row {
   display: flex;
   gap: 6px;
-  margin-bottom: 6px;
-  align-items: center;
+  margin-bottom: 8px;
+  align-items: flex-start;
 }
 .ai-pattern-row .p-label { flex: 0 0 110px; margin-top: 0 !important; }
-.ai-pattern-row .p-instruction { flex: 1; margin-top: 0 !important; }
+.ai-pattern-row .p-instruction {
+  flex: 1;
+  margin-top: 0 !important;
+  resize: vertical;
+  line-height: 1.5;
+}
 .ai-pattern-row .p-delete { padding: 4px 6px; }
 #ai-add-pattern { color: var(--accent); margin-bottom: 8px; }
 

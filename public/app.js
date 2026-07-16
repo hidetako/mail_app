@@ -499,10 +499,10 @@ function aiPatternRow(p = { id: '', label: '', instruction: '' }) {
   row.className = 'ai-pattern-row';
   row.dataset.patternId = p.id;
   row.innerHTML = `
-    <input type="text" class="p-label" placeholder="名前" value="${escapeHtml(p.label)}">
-    <input type="text" class="p-instruction" placeholder="AIへの指示(トーン・書き出し・注意点など)"
-           value="${escapeHtml(p.instruction)}">
-    <button type="button" class="p-delete" title="削除">🗑️</button>`;
+    <input type="text" class="p-label" placeholder="名前(例: 院内用)" value="${escapeHtml(p.label)}">
+    <textarea class="p-instruction" rows="2"
+      placeholder="AIへの指示(トーン・書き出し・注意点など)">${escapeHtml(p.instruction)}</textarea>
+    <button type="button" class="p-delete" title="このパターンを削除">🗑️</button>`;
   row.querySelector('.p-delete').onclick = () => row.remove();
   return row;
 }

@@ -489,7 +489,7 @@ function importContacts(parsedContacts) {
 
 const AI_MODEL = 'claude-opus-4-8';
 
-// デフォルトの返信パターン(AI設定画面で編集・追加可能)
+// 初期の返信パターン(あくまで初期値。名前・指示文ともAI設定画面で自由に編集・追加・削除できる)
 const DEFAULT_AI_PATTERNS = [
   {
     id: 'internal',
@@ -502,17 +502,6 @@ const DEFAULT_AI_PATTERNS = [
     label: '外部用',
     instruction:
       '院外の取引先・関係機関宛の返信です。「いつもお世話になっております。」で始まる丁寧なビジネス敬語で、失礼のない文面にしてください。',
-  },
-  {
-    id: 'patient',
-    label: '患者様向け',
-    instruction:
-      '患者様やそのご家族宛の返信です。専門用語を避け、わかりやすく丁寧で、安心感のある文面にしてください。',
-  },
-  {
-    id: 'brief',
-    label: '簡潔に',
-    instruction: 'できるだけ短く、要点のみを簡潔に伝える返信にしてください。挨拶は最小限で構いません。',
   },
 ];
 

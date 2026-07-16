@@ -470,20 +470,27 @@ async function imapCheck(fn) {
     await page.click('#ai-settings-btn');
     await page.waitForSelector('#ai-dialog[open]');
     let patternRows = await page.$$('#ai-pattern-list .ai-pattern-row');
-    assert(patternRows.length === 4, `デフォルトの返信パターンが 4 件表示される (実際: ${patternRows.length})`);
+    assert(patternRows.length === 2, `初期の返信パターンが 2 件(院内用/外部用)表示される (実際: ${patternRows.length})`);
     const labels = await page.$$eval('#ai-pattern-list .p-label', (els) => els.map((e) => e.value));
     assert(
       labels.includes('院内用') && labels.includes('外部用'),
       `院内用・外部用パターンがある (実際: ${labels.join(', ')})`
     );
     await page.fill('#ai-key', 'test-api-key');
+    // 既存パターンのラベル名とプロンプトを編集できる
+    const externalRow = await page.$('#ai-pattern-list .ai-pattern-row:has(input[value="外部用"])');
+    await (await externalRow.$('.p-label')).fill('取引先用');
+    await (await externalRow.$('.p-instruction')).fill(
+      '院外の取引先宛の返信です。「いつもお世話になっております。」で始め、末尾に「今後ともよろしくお願いいたします。」を入れてください。'
+    );
+    // 新しいパターンを追加できる
     await page.click('#ai-add-pattern');
     const newRow = await page.$('#ai-pattern-list .ai-pattern-row:last-child');
     await (await newRow.$('.p-label')).fill('英語で');
     await (await newRow.$('.p-instruction')).fill('英語のビジネスメールとして返信してください。');
     await page.click('#ai-form button.primary');
     await page.waitForFunction(() => !document.querySelector('#ai-dialog[open]'), { timeout: 5000 });
-    assert(true, 'APIキーとカスタムパターンを保存できる');
+    assert(true, 'APIキー・ラベル名/プロンプトの編集・パターン追加を保存できる');
 
     // 返信 → パターン選択 → 生成
     await page.click('#list-items tr:has-text("ご確認お願いします")');
@@ -491,11 +498,13 @@ async function imapCheck(fn) {
     await page.click('#reply-btn');
     await page.waitForSelector('#compose-dialog[open]');
     const chips = await page.$$('#ai-patterns .chip');
-    assert(chips.length === 5, `パターンチップが 5 件表示される (実際: ${chips.length})`);
+    assert(chips.length === 3, `パターンチップが 3 件表示される (実際: ${chips.length})`);
+    const chipLabels = await page.$$eval('#ai-patterns .chip', (els) => els.map((e) => e.textContent));
+    assert(chipLabels.includes('取引先用'), `編集したラベル名がチップに反映される (実際: ${chipLabels.join(', ')})`);
     const genEnabled = await page.$eval('#ai-generate-btn', (b) => !b.disabled);
     assert(genEnabled, 'APIキー設定後は生成ボタンが有効');
 
-    await page.click('#ai-patterns .chip:has-text("外部用")');
+    await page.click('#ai-patterns .chip:has-text("取引先用")');
     await page.fill('#ai-instructions', '来週の水曜に伺うと伝えてください');
     await page.click('#ai-generate-btn');
     await page.waitForFunction(
@@ -511,8 +520,8 @@ async function imapCheck(fn) {
     assert(req1.headers['x-api-key'] === 'test-api-key', 'APIキーがリクエストに使われる');
     assert(req1.body.model === 'claude-opus-4-8', `モデルが claude-opus-4-8 (実際: ${req1.body.model})`);
     assert(
-      String(req1.body.system).includes('いつもお世話になっております'),
-      '外部用パターンの指示が system プロンプトに入る'
+      String(req1.body.system).includes('今後ともよろしくお願いいたします'),
+      '編集したプロンプトが system プロンプトに入る'
     );
     assert(
       String(req1.body.system).includes('来週の水曜'),
