@@ -285,6 +285,7 @@ async function imapCheck(fn) {
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
+  let appProcB = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -704,6 +705,86 @@ async function imapCheck(fn) {
     await page.screenshot({ path: path.join(SHOT_DIR, '5-signature.png') });
     await page.click('#compose-dialog .cancel');
 
+    console.log('== 14. 設定の自動同期(2台目のPCとの共有) ==');
+    const httpJson = async (port, p, opts = {}) => {
+      const r = await fetch(`http://localhost:${port}${p}`, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      return r.json();
+    };
+    // PC-A: サーバーへ設定を保存
+    const pushA = await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    assert(pushA.ok === true, 'PC-A が設定をサーバーへ保存できる');
+
+    // PC-B: まっさらな2台目を起動し、同じアカウントだけ設定
+    const dataDirB = path.join(tmp, 'dataB');
+    const homeDirB = path.join(tmp, 'homeB');
+    fs.mkdirSync(dataDirB, { recursive: true });
+    fs.mkdirSync(homeDirB, { recursive: true });
+    appProcB = await startApp({
+      PORT: '3998',
+      DATA_DIR: dataDirB,
+      HOME: homeDirB,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1', // タイマーではなく /api/sync/now で明示的に検証する
+    });
+    const accB = await httpJson(3998, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    assert(accB.ok === true, 'PC-B にアカウントを設定できる');
+
+    const pullB = await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    assert(pullB.pulled === true, 'PC-B がサーバーから設定を取り込む');
+
+    const contactsB = await httpJson(3998, '/api/contacts');
+    assert(
+      contactsB.length === 3,
+      `アドレス帳が PC-B に同期される (実際: ${contactsB.length} 件)`
+    );
+    assert(
+      contactsB.some((c) => c.name === '田中 太郎' && (c.tags || []).includes('テスト')),
+      'グループ情報も同期される'
+    );
+    const cfgB = await httpJson(3998, '/api/config');
+    assert(
+      (cfgB.accounts[0].signature || '').includes('〇〇病院'),
+      '署名が PC-B に同期される'
+    );
+    const aiB = await httpJson(3998, '/api/ai/config');
+    assert(
+      aiB.patterns.some((p) => p.label === '取引先用') &&
+        aiB.patterns.some((p) => p.label === '英語で'),
+      'AI返信パターンが PC-B に同期される'
+    );
+
+    // 逆方向: PC-B での追加が PC-A に届く
+    await httpJson(3998, '/api/contacts', {
+      method: 'POST',
+      body: JSON.stringify({ name: '同期 花子', email: 'sync@example.com' }),
+    });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const contactsA = await httpJson(APP_PORT, '/api/contacts');
+    assert(
+      contactsA.some((c) => c.email === 'sync@example.com'),
+      'PC-B で追加した連絡先が PC-A にも同期される'
+    );
+
+    // 同期用フォルダはメール画面に表示されない
+    await page.click('#refresh-btn');
+    await page.waitForTimeout(500);
+    const folderText = await page.textContent('#folder-pane');
+    assert(!folderText.includes('SimpleSyncMail'), '同期用フォルダはフォルダ一覧に出ない');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -712,6 +793,7 @@ async function imapCheck(fn) {
   } finally {
     await browser.close().catch(() => {});
     appProc.kill();
+    if (appProcB) appProcB.kill();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();

@@ -515,6 +515,7 @@ function importContacts(parsedContacts) {
   }
   contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
   saveContacts(contacts);
+  if (added > 0) markSync('contacts');
   return added;
 }
 
@@ -573,6 +574,7 @@ app.post('/api/ai/config', (req, res) => {
     config.ai.patterns = cleaned;
   }
   saveConfig(config);
+  if (Array.isArray(patterns)) markSync('ai');
   const ai = getAiSettings();
   res.json({ ok: true, configured: Boolean(ai.apiKey), patterns: ai.patterns });
 });
@@ -643,6 +645,177 @@ app.post('/api/ai/reply', async (req, res) => {
   }
 });
 
+// ---- 設定の自動同期(IMAPサーバー上の専用フォルダに保存) ----
+//
+// アドレス帳(グループ含む)・署名・AI返信パターンを、最初のアカウントの
+// IMAPサーバー上の SimpleSyncMail フォルダに JSON で保存する。
+// 各PCは起動時+定期的に取り込むため、全PCで自動的に同じ設定になる。
+// セクションごとのタイムスタンプで「新しい方が勝つ」方式(パスワードや
+// APIキーなどの秘密情報は同期しない)。
+
+const SYNC_MAILBOX = process.env.SYNC_MAILBOX || 'SimpleSyncMail';
+const SYNC_SUBJECT = 'simple-sync-mail-settings-v1';
+const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
+
+function getSyncStamps(config) {
+  return { contacts: 0, ai: 0, signatures: 0, ...(config.syncStamps || {}) };
+}
+
+// ローカルで同期対象データが変わったときに呼ぶ
+function markSync(section) {
+  const config = loadConfig();
+  config.syncStamps = getSyncStamps(config);
+  config.syncStamps[section] = Date.now();
+  saveConfig(config);
+  scheduleSyncPush();
+}
+
+let syncPushTimer = null;
+function scheduleSyncPush() {
+  clearTimeout(syncPushTimer);
+  syncPushTimer = setTimeout(() => {
+    syncPush().catch((e) => console.error('設定同期(送信)に失敗:', e.message));
+  }, 2000);
+}
+
+function getSyncAccount() {
+  const config = loadConfig();
+  return config.accounts.find((a) => a.pass) || null;
+}
+
+async function withSyncImap(fn) {
+  const account = getSyncAccount();
+  if (!account) return null;
+  const client = createImapClient(account);
+  await client.connect();
+  try {
+    return await fn(client, account);
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+async function fetchRemoteSyncDoc(client) {
+  let lock;
+  try {
+    lock = await client.getMailboxLock(SYNC_MAILBOX);
+  } catch {
+    return { doc: null, uids: [] }; // フォルダ未作成
+  }
+  try {
+    const uids = [];
+    let doc = null;
+    if (client.mailbox.exists > 0) {
+      for await (const msg of client.fetch('1:*', { uid: true, envelope: true })) {
+        if (msg.envelope.subject === SYNC_SUBJECT) uids.push(msg.uid);
+      }
+      if (uids.length) {
+        const dl = await client.download(String(Math.max(...uids)), undefined, { uid: true });
+        const parsed = await simpleParser(dl.content);
+        try {
+          doc = JSON.parse(parsed.text);
+        } catch {}
+      }
+    }
+    return { doc, uids };
+  } finally {
+    lock.release();
+  }
+}
+
+// サーバー → このPC(新しいセクションだけ取り込む)
+async function syncPull() {
+  return withSyncImap(async (client) => {
+    const { doc } = await fetchRemoteSyncDoc(client);
+    if (!doc || doc.type !== 'simple-sync-mail-settings') return false;
+    const config = loadConfig();
+    const stamps = getSyncStamps(config);
+    const remote = doc.stamps || {};
+    let changed = false;
+
+    if ((remote.contacts || 0) > stamps.contacts && Array.isArray(doc.contacts)) {
+      saveContacts(sortContacts(doc.contacts.map((c) => ({ tags: [], memo: '', ...c }))));
+      stamps.contacts = remote.contacts;
+      changed = true;
+    }
+    if ((remote.ai || 0) > stamps.ai && Array.isArray(doc.aiPatterns) && doc.aiPatterns.length) {
+      if (!config.ai) config.ai = {};
+      config.ai.patterns = doc.aiPatterns;
+      stamps.ai = remote.ai;
+      changed = true;
+    }
+    if ((remote.signatures || 0) > stamps.signatures && doc.signatures) {
+      for (const a of config.accounts) {
+        const key = a.email || a.user;
+        if (doc.signatures[key] !== undefined) a.signature = doc.signatures[key];
+      }
+      stamps.signatures = remote.signatures;
+      changed = true;
+    }
+    if (changed) {
+      config.syncStamps = stamps;
+      saveConfig(config);
+      console.log('設定同期: サーバーから最新の設定を取り込みました');
+    }
+    return changed;
+  });
+}
+
+// このPC → サーバー
+async function syncPush() {
+  return withSyncImap(async (client, account) => {
+    await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
+    const { uids: oldUids } = await fetchRemoteSyncDoc(client);
+    const config = loadConfig();
+    const doc = {
+      type: 'simple-sync-mail-settings',
+      version: 1,
+      stamps: getSyncStamps(config),
+      contacts: loadContacts(),
+      aiPatterns: config.ai?.patterns || [],
+      signatures: Object.fromEntries(
+        config.accounts.map((a) => [a.email || a.user, a.signature || ''])
+      ),
+    };
+    // 多バイト安全のため base64 で格納
+    const body = Buffer.from(JSON.stringify(doc), 'utf8')
+      .toString('base64')
+      .replace(/(.{76})/g, '$1\r\n');
+    const raw = [
+      `From: ${account.email || account.user}`,
+      `To: ${account.email || account.user}`,
+      `Subject: ${SYNC_SUBJECT}`,
+      `Date: ${new Date().toUTCString()}`,
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      body,
+    ].join('\r\n');
+    await client.append(SYNC_MAILBOX, raw, ['\\Seen']);
+    // 古い設定メッセージは削除して1通だけ残す
+    if (oldUids.length) {
+      const lock = await client.getMailboxLock(SYNC_MAILBOX);
+      try {
+        await client.messageDelete(oldUids.join(','), { uid: true });
+      } finally {
+        lock.release();
+      }
+    }
+    return true;
+  });
+}
+
+// 手動同期(受信→送信)
+app.post('/api/sync/now', async (req, res) => {
+  try {
+    const pulled = await syncPull();
+    await syncPush();
+    res.json({ ok: true, pulled: Boolean(pulled) });
+  } catch (err) {
+    res.status(502).json({ error: `設定同期に失敗しました: ${err.message}` });
+  }
+});
+
 // ---- API: 設定・アカウント ----
 
 app.get('/api/config', (req, res) => {
@@ -692,12 +865,16 @@ app.post('/api/accounts', async (req, res) => {
         .json({ error: `IMAPサーバーに接続できませんでした: ${err.message}` });
     }
   }
+  const sigChanged = existing
+    ? signature !== undefined && String(signature) !== (existing.signature || '')
+    : Boolean(signature);
   if (existing) {
     Object.assign(existing, account);
   } else {
     config.accounts.push(account);
   }
   saveConfig(config);
+  if (sigChanged) markSync('signatures');
   res.json({ ok: true, account: accountSummary(account) });
 });
 
@@ -848,6 +1025,7 @@ app.post('/api/contacts', (req, res) => {
   };
   contacts.push(contact);
   saveContacts(sortContacts(contacts));
+  markSync('contacts');
   res.json(contact);
 });
 
@@ -871,6 +1049,7 @@ app.put('/api/contacts/:id', (req, res) => {
   contact.tags = normalizeTags(tags);
   contact.memo = String(memo || '').trim();
   saveContacts(sortContacts(contacts));
+  markSync('contacts');
   res.json(contact);
 });
 
@@ -897,6 +1076,7 @@ app.post('/api/contacts/bulk', (req, res) => {
     return res.status(400).json({ error: '不明な操作です' });
   }
   saveContacts(sortContacts(contacts));
+  markSync('contacts');
   res.json({ ok: true, count: ids.length });
 });
 
@@ -907,6 +1087,7 @@ app.delete('/api/contacts/:id', (req, res) => {
     return res.status(404).json({ error: '連絡先が見つかりません' });
   }
   saveContacts(filtered);
+  markSync('contacts');
   res.json({ ok: true });
 });
 
@@ -920,6 +1101,7 @@ app.get('/api/mailboxes', async (req, res, next) => {
       const list = await client.list();
       return list
         .filter((b) => !b.flags?.has('\\Noselect'))
+        .filter((b) => b.path !== SYNC_MAILBOX && b.name !== SYNC_MAILBOX) // 設定同期用フォルダは隠す
         .map((b) => ({
           path: b.path,
           name: b.name,
@@ -1157,6 +1339,14 @@ const server = app.listen(PORT, HOST, () => {
     }
   }
   openBrowser(url);
+
+  // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
+  if (!process.env.SYNC_DISABLED) {
+    setTimeout(() => {
+      syncPull().catch((e) => console.error('設定同期(受信)に失敗:', e.message));
+    }, 3000);
+    setInterval(() => syncPull().catch(() => {}), SYNC_INTERVAL_MS);
+  }
 });
 
 // すでに起動済みの場合はブラウザだけ開いて終了

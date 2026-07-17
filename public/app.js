@@ -1100,9 +1100,12 @@ async function init() {
 
 init();
 
-// 60秒ごとに一覧を自動更新(他のPCでの変更を取り込む)
+// 60秒ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
 setInterval(() => {
-  if (state.view === 'mail' && state.accountId && !document.querySelector('dialog[open]')) {
-    loadMessages();
-  }
+  if (document.querySelector('dialog[open]')) return;
+  if (state.view === 'mail' && state.accountId) loadMessages();
+  reloadContacts().catch(() => {});
+  reloadAiConfig().then(() => {
+    if (state.view === 'abook') renderContacts();
+  });
 }, 60000);
