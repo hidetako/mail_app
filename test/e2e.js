@@ -374,6 +374,7 @@ async function imapCheck(fn) {
 
   let appProcB = null;
   let appProcC = null;
+  let appProcD = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -1458,6 +1459,48 @@ async function imapCheck(fn) {
     });
     assert(withCookie.status === 200, 'Cookieがあれば以後のアクセスが通る');
 
+    console.log('== 19. 同期の堅牢化(後から作ったPCにも全アカウントが降りる) ==');
+    // 新しいPC-D: 自分でアカウントを登録した「後」に同期しても、
+    // 他のアカウント定義が取り込まれること(タイムスタンプの前後関係に依存しない)
+    const dataDirD = path.join(tmp, 'dataD');
+    const homeDirD = path.join(tmp, 'homeD');
+    fs.mkdirSync(dataDirD, { recursive: true });
+    fs.mkdirSync(homeDirD, { recursive: true });
+    appProcD = await startApp({
+      PORT: '3995',
+      DATA_DIR: dataDirD,
+      HOME: homeDirD,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+    });
+    await fetch('http://localhost:3995/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    // PC-D のアカウント登録の方が「新しい」状態で同期
+    await fetch('http://localhost:3995/api/sync/now', { method: 'POST' });
+    const cfgD = await fetch('http://localhost:3995/api/config').then((r) => r.json());
+    const emailsD = cfgD.accounts.map((a) => a.email);
+    assert(
+      emailsD.includes('sub@example.com') && emailsD.includes(POP_USER),
+      `後から同期しても他のアカウントが全部降りてくる (実際: ${emailsD.join(', ')})`
+    );
+    const mainD = cfgD.accounts.find((a) => a.email === USER);
+    assert(
+      (mainD.signature || '').includes('〇〇病院'),
+      '署名も一緒に適用される'
+    );
+    const gmoD = cfgD.accounts.find((a) => a.email === POP_USER);
+    assert(gmoD.type === 'pop3' && gmoD.hasPass === false, 'POP3種別は保持されパスワードは空');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -1468,6 +1511,7 @@ async function imapCheck(fn) {
     appProc.kill();
     if (appProcB) appProcB.kill();
     if (appProcC) appProcC.kill();
+    if (appProcD) appProcD.kill();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();

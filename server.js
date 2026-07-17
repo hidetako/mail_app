@@ -897,9 +897,12 @@ async function syncPull() {
     const remote = doc.stamps || {};
     let changed = false;
 
-    // アカウント定義(パスワード以外): 追加・更新のみ。削除は各PCで行う
-    if ((remote.accounts || 0) > stamps.accounts && Array.isArray(doc.accounts)) {
+    // アカウント定義(パスワード以外)。
+    // 「追加」は安全なのでタイムスタンプに関係なく常に取り込む。
+    // 既存アカウントの「上書き」はリモートが新しい場合のみ。削除は各PCで行う
+    if (Array.isArray(doc.accounts)) {
       const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));
+      const remoteNewer = (remote.accounts || 0) > stamps.accounts;
       for (const r of doc.accounts) {
         const key = accountSyncKey(r);
         if (!key || tombs.has(key) || !r.imap?.host || !r.smtp?.host) continue;
@@ -914,19 +917,26 @@ async function syncPull() {
             pass: '', // パスワードは同期しない(このPCで入力)
             imap: r.imap,
             smtp: r.smtp,
-            signature: '',
+            // 新規に降ってきたアカウントには署名も即適用
+            signature: (doc.signatures || {})[r.email || r.user] || '',
+            avatarColor: r.avatarColor || '',
+            avatarText: r.avatarText || '',
           });
-        } else {
+          changed = true;
+        } else if (remoteNewer) {
           if (r.name) local.name = r.name;
           local.type = r.type === 'pop3' ? 'pop3' : 'imap';
           local.imap = r.imap;
           local.smtp = r.smtp;
           if (r.avatarColor !== undefined) local.avatarColor = r.avatarColor;
           if (r.avatarText !== undefined) local.avatarText = r.avatarText;
+          changed = true;
         }
       }
-      stamps.accounts = remote.accounts;
-      changed = true;
+      if (remoteNewer) {
+        stamps.accounts = remote.accounts;
+        changed = true;
+      }
     }
     if ((remote.contacts || 0) > stamps.contacts && Array.isArray(doc.contacts)) {
       saveContacts(sortContacts(doc.contacts.map((c) => ({ tags: [], memo: '', ...c }))));
@@ -1012,6 +1022,35 @@ async function syncPush() {
     }
     return true;
   });
+}
+
+// 同期機能より前に作られたデータにタイムスタンプを付けてサーバーへ載せる
+function bootstrapSyncStamps() {
+  const config = loadConfig();
+  const stamps = getSyncStamps(config);
+  let dirty = false;
+  if (config.accounts.length && !stamps.accounts) {
+    stamps.accounts = Date.now();
+    dirty = true;
+  }
+  if (loadContacts().length && !stamps.contacts) {
+    stamps.contacts = Date.now();
+    dirty = true;
+  }
+  if (config.ai?.patterns?.length && !stamps.ai) {
+    stamps.ai = Date.now();
+    dirty = true;
+  }
+  if (config.accounts.some((a) => a.signature) && !stamps.signatures) {
+    stamps.signatures = Date.now();
+    dirty = true;
+  }
+  if (dirty) {
+    config.syncStamps = stamps;
+    saveConfig(config);
+    scheduleSyncPush();
+    console.log('設定同期: 既存の設定をサーバーへ保存します');
+  }
 }
 
 // 手動同期(受信→送信)
@@ -2169,6 +2208,7 @@ server.listen(PORT, HOST, () => {
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {
+    bootstrapSyncStamps();
     setTimeout(() => {
       syncPull().catch((e) =>
         console.log(

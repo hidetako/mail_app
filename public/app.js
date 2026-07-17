@@ -1485,6 +1485,26 @@ $('#cfg-recv-type').onchange = () => {
 };
 $('#cfg-imap-sec').onchange = autoFillRecvPort;
 
+// 今すぐ同期(他のPCの設定を待たずに取り込む/送り出す)
+$('#sync-now-btn').onclick = async () => {
+  const btn = $('#sync-now-btn');
+  btn.disabled = true;
+  btn.textContent = '🔄 同期中…';
+  try {
+    const r = await api('/api/sync/now', { method: 'POST' });
+    await reloadConfig();
+    await reloadContacts();
+    await reloadAiConfig();
+    renderAccountList($('#cfg-id').value || null);
+    toast(r.pulled ? '同期しました(サーバーから更新を取り込みました)' : '同期しました(このPCが最新です)');
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔄 今すぐ同期';
+  }
+};
+
 $('#account-delete-btn').onclick = async () => {
   const id = $('#cfg-id').value;
   if (!id) return;
