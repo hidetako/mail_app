@@ -123,6 +123,21 @@
   <!-- ステータスバー -->
   <div id="statusbar"><span id="status">準備完了</span></div>
 
+  <!-- 初回セットアップ(ようこそ)ダイアログ -->
+  <dialog id="welcome-dialog">
+    <h2>📮 ようこそ</h2>
+    <p>メールアカウントを設定しましょう。</p>
+    <button id="welcome-easy" class="primary welcome-btn">
+      ✉️ メールアドレスとパスワードで設定(かんたん)
+    </button>
+    <p class="hint">Gmail・Yahoo!メールなどはサーバー設定を自動入力します。</p>
+    <button id="welcome-import" class="welcome-btn">📦 Thunderbird から取り込む</button>
+    <p class="hint">
+      💡 2台目以降のPCなら「かんたん設定」で Gmail を1つ設定するだけ。
+      他のアカウント・アドレス帳・署名は自動で同期されます。
+    </p>
+  </dialog>
+
   <!-- アカウント設定ダイアログ -->
   <dialog id="settings-dialog">
     <h2>⚙️ アカウント設定</h2>

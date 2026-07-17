@@ -1292,6 +1292,84 @@ $('#ai-form').onsubmit = async (e) => {
   }
 };
 
+// ---- かんたん設定: ドメインからサーバー設定を自動入力 ----
+
+const DOMAIN_PRESETS = {
+  'gmail.com': {
+    imap: ['imap.gmail.com', 993, 'ssl'],
+    smtp: ['smtp.gmail.com', 465, 'ssl'],
+    type: 'imap',
+    note: 'Gmail の設定を自動入力しました。パスワードにはアプリパスワード(16文字)を入れてください',
+  },
+  'googlemail.com': {
+    imap: ['imap.gmail.com', 993, 'ssl'],
+    smtp: ['smtp.gmail.com', 465, 'ssl'],
+    type: 'imap',
+    note: 'Gmail の設定を自動入力しました。パスワードにはアプリパスワードを入れてください',
+  },
+  'yahoo.co.jp': {
+    imap: ['imap.mail.yahoo.co.jp', 993, 'ssl'],
+    smtp: ['smtp.mail.yahoo.co.jp', 465, 'ssl'],
+    type: 'imap',
+    note: 'Yahoo!メールの設定を自動入力しました(Yahoo側でIMAPアクセスの有効化が必要です)',
+  },
+  'yahoo.com': {
+    imap: ['imap.mail.yahoo.com', 993, 'ssl'],
+    smtp: ['smtp.mail.yahoo.com', 465, 'ssl'],
+    type: 'imap',
+    note: 'Yahoo Mail の設定を自動入力しました(アプリパスワードが必要です)',
+  },
+  'icloud.com': {
+    imap: ['imap.mail.me.com', 993, 'ssl'],
+    smtp: ['smtp.mail.me.com', 587, 'plain'],
+    type: 'imap',
+    note: 'iCloudメールの設定を自動入力しました(App用パスワードが必要です)',
+  },
+  'gmoserver.jp': {
+    imap: ['pop4.gmoserver.jp', 110, 'plain'],
+    smtp: ['smtp4.gmoserver.jp', 587, 'plain'],
+    type: 'pop3',
+    note: 'GMOサーバーの設定を自動入力しました(受信はPOP3です)',
+  },
+};
+
+const PRESET_HOSTS = new Set(
+  Object.values(DOMAIN_PRESETS).flatMap((p) => [p.imap[0], p.smtp[0]])
+);
+
+function applyDomainPreset() {
+  const email = $('#cfg-user').value.trim().toLowerCase();
+  const domain = email.split('@')[1];
+  const preset = DOMAIN_PRESETS[domain];
+  if (!preset) return;
+  const curHost = $('#cfg-imap-host').value.trim();
+  // 未入力か、別プリセットの値のときだけ上書き(手入力は尊重)
+  if (curHost && !PRESET_HOSTS.has(curHost)) return;
+  $('#cfg-recv-type').value = preset.type;
+  $('#pop3-hint').hidden = preset.type !== 'pop3';
+  $('#cfg-imap-host').value = preset.imap[0];
+  $('#cfg-imap-port').value = preset.imap[1];
+  $('#cfg-imap-sec').value = preset.imap[2];
+  $('#cfg-smtp-host').value = preset.smtp[0];
+  $('#cfg-smtp-port').value = preset.smtp[1];
+  $('#cfg-smtp-sec').value = preset.smtp[2];
+  toast(preset.note);
+}
+
+$('#cfg-user').addEventListener('change', applyDomainPreset);
+$('#cfg-user').addEventListener('blur', applyDomainPreset);
+
+// 初回セットアップ(ようこそ)
+$('#welcome-easy').onclick = () => {
+  $('#welcome-dialog').close();
+  openSettings();
+  $('#cfg-user').focus();
+};
+$('#welcome-import').onclick = () => {
+  $('#welcome-dialog').close();
+  $('#import-btn').click();
+};
+
 // ---- アカウント設定 ----
 
 function openSettings(editId = null) {
@@ -1953,8 +2031,8 @@ async function init() {
   state.accounts = config.accounts;
   if (!config.configured) {
     renderFolderPane();
-    // 初回: インポートを促す
-    $('#import-dialog').showModal();
+    // 初回: かんたん設定 or インポートを選んでもらう
+    $('#welcome-dialog').showModal();
     return;
   }
   const first = state.accounts.find((a) => a.hasPass) || state.accounts[0];

@@ -383,10 +383,33 @@ async function imapCheck(fn) {
   page.on('pageerror', (e) => errors.push(e.message));
 
   try {
-    console.log('== 1. 初回起動 → インポートダイアログ ==');
+    console.log('== 1. 初回起動 → ようこそ画面 → かんたん設定の自動入力 ==');
     await page.goto(`http://localhost:${APP_PORT}/`);
+    await page.waitForSelector('#welcome-dialog[open]', { timeout: 5000 });
+    assert(true, '未設定時にようこそ画面が開く');
+    // かんたん設定: メールアドレスからサーバー設定を自動入力
+    await page.click('#welcome-easy');
+    await page.waitForSelector('#settings-dialog[open]', { timeout: 5000 });
+    await page.fill('#cfg-user', 'someone@gmail.com');
+    await page.dispatchEvent('#cfg-user', 'change');
+    const autoImap = await page.inputValue('#cfg-imap-host');
+    const autoSmtp = await page.inputValue('#cfg-smtp-host');
+    assert(
+      autoImap === 'imap.gmail.com' && autoSmtp === 'smtp.gmail.com',
+      `Gmailのサーバー設定が自動入力される (実際: ${autoImap} / ${autoSmtp})`
+    );
+    await page.fill('#cfg-user', 'someone@gmoserver.jp');
+    await page.dispatchEvent('#cfg-user', 'change');
+    const autoType = await page.$eval('#cfg-recv-type', (el) => el.value);
+    const autoPop = await page.inputValue('#cfg-imap-host');
+    assert(
+      autoType === 'pop3' && autoPop === 'pop4.gmoserver.jp',
+      `GMOサーバーはPOP3設定が自動入力される (実際: ${autoType} / ${autoPop})`
+    );
+    await page.click('#settings-dialog .cancel');
+    // ここからはThunderbirdインポートの流れを検証
+    await page.click('#import-btn');
     await page.waitForSelector('#import-dialog[open]', { timeout: 5000 });
-    assert(true, '未設定時にインポートダイアログが自動で開く');
 
     console.log('== 2. Thunderbird プロファイルの検出とインポート ==');
     await page.click('#detect-btn');

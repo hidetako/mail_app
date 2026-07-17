@@ -907,6 +907,17 @@ body.dark .file-chip { background: #1d1d23; border-color: var(--border); }
 body.dark #outbox-table th, body.dark #outbox-table td { border-color: var(--border-light); }
 body.dark .thread-count { background: #2c2c34; border-color: var(--border); }
 
+/* ようこそ画面 */
+.welcome-btn {
+  display: block;
+  width: 100%;
+  padding: 13px;
+  font-size: 14px;
+  justify-content: center;
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
 /* トースト */
 #toast {
   position: fixed;
