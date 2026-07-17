@@ -1343,7 +1343,11 @@ const server = app.listen(PORT, HOST, () => {
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {
     setTimeout(() => {
-      syncPull().catch((e) => console.error('設定同期(受信)に失敗:', e.message));
+      syncPull().catch((e) =>
+        console.log(
+          `設定同期: サーバーに到達できないため、このPCに保存済みの設定で動作します (${e.message})`
+        )
+      );
     }, 3000);
     setInterval(() => syncPull().catch(() => {}), SYNC_INTERVAL_MS);
   }
