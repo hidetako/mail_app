@@ -315,7 +315,15 @@ async function imapCheck(fn) {
     console.log('== 3. パスワード入力 → 接続 ==');
     await page.waitForSelector('#password-dialog[open]', { timeout: 5000 });
     assert(true, 'インポート後にパスワード入力ダイアログが開く');
-    await page.fill('#password-input', PASS);
+    // 前後に空白を入れても自動で除去されて接続できること(コピペ対策)
+    await page.fill('#password-input', `  ${PASS}  `);
+    // 👁 ボタンで入力内容が見えるようになる
+    await page.click('#password-dialog .pw-toggle');
+    let pwType = await page.$eval('#password-input', (el) => el.type);
+    assert(pwType === 'text', '👁 ボタンでパスワードが表示される');
+    await page.click('#password-dialog .pw-toggle');
+    pwType = await page.$eval('#password-input', (el) => el.type);
+    assert(pwType === 'password', 'もう一度押すと非表示に戻る');
     await page.click('#password-form button.primary');
     await page.waitForSelector('#folder-pane .folder.active', { timeout: 10000 });
     const folders = await page.textContent('#folder-pane');

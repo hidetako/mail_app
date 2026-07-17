@@ -66,6 +66,36 @@ function escapeHtml(s) {
   return div.innerHTML;
 }
 
+// すべてのパスワード欄に表示/非表示の切り替えボタン(👁)を付ける
+function initPasswordToggles() {
+  $$('input[type="password"]').forEach((input) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'pw-wrap';
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pw-toggle';
+    btn.title = 'パスワードを表示/隠す';
+    btn.textContent = '👁';
+    btn.onclick = () => {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      btn.textContent = show ? '🙈' : '👁';
+    };
+    wrap.appendChild(btn);
+  });
+}
+
+// コピー&ペーストで混入しがちな空白を整える。
+// Gmail のアプリパスワードは「xxxx xxxx xxxx xxxx」と表示されるため、
+// 空白を除いて16文字ならアプリパスワードとみなして空白を全除去する。
+function normalizePassword(raw) {
+  const trimmed = String(raw).trim();
+  const stripped = trimmed.replace(/\s+/g, '');
+  return stripped.length === 16 ? stripped : trimmed;
+}
+
 function displayName(addrText) {
   // "Name <a@b>" → Name / "a@b" → a@b
   const m = String(addrText).match(/^\s*"?([^"<]*)"?\s*<[^>]+>/);
@@ -595,7 +625,7 @@ $('#settings-form').onsubmit = async (e) => {
         name: $('#cfg-name').value.trim(),
         email: user,
         user,
-        pass: $('#cfg-pass').value,
+        pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
         imap: {
           host: $('#cfg-imap-host').value.trim(),
           port: $('#cfg-imap-port').value,
@@ -646,7 +676,7 @@ $('#password-form').onsubmit = async (e) => {
   try {
     await api(`/api/accounts/${passwordDialogAccount.id}/password`, {
       method: 'POST',
-      body: JSON.stringify({ pass: $('#password-input').value }),
+      body: JSON.stringify({ pass: normalizePassword($('#password-input').value) }),
     });
     $('#password-dialog').close();
     toast('パスワードを保存しました');
@@ -877,6 +907,7 @@ $$('dialog .cancel').forEach((btn) => {
 // ---- 初期化 ----
 
 async function init() {
+  initPasswordToggles();
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
   const config = await api('/api/config');

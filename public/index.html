@@ -149,8 +149,12 @@
     <form id="password-form">
       <h2>🔑 パスワードの入力</h2>
       <p>アカウント <strong id="password-account-label"></strong> のパスワードを入力してください。</p>
-      <p class="hint">Thunderbird のパスワードは暗号化されているため取り込めません。
-        このPCで一度だけ入力が必要です(Gmail はアプリパスワード)。</p>
+      <p class="hint">
+        Gmail の場合、<strong>通常の Google パスワードでは接続できません</strong>。
+        <a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>(16文字)を
+        発行して入力してください(2段階認証の有効化が必要)。<br>
+        コピー時に混入する空白は自動で除去されます。👁 ボタンで入力内容を確認できます。
+      </p>
       <label>パスワード
         <input type="password" id="password-input" required autofocus>
       </label>
