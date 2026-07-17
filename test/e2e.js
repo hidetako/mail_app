@@ -779,6 +779,32 @@ async function imapCheck(fn) {
       'PC-B で追加した連絡先が PC-A にも同期される'
     );
 
+    // アカウント定義の同期: PC-A に2つ目のアカウントを追加(パスワードなし)
+    await httpJson(APP_PORT, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'サブアカウント',
+        email: 'sub@example.com',
+        user: 'sub@example.com',
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    const cfgB2 = await httpJson(3998, '/api/config');
+    const subOnB = cfgB2.accounts.find((a) => a.email === 'sub@example.com');
+    assert(
+      Boolean(subOnB) && subOnB.hasPass === false,
+      `アカウント定義が PC-B に同期される(パスワードは未設定のまま) (アカウント数: ${cfgB2.accounts.length})`
+    );
+    assert(
+      subOnB && subOnB.imap.host === '127.0.0.1' && subOnB.imap.port === IMAP_PORT,
+      'サーバー設定(IMAPホスト/ポート)も引き継がれる'
+    );
+    const mainOnB = cfgB2.accounts.find((a) => a.email === USER);
+    assert(mainOnB.hasPass === true, '既存アカウントのパスワードは上書きされない');
+
     // 同期用フォルダはメール画面に表示されない
     await page.click('#refresh-btn');
     await page.waitForTimeout(500);

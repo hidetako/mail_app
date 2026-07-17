@@ -493,6 +493,7 @@ function importAccounts(parsedAccounts) {
     added++;
   }
   saveConfig(config);
+  if (added > 0) markSync('accounts');
   return added;
 }
 
@@ -658,7 +659,22 @@ const SYNC_SUBJECT = 'simple-sync-mail-settings-v1';
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
 
 function getSyncStamps(config) {
-  return { contacts: 0, ai: 0, signatures: 0, ...(config.syncStamps || {}) };
+  return { contacts: 0, ai: 0, signatures: 0, accounts: 0, ...(config.syncStamps || {}) };
+}
+
+// アカウント定義(パスワード以外)の同期用ヘルパー
+function accountSyncKey(a) {
+  return String(a.email || a.user || '').toLowerCase();
+}
+
+function accountDefs(config) {
+  return config.accounts.map((a) => ({
+    name: a.name || '',
+    email: a.email || a.user,
+    user: a.user,
+    imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
+    smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
+  }));
 }
 
 // ローカルで同期対象データが変わったときに呼ぶ
@@ -733,6 +749,33 @@ async function syncPull() {
     const remote = doc.stamps || {};
     let changed = false;
 
+    // アカウント定義(パスワード以外): 追加・更新のみ。削除は各PCで行う
+    if ((remote.accounts || 0) > stamps.accounts && Array.isArray(doc.accounts)) {
+      const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));
+      for (const r of doc.accounts) {
+        const key = accountSyncKey(r);
+        if (!key || tombs.has(key) || !r.imap?.host || !r.smtp?.host) continue;
+        const local = config.accounts.find((a) => accountSyncKey(a) === key);
+        if (!local) {
+          config.accounts.push({
+            id: crypto.randomUUID(),
+            name: r.name || key,
+            email: r.email || key,
+            user: r.user || key,
+            pass: '', // パスワードは同期しない(このPCで入力)
+            imap: r.imap,
+            smtp: r.smtp,
+            signature: '',
+          });
+        } else {
+          if (r.name) local.name = r.name;
+          local.imap = r.imap;
+          local.smtp = r.smtp;
+        }
+      }
+      stamps.accounts = remote.accounts;
+      changed = true;
+    }
     if ((remote.contacts || 0) > stamps.contacts && Array.isArray(doc.contacts)) {
       saveContacts(sortContacts(doc.contacts.map((c) => ({ tags: [], memo: '', ...c }))));
       stamps.contacts = remote.contacts;
@@ -765,12 +808,26 @@ async function syncPull() {
 async function syncPush() {
   return withSyncImap(async (client, account) => {
     await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
-    const { uids: oldUids } = await fetchRemoteSyncDoc(client);
+    const { doc: remoteDoc, uids: oldUids } = await fetchRemoteSyncDoc(client);
     const config = loadConfig();
+    // アカウント定義は他PC分と統合して書き戻す(他PCで追加した分を消さない)
+    const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));
+    const localDefs = accountDefs(config);
+    const remoteOnlyDefs = (remoteDoc?.accounts || []).filter((r) => {
+      const key = accountSyncKey(r);
+      return (
+        key &&
+        !tombs.has(key) &&
+        r.imap?.host &&
+        r.smtp?.host &&
+        !localDefs.some((l) => accountSyncKey(l) === key)
+      );
+    });
     const doc = {
       type: 'simple-sync-mail-settings',
       version: 1,
       stamps: getSyncStamps(config),
+      accounts: [...localDefs, ...remoteOnlyDefs],
       contacts: loadContacts(),
       aiPatterns: config.ai?.patterns || [],
       signatures: Object.fromEntries(
@@ -873,8 +930,13 @@ app.post('/api/accounts', async (req, res) => {
   } else {
     config.accounts.push(account);
   }
+  // 追加・再追加したアカウントは削除済みリストから外す
+  config.accountTombstones = (config.accountTombstones || []).filter(
+    (e) => e !== accountSyncKey(account)
+  );
   saveConfig(config);
   if (sigChanged) markSync('signatures');
+  markSync('accounts');
   res.json({ ok: true, account: accountSummary(account) });
 });
 
@@ -901,11 +963,15 @@ app.post('/api/accounts/:id/password', async (req, res) => {
 
 app.delete('/api/accounts/:id', (req, res) => {
   const config = loadConfig();
-  const before = config.accounts.length;
-  config.accounts = config.accounts.filter((a) => a.id !== req.params.id);
-  if (config.accounts.length === before) {
+  const removed = config.accounts.find((a) => a.id === req.params.id);
+  if (!removed) {
     return res.status(404).json({ error: 'アカウントが見つかりません' });
   }
+  config.accounts = config.accounts.filter((a) => a.id !== req.params.id);
+  // 同期で復活しないように削除済みリストへ(このPCのみ。他PCでは各自削除)
+  config.accountTombstones = [
+    ...new Set([...(config.accountTombstones || []), accountSyncKey(removed)]),
+  ];
   saveConfig(config);
   res.json({ ok: true });
 });
