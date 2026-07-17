@@ -11,6 +11,7 @@
   <div id="tabbar">
     <div class="tab active" data-view="mail">📥 メール</div>
     <div class="tab" data-view="abook">📇 アドレス帳</div>
+    <div id="msg-tabs"></div>
   </div>
 
   <!-- ツールバー -->
@@ -20,6 +21,11 @@
     </button>
     <button id="layout-btn" class="tool mail-only" title="レイアウト切り替え(上下分割 ⇔ 縦3列)">
       <span class="icon">◫</span>レイアウト
+    </button>
+    <input type="search" id="mail-search" class="mail-only"
+           placeholder="🔍 検索(件名・差出人・本文)">
+    <button id="filter-unread" class="tool mail-only" title="未読メールだけを表示">
+      <span class="icon">●</span>未読のみ
     </button>
     <button id="compose-btn" class="tool accent" title="新しいメッセージを作成">
       <span class="icon">✏️</span>メッセージ作成
@@ -61,11 +67,7 @@
           <tbody id="list-items"></tbody>
         </table>
         </div>
-        <div id="pager">
-          <button id="prev-page">←</button>
-          <span id="page-info"></span>
-          <button id="next-page">→</button>
-        </div>
+        <div id="pager"><span id="page-info"></span></div>
       </section>
       <div id="resizer-split" class="resizer" title="ドラッグでサイズを調整"></div>
       <section id="preview-pane">
@@ -98,6 +100,11 @@
         <tbody id="contact-items"></tbody>
       </table>
     </section>
+  </main>
+
+  <!-- メッセージタブビュー(ダブルクリックで開いたメール) -->
+  <main id="tab-view" hidden>
+    <section id="tab-content"></section>
   </main>
 
   <!-- ステータスバー -->
@@ -242,6 +249,15 @@
       <label>本文
         <textarea id="compose-text" rows="12" required></textarea>
       </label>
+      <div class="row">
+        <label>📎 添付ファイル
+          <input type="file" id="compose-files" multiple>
+        </label>
+        <label class="narrow" style="flex:0 0 220px">⏰ 予約送信(任意)
+          <input type="datetime-local" id="compose-sendat">
+        </label>
+      </div>
+      <div id="compose-file-list"></div>
       <div class="dialog-actions">
         <label class="bcc-self">
           <input type="checkbox" id="compose-bcc-self" checked>
@@ -272,12 +288,33 @@
       <label>メモ
         <textarea id="contact-memo" rows="2" placeholder="所属・肩書きなど(任意)"></textarea>
       </label>
+      <div class="row">
+        <label>写真(メール表示のアイコンに使用)
+          <input type="file" id="contact-photo" accept="image/*">
+        </label>
+        <span id="contact-photo-preview"></span>
+        <button type="button" id="contact-photo-remove" hidden>写真を削除</button>
+      </div>
       <div class="dialog-actions">
         <button type="button" class="cancel">キャンセル</button>
         <button type="submit" class="primary">保存</button>
       </div>
       <p class="error" id="contact-error"></p>
     </form>
+  </dialog>
+
+  <!-- 送信予約一覧ダイアログ -->
+  <dialog id="outbox-dialog">
+    <h2>⏰ 送信予約</h2>
+    <table id="outbox-table">
+      <thead>
+        <tr><th>宛先</th><th>件名</th><th>送信予定</th><th>状態</th><th></th></tr>
+      </thead>
+      <tbody id="outbox-items"></tbody>
+    </table>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">閉じる</button>
+    </div>
   </dialog>
 
   <!-- AI設定ダイアログ -->

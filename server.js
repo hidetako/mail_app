@@ -1177,8 +1177,15 @@ app.get('/api/contacts', (req, res) => {
   res.json(loadContacts());
 });
 
+function normalizePhoto(photo) {
+  const p = String(photo || '');
+  // dataURL形式の小さな画像のみ許可(~300KB)
+  if (!p.startsWith('data:image/') || p.length > 300000) return '';
+  return p;
+}
+
 app.post('/api/contacts', (req, res) => {
-  const { name, email, tags, memo } = req.body || {};
+  const { name, email, tags, memo, photo } = req.body || {};
   if (!email || !email.includes('@')) {
     return res.status(400).json({ error: '有効なメールアドレスを入力してください' });
   }
@@ -1195,6 +1202,7 @@ app.post('/api/contacts', (req, res) => {
     email: email.trim(),
     tags: normalizeTags(tags),
     memo: String(memo || '').trim(),
+    photo: normalizePhoto(photo),
   };
   contacts.push(contact);
   saveContacts(sortContacts(contacts));
@@ -1204,7 +1212,7 @@ app.post('/api/contacts', (req, res) => {
 
 // 連絡先の編集
 app.put('/api/contacts/:id', (req, res) => {
-  const { name, email, tags, memo } = req.body || {};
+  const { name, email, tags, memo, photo } = req.body || {};
   if (!email || !email.includes('@')) {
     return res.status(400).json({ error: '有効なメールアドレスを入力してください' });
   }
@@ -1221,6 +1229,7 @@ app.put('/api/contacts/:id', (req, res) => {
   contact.email = email.trim();
   contact.tags = normalizeTags(tags);
   contact.memo = String(memo || '').trim();
+  if (photo !== undefined) contact.photo = normalizePhoto(photo);
   saveContacts(sortContacts(contacts));
   markSync('contacts');
   res.json(contact);
@@ -1301,11 +1310,69 @@ app.get('/api/mailboxes', async (req, res, next) => {
   }
 });
 
-// メール一覧(新しい順・ページング)
+// IMAP検索(件名・差出人・本文のOR + 未読)。サーバー互換性のため個別に検索して結合
+async function searchImapUids(client, q, unseenOnly) {
+  const base = unseenOnly ? { seen: false } : {};
+  if (!q) return client.search({ ...base }, { uid: true });
+  const found = new Set();
+  for (const key of ['subject', 'from', 'body']) {
+    try {
+      const uids = await client.search({ ...base, [key]: q }, { uid: true });
+      for (const u of uids || []) found.add(u);
+    } catch {}
+  }
+  return [...found];
+}
+
+function imapMsgToJson(msg) {
+  return {
+    uid: msg.uid,
+    subject: msg.envelope.subject || '(件名なし)',
+    from: addressToText(msg.envelope.from),
+    to: addressToText(msg.envelope.to),
+    date: msg.envelope.date,
+    seen: msg.flags.has('\\Seen'),
+    flagged: msg.flags.has('\\Flagged'),
+    needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
+  };
+}
+
+// POP3のローカル取り込み分を検索・フィルタ
+function filterPop3Entries(account, index, q, unseenOnly) {
+  let entries = Object.entries(index).map(([id, m]) => ({ uid: id, ...m }));
+  if (unseenOnly) entries = entries.filter((m) => !m.seen);
+  if (q) {
+    const lower = q.toLowerCase();
+    const { dir } = pop3Paths(account.id);
+    entries = entries.filter((m) => {
+      if (
+        (m.subject || '').toLowerCase().includes(lower) ||
+        (m.from || '').toLowerCase().includes(lower) ||
+        (m.to || '').toLowerCase().includes(lower)
+      ) {
+        return true;
+      }
+      try {
+        // 本文検索(取り込み済みのファイルを走査)
+        return fs
+          .readFileSync(path.join(dir, m.uid + '.eml'), 'utf8')
+          .toLowerCase()
+          .includes(lower);
+      } catch {
+        return false;
+      }
+    });
+  }
+  return entries.sort((a, b) => new Date(b.date) - new Date(a.date));
+}
+
+// メール一覧(新しい順・ページング・検索/未読フィルタ対応)
 app.get('/api/messages', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = 50;
+  const q = String(req.query.q || '').trim();
+  const unseenOnly = req.query.unseen === '1';
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
@@ -1318,27 +1385,44 @@ app.get('/api/messages', async (req, res, next) => {
         if (!Object.keys(index).length) throw err;
         console.log(`POP3受信に失敗(キャッシュで表示): ${err.message}`);
       }
-      const entries = Object.entries(index)
-        .map(([id, m]) => ({ uid: id, ...m }))
-        .sort((a, b) => new Date(b.date) - new Date(a.date));
+      const entries = filterPop3Entries(account, index, q, unseenOnly);
       const total = entries.length;
-      const messages = entries
-        .slice((page - 1) * pageSize, page * pageSize)
-        .map((m) => ({
-          uid: m.uid,
-          subject: m.subject,
-          from: m.from,
-          to: m.to,
-          date: m.date,
-          seen: m.seen,
-          flagged: Boolean(m.flagged),
-          needsReply: Boolean(m.needsReply),
-        }));
+      const messages = entries.slice((page - 1) * pageSize, page * pageSize).map((m) => ({
+        uid: m.uid,
+        subject: m.subject,
+        from: m.from,
+        to: m.to,
+        date: m.date,
+        seen: m.seen,
+        flagged: Boolean(m.flagged),
+        needsReply: Boolean(m.needsReply),
+      }));
       return res.json({ total, page, pageSize, messages });
     }
     const result = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
+        // 検索・未読フィルタ時はUID検索してから取得
+        if (q || unseenOnly) {
+          const uids = (await searchImapUids(client, q, unseenOnly)).slice(-300);
+          const messages = [];
+          if (uids.length) {
+            for await (const msg of client.fetch(uids.join(','), {
+              uid: true,
+              envelope: true,
+              flags: true,
+            }, { uid: true })) {
+              messages.push(imapMsgToJson(msg));
+            }
+          }
+          messages.sort((a, b) => new Date(b.date) - new Date(a.date));
+          return {
+            total: messages.length,
+            page,
+            pageSize,
+            messages: messages.slice((page - 1) * pageSize, page * pageSize),
+          };
+        }
         const total = client.mailbox.exists;
         if (total === 0) return { total: 0, page, pageSize, messages: [] };
         // シーケンス番号は 1 が最古なので、末尾からページ分を切り出す
@@ -1351,16 +1435,7 @@ app.get('/api/messages', async (req, res, next) => {
           envelope: true,
           flags: true,
         })) {
-          messages.push({
-            uid: msg.uid,
-            subject: msg.envelope.subject || '(件名なし)',
-            from: addressToText(msg.envelope.from),
-            to: addressToText(msg.envelope.to),
-            date: msg.envelope.date,
-            seen: msg.flags.has('\\Seen'),
-            flagged: msg.flags.has('\\Flagged'),
-            needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
-          });
+          messages.push(imapMsgToJson(msg));
         }
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
         return { total, page, pageSize, messages };
@@ -1401,6 +1476,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         attachments: (parsed.attachments || []).map((a) => ({
           filename: a.filename,
           size: a.size,
+          contentType: a.contentType || '',
         })),
       });
     }
@@ -1427,6 +1503,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
           attachments: (parsed.attachments || []).map((a) => ({
             filename: a.filename,
             size: a.size,
+            contentType: a.contentType || '',
           })),
         };
       } finally {
@@ -1440,6 +1517,47 @@ app.get('/api/messages/:uid', async (req, res, next) => {
 });
 
 // 既読/未読の切り替え
+// 添付ファイルの取得(ダウンロード/プレビュー用)
+app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  const idx = Number(req.params.idx);
+  try {
+    const account = getAccount(req.query.account);
+    let parsed;
+    if (isPop3(account)) {
+      const emlPath = path.join(pop3Paths(account.id).dir, String(req.params.uid) + '.eml');
+      if (!fs.existsSync(emlPath)) return res.status(404).json({ error: 'メールが見つかりません' });
+      parsed = await simpleParser(fs.readFileSync(emlPath));
+    } else {
+      const uid = Number(req.params.uid);
+      parsed = await withImap(req.query.account, async (client) => {
+        const lock = await client.getMailboxLock(mailbox);
+        try {
+          const raw = await client.download(String(uid), undefined, { uid: true });
+          if (!raw?.content) {
+            const err = new Error('メールが見つかりません');
+            err.status = 404;
+            throw err;
+          }
+          return simpleParser(raw.content);
+        } finally {
+          lock.release();
+        }
+      });
+    }
+    const att = (parsed.attachments || [])[idx];
+    if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+    res.set('Content-Type', att.contentType || 'application/octet-stream');
+    res.set(
+      'Content-Disposition',
+      `inline; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment')}`
+    );
+    res.send(att.content);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // 既読/重要(★)/要返信(↩)フラグの切り替え
 const FLAG_NAMES = { seen: '\\Seen', flagged: '\\Flagged', needsReply: 'NeedsReply' };
 
@@ -1481,7 +1599,7 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
 });
 
 // 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示
-async function listInboxMessages(account, limit = 50) {
+async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false) {
   if (isPop3(account)) {
     let index;
     try {
@@ -1489,8 +1607,8 @@ async function listInboxMessages(account, limit = 50) {
     } catch {
       index = loadPop3Index(account.id);
     }
-    return Object.entries(index).map(([id, m]) => ({
-      uid: id,
+    return filterPop3Entries(account, index, q, unseenOnly).map((m) => ({
+      uid: m.uid,
       subject: m.subject,
       from: m.from,
       to: m.to,
@@ -1505,25 +1623,29 @@ async function listInboxMessages(account, limit = 50) {
   try {
     const lock = await client.getMailboxLock('INBOX');
     try {
+      const messages = [];
+      if (q || unseenOnly) {
+        const uids = (await searchImapUids(client, q, unseenOnly)).slice(-limit);
+        if (uids.length) {
+          for await (const msg of client.fetch(uids.join(','), {
+            uid: true,
+            envelope: true,
+            flags: true,
+          }, { uid: true })) {
+            messages.push(imapMsgToJson(msg));
+          }
+        }
+        return messages;
+      }
       const total = client.mailbox.exists;
       if (!total) return [];
       const start = Math.max(1, total - limit + 1);
-      const messages = [];
       for await (const msg of client.fetch(`${start}:${total}`, {
         uid: true,
         envelope: true,
         flags: true,
       })) {
-        messages.push({
-          uid: msg.uid,
-          subject: msg.envelope.subject || '(件名なし)',
-          from: addressToText(msg.envelope.from),
-          to: addressToText(msg.envelope.to),
-          date: msg.envelope.date,
-          seen: msg.flags.has('\\Seen'),
-          flagged: msg.flags.has('\\Flagged'),
-          needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
-        });
+        messages.push(imapMsgToJson(msg));
       }
       return messages;
     } finally {
@@ -1537,13 +1659,15 @@ async function listInboxMessages(account, limit = 50) {
 app.get('/api/unified', async (req, res, next) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = 50;
+  const q = String(req.query.q || '').trim();
+  const unseenOnly = req.query.unseen === '1';
   try {
     const config = loadConfig();
     const targets = config.accounts.filter((a) => a.pass);
     const results = await Promise.all(
       targets.map(async (a) => {
         try {
-          const messages = await listInboxMessages(a);
+          const messages = await listInboxMessages(a, 50, q, unseenOnly);
           return messages.map((m) => ({
             ...m,
             account: {
@@ -1607,37 +1731,35 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
   }
 });
 
-// メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
-app.post('/api/send', async (req, res, next) => {
-  const { account: accountId, to, subject, text, bccSelf } = req.body || {};
-  if (!to || !text) {
-    return res.status(400).json({ error: '宛先と本文は必須です' });
-  }
-  try {
-    const account = getAccount(accountId);
-    const transporter = nodemailer.createTransport({
-      host: account.smtp.host,
-      port: account.smtp.port,
-      secure: account.smtp.secure,
-      auth: { user: account.user, pass: account.pass },
-    });
-    const from = account.name
-      ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
-      : account.email || account.user;
-    const info = await transporter.sendMail({
-      from,
-      to,
-      // 自分にBCC(控え)。POP3等で送信控えを残すため
-      bcc: bccSelf ? account.email || account.user : undefined,
-      subject: subject || '(件名なし)',
-      text,
-    });
+// メール送信の共通処理(即時送信・予約送信の両方から使う)
+async function deliverMail(account, { to, subject, text, bccSelf, attachments }) {
+  const transporter = nodemailer.createTransport({
+    host: account.smtp.host,
+    port: account.smtp.port,
+    secure: account.smtp.secure,
+    auth: { user: account.user, pass: account.pass },
+  });
+  const from = account.name
+    ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
+    : account.email || account.user;
+  const info = await transporter.sendMail({
+    from,
+    to,
+    // 自分にBCC(控え)。POP3等で送信控えを残すため
+    bcc: bccSelf ? account.email || account.user : undefined,
+    subject: subject || '(件名なし)',
+    text,
+    attachments: (attachments || []).map((a) => ({
+      filename: a.filename || 'attachment',
+      content: Buffer.from(a.data, 'base64'),
+      contentType: a.contentType || undefined,
+    })),
+  });
 
-    // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い)
-    // POP3 アカウントはフォルダが無いためスキップ
-    try {
-      if (isPop3(account)) throw new Error('skip');
-      await withImap(accountId, async (client) => {
+  // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い。POP3はフォルダが無いためスキップ)
+  try {
+    if (!isPop3(account)) {
+      await withImap(account.id, async (client) => {
         const list = await client.list();
         const sent =
           list.find((b) => b.specialUse === '\\Sent') ||
@@ -1656,14 +1778,151 @@ app.post('/api/send', async (req, res, next) => {
           await client.append(sent.path, raw, ['\\Seen']);
         }
       });
-    } catch {
-      // Gmail は SMTP 送信時に自動で送信済みへ保存するため、ここでの失敗は無視してよい
     }
+  } catch {
+    // Gmail は SMTP 送信時に自動で送信済みへ保存するため、ここでの失敗は無視してよい
+  }
+  return info;
+}
 
+// メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
+app.post('/api/send', async (req, res, next) => {
+  const { account: accountId, to, subject, text, bccSelf, attachments } = req.body || {};
+  if (!to || !text) {
+    return res.status(400).json({ error: '宛先と本文は必須です' });
+  }
+  try {
+    const account = getAccount(accountId);
+    await deliverMail(account, { to, subject, text, bccSelf, attachments });
     res.json({ ok: true });
   } catch (err) {
     next(err);
   }
+});
+
+// ---- 予約送信 ----
+
+const OUTBOX_PATH = path.join(DATA_DIR, 'outbox.json');
+const OUTBOX_INTERVAL_MS = Number(process.env.OUTBOX_INTERVAL_MS) || 30000;
+
+function loadOutbox() {
+  try {
+    return JSON.parse(fs.readFileSync(OUTBOX_PATH, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function saveOutbox(items) {
+  fs.writeFileSync(OUTBOX_PATH, JSON.stringify(items));
+}
+
+app.post('/api/outbox', (req, res) => {
+  const { account: accountId, to, subject, text, bccSelf, attachments, sendAt } =
+    req.body || {};
+  if (!to || !text) return res.status(400).json({ error: '宛先と本文は必須です' });
+  const when = new Date(sendAt);
+  if (!sendAt || isNaN(when)) {
+    return res.status(400).json({ error: '予約日時が正しくありません' });
+  }
+  getAccount(accountId); // アカウント・パスワードの存在確認
+  const items = loadOutbox();
+  items.push({
+    id: crypto.randomUUID(),
+    accountId,
+    to,
+    subject: subject || '',
+    text,
+    bccSelf: Boolean(bccSelf),
+    attachments: attachments || [],
+    sendAt: when.toISOString(),
+    createdAt: new Date().toISOString(),
+    attempts: 0,
+    lastError: null,
+  });
+  saveOutbox(items);
+  res.json({ ok: true });
+});
+
+app.get('/api/outbox', (req, res) => {
+  const config = loadConfig();
+  res.json(
+    loadOutbox().map((it) => ({
+      id: it.id,
+      to: it.to,
+      subject: it.subject,
+      sendAt: it.sendAt,
+      lastError: it.lastError,
+      attachmentCount: (it.attachments || []).length,
+      accountEmail:
+        config.accounts.find((a) => a.id === it.accountId)?.email || '(不明なアカウント)',
+    }))
+  );
+});
+
+app.delete('/api/outbox/:id', (req, res) => {
+  const items = loadOutbox();
+  const filtered = items.filter((it) => it.id !== req.params.id);
+  if (filtered.length === items.length) {
+    return res.status(404).json({ error: '予約が見つかりません' });
+  }
+  saveOutbox(filtered);
+  res.json({ ok: true });
+});
+
+async function processOutbox() {
+  const items = loadOutbox();
+  const now = Date.now();
+  let changed = false;
+  const remaining = [];
+  for (const it of items) {
+    if (new Date(it.sendAt).getTime() > now || it.attempts >= 5) {
+      remaining.push(it);
+      continue;
+    }
+    changed = true;
+    try {
+      const account = getAccount(it.accountId);
+      await deliverMail(account, it);
+      console.log(`予約送信: ${it.to} 宛のメールを送信しました`);
+    } catch (err) {
+      it.attempts += 1;
+      it.lastError = err.message;
+      remaining.push(it);
+      console.log(`予約送信に失敗 (${it.attempts}回目): ${err.message}`);
+    }
+  }
+  if (changed) saveOutbox(remaining);
+}
+
+// ---- 未読件数 ----
+
+app.get('/api/unread-counts', async (req, res) => {
+  const config = loadConfig();
+  const out = {};
+  await Promise.all(
+    config.accounts
+      .filter((a) => a.pass)
+      .map(async (a) => {
+        try {
+          if (isPop3(a)) {
+            out[a.id] = Object.values(loadPop3Index(a.id)).filter((m) => !m.seen).length;
+          } else {
+            const client = createImapClient(a);
+            await client.connect();
+            try {
+              const st = await client.status('INBOX', { unseen: true });
+              out[a.id] = st.unseen ?? 0;
+            } finally {
+              await client.logout().catch(() => {});
+            }
+          }
+        } catch {
+          out[a.id] = null;
+        }
+      })
+  );
+  res.json(out);
 });
 
 // エラーハンドラ
@@ -1703,6 +1962,9 @@ const server = app.listen(PORT, HOST, () => {
     }
   }
   openBrowser(url);
+
+  // 予約送信ワーカー
+  setInterval(() => processOutbox().catch(() => {}), OUTBOX_INTERVAL_MS);
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {

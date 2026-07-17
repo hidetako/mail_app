@@ -368,6 +368,7 @@ async function imapCheck(fn) {
     DATA_DIR: dataDir,
     HOME: homeDir,
     NO_BROWSER: '1',
+    OUTBOX_INTERVAL_MS: '500',
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
@@ -449,12 +450,15 @@ async function imapCheck(fn) {
     assert(seenOnServer === 2, `既読フラグが IMAP サーバーに反映される(=他のPCに同期) (実際: ${seenOnServer})`);
     await page.screenshot({ path: path.join(SHOT_DIR, '2-preview.png') });
 
-    console.log('== 6. HTML メールの表示 ==');
+    console.log('== 6. HTML メールの表示(確認してから表示) ==');
     await page.click('#list-items tr[data-uid] >> nth=0'); // 最新 = HTML メール
+    await page.waitForSelector('#preview-pane .html-banner', { timeout: 10000 });
+    assert(true, 'HTMLメールはまず確認バナーが表示される');
+    await page.click('#preview-pane .show-html-btn');
     await page.waitForSelector('#preview-pane iframe', { timeout: 10000 });
     const frame = await (await page.$('#preview-pane iframe')).contentFrame();
     const h1 = await frame.textContent('h1');
-    assert(h1 === 'Digest', 'HTML メールが sandbox iframe で描画される');
+    assert(h1 === 'Digest', '「HTMLで表示」で sandbox iframe に描画される');
 
     console.log('== 7. 返信 → SMTP 送信 → 送信済みへ保存 ==');
     await page.click('#reply-btn');
@@ -1039,6 +1043,14 @@ async function imapCheck(fn) {
     await page.waitForFunction(() => !document.querySelector('#settings-dialog[open]'), {
       timeout: 10000,
     });
+    // reloadConfig → renderFolderPane で反映されるまで待つ
+    await page.waitForFunction(
+      () =>
+        [...document.querySelectorAll('#folder-pane .account-row .avatar')].some(
+          (el) => el.textContent === '院内'
+        ),
+      { timeout: 10000 }
+    );
     const avatarInfo = await page.$eval(
       '#folder-pane .account-row:has-text("テスト 太郎") .avatar',
       (el) => ({ text: el.textContent, bg: getComputedStyle(el).backgroundColor })
@@ -1049,6 +1061,205 @@ async function imapCheck(fn) {
       `アイコン背景色が反映される (実際: ${avatarInfo.bg})`
     );
     await page.screenshot({ path: path.join(SHOT_DIR, '6-marks-unified.png') });
+
+    console.log('== 17. 検索・未読・添付・PDF・予約送信・バッジ・写真・タブ ==');
+    // 検索(件名)
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr:has-text("Weekly digest")', { timeout: 10000 });
+    await page.fill('#mail-search', 'Weekly');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 1,
+      { timeout: 10000 }
+    );
+    const searchRow = await page.textContent('#list-items');
+    assert(searchRow.includes('Weekly digest'), '件名で検索できる');
+    await page.fill('#mail-search', '');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 2,
+      { timeout: 10000 }
+    );
+
+    // 未読のみフィルタ(1通を未読に戻してから)
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#unread-btn');
+    await page.click('#unread-btn');
+    await page.waitForSelector('#list-items tr.unread', { timeout: 5000 });
+    await page.click('#filter-unread');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 1,
+      { timeout: 10000 }
+    );
+    assert(true, '「未読のみ」で未読メールだけに絞り込める');
+    await page.click('#filter-unread'); // 解除
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 2,
+      { timeout: 10000 }
+    );
+
+    // 未読件数バッジ
+    await page.evaluate(() => refreshBadges());
+    await page.waitForSelector('#folder-pane .account-row:has-text("テスト 太郎") .badge', {
+      timeout: 10000,
+    });
+    const badgeText = await page.textContent(
+      '#folder-pane .account-row:has-text("テスト 太郎") .badge'
+    );
+    assert(badgeText === '1', `アカウントに未読件数バッジが出る (実際: ${badgeText})`);
+
+    // 添付ファイル送信
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    await page.fill('#compose-to', 'bob@example.com');
+    await page.fill('#compose-subject', '添付テスト');
+    await page.fill('#compose-text', '添付を送ります');
+    await page.setInputFiles('#compose-files', {
+      name: 'test-attachment.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('attachment content here'),
+    });
+    const chipText = await page.textContent('#compose-file-list');
+    assert(chipText.includes('test-attachment.txt'), '選択した添付ファイルが表示される');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(500);
+    const attParsed = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    assert(
+      attParsed.attachments.length === 1 &&
+        attParsed.attachments[0].filename === 'test-attachment.txt',
+      '添付ファイル付きで送信される'
+    );
+
+    // PDF付きメールの受信とプレビュー
+    const pdfBytes = Buffer.from(
+      '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF'
+    );
+    await imapCheck(async (client) => {
+      const boundary = 'bnd001';
+      const raw = [
+        'From: kaikei@example.co.jp',
+        'To: testuser@example.com',
+        'Subject: PDF report',
+        `Date: ${new Date().toUTCString()}`,
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        'Report attached.',
+        `--${boundary}`,
+        'Content-Type: application/pdf; name="report.pdf"',
+        'Content-Disposition: attachment; filename="report.pdf"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        pdfBytes.toString('base64'),
+        `--${boundary}--`,
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("PDF report")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("PDF report")');
+    await page.waitForSelector('#preview-pane .attachment-row', { timeout: 10000 });
+    const attRow = await page.textContent('#preview-pane .attachment-row');
+    assert(attRow.includes('report.pdf'), '受信メールの添付ファイルが表示される');
+    await page.click('#preview-pane .pdf-preview-btn');
+    await page.waitForSelector('#preview-pane .pdf-frame', { timeout: 5000 });
+    const pdfUrl = await page.$eval('#preview-pane .pdf-frame', (el) => el.dataset.url);
+    const pdfResp = await fetch(`http://localhost:${APP_PORT}${pdfUrl}`);
+    assert(
+      pdfResp.status === 200 &&
+        (pdfResp.headers.get('content-type') || '').includes('pdf'),
+      `PDFをアプリ内でプレビューできる (content-type: ${pdfResp.headers.get('content-type')})`
+    );
+
+    // 予約送信: 未来の予約 → 一覧に出る → キャンセル
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    await page.fill('#compose-to', 'future@example.com');
+    await page.fill('#compose-text', '予約送信テスト');
+    const future = new Date(Date.now() + 3 * 60000);
+    const pad = (n) => String(n).padStart(2, '0');
+    await page.fill(
+      '#compose-sendat',
+      `${future.getFullYear()}-${pad(future.getMonth() + 1)}-${pad(future.getDate())}T${pad(future.getHours())}:${pad(future.getMinutes())}`
+    );
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForSelector('#folder-pane .outbox-row', { timeout: 10000 });
+    assert(true, '予約するとフォルダペインに「送信予約」が表示される');
+    await page.click('#folder-pane .outbox-row');
+    await page.waitForSelector('#outbox-dialog[open]');
+    const outboxRow = await page.textContent('#outbox-items');
+    assert(outboxRow.includes('future@example.com'), '予約一覧に宛先と日時が表示される');
+    await page.click('#outbox-items button');
+    await page.waitForFunction(
+      () => !document.querySelector('#outbox-items tr td:first-child') ||
+        document.querySelector('#outbox-items').textContent.includes('ありません'),
+      { timeout: 5000 }
+    );
+    assert(true, '予約をキャンセルできる');
+    await page.click('#outbox-dialog .cancel');
+
+    // 予約送信: 期限が来たら自動送信される(APIで過去時刻を登録 → ワーカーが送信)
+    const preCount = smtpReceived.length;
+    const acctList = await fetch(`http://localhost:${APP_PORT}/api/config`).then((r) => r.json());
+    const mainAcc = acctList.accounts.find((a) => a.email === USER);
+    await fetch(`http://localhost:${APP_PORT}/api/outbox`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account: mainAcc.id,
+        to: 'scheduled@example.com',
+        subject: '予約送信(自動)',
+        text: '時間になったので送信',
+        sendAt: new Date(Date.now() - 1000).toISOString(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 2000)); // ワーカー(500ms間隔)を待つ
+    assert(
+      smtpReceived.length === preCount + 1 &&
+        smtpReceived[smtpReceived.length - 1].to.includes('scheduled@example.com'),
+      '予約時刻になると自動送信される'
+    );
+
+    // 差出人の写真: アドレス帳に写真を登録すると表示に使われる
+    const tinyPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    await fetch(`http://localhost:${APP_PORT}/api/contacts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'ニュース配信',
+        email: 'newsletter@example.org',
+        photo: tinyPng,
+      }),
+    });
+    await page.evaluate(() => reloadContacts());
+    await page.waitForTimeout(300);
+    await page.click('#list-items tr:has-text("Weekly digest")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const hasPhoto = await page.$('#preview-pane .avatar-img');
+    assert(Boolean(hasPhoto), '写真のある差出人はアイコンが写真になる');
+
+    // ダブルクリックでメールを別タブに開く
+    await page.dblclick('#list-items tr:has-text("PDF report")');
+    await page.waitForSelector('#msg-tabs .msg-tab.active', { timeout: 5000 });
+    const tabView = await page.evaluate(() => document.body.dataset.view);
+    assert(tabView === 'msgtab', 'ダブルクリックでメールが別タブに開く');
+    await page.waitForSelector('#tab-content .mail-header', { timeout: 10000 });
+    const tabContent = await page.textContent('#tab-content');
+    assert(tabContent.includes('PDF report'), 'タブにメールの内容が表示される');
+    await page.click('.tab[data-view="mail"]'); // 一覧に戻ってもタブは残る
+    const tabStill = await page.$('#msg-tabs .msg-tab');
+    assert(Boolean(tabStill), '一覧に戻ってもタブは開いたまま残る');
+    await page.click('#msg-tabs .msg-tab .tab-close');
+    const tabGone = await page.$('#msg-tabs .msg-tab');
+    assert(!tabGone, '× でタブを閉じられる');
+    await page.screenshot({ path: path.join(SHOT_DIR, '7-final.png') });
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
