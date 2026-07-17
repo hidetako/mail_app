@@ -334,6 +334,9 @@ body[data-layout="threecol"] #resizer-split {
   color: var(--accent-dark);
 }
 
+/* 一覧の添付マーク */
+.att-clip { margin-right: 4px; font-size: 12px; }
+
 /* 統合トレイのアカウントチップ */
 .acc-chip {
   display: inline-block;
@@ -720,6 +723,14 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
 /* 添付ファイル */
 .attachment-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 .attachment-row a { color: var(--accent-dark); }
+.attachment-row .zip-all {
+  font-weight: 600;
+  border: 1px solid var(--accent);
+  background: var(--accent-light);
+  border-radius: 6px;
+  padding: 3px 12px;
+  text-decoration: none;
+}
 .pdf-preview-btn { padding: 2px 10px; border: 1px solid var(--border); background: #fff; font-size: 12px; }
 .pdf-frame {
   width: 100%;

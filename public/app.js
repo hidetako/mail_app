@@ -573,6 +573,16 @@ function renderAttachments(container, msg, accId, mailbox) {
   if (!msg.attachments?.length) return;
   const box = document.createElement('div');
   box.className = 'attachments';
+  // 2件以上は一括ダウンロード(ZIP)ボタンを出す
+  if (msg.attachments.length >= 2) {
+    const zipUrl =
+      `/api/messages/${msg.uid}/attachments.zip` +
+      `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
+    const all = document.createElement('div');
+    all.className = 'attachment-row';
+    all.innerHTML = `<a class="zip-all" href="${zipUrl}" download>⬇ すべてダウンロード (${msg.attachments.length}件をZIPで)</a>`;
+    box.appendChild(all);
+  }
   msg.attachments.forEach((a, i) => {
     const url =
       `/api/messages/${msg.uid}/attachment/${i}` +
@@ -638,7 +648,9 @@ function buildMessageRow(msg) {
     <td class="dot"><span></span></td>
     <td class="mark mark-star ${msg.flagged ? 'on' : ''}" title="重要">★</td>
     <td class="mark mark-reply ${msg.needsReply ? 'on' : ''}" title="要返信">↩</td>
-    <td>${accChip}${escapeHtml(msg.subject)}</td>
+    <td>${accChip}${
+      msg.hasAttachment ? '<span class="att-clip" title="添付ファイルあり">📎</span>' : ''
+    }${escapeHtml(msg.subject)}</td>
     <td class="dim" title="${escapeHtml(corr)}">${escapeHtml(displayName(corr))}</td>
     <td class="dim">${formatDate(msg.date)}</td>`;
   tr.querySelector('.mark-star').onclick = (e) => {

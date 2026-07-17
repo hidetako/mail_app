@@ -1195,6 +1195,23 @@ async function imapCheck(fn) {
     });
     await page.click('#refresh-btn');
     await page.waitForSelector('#list-items tr:has-text("PDF report")', { timeout: 10000 });
+    const clip = await page.$('#list-items tr:has-text("PDF report") .att-clip');
+    assert(Boolean(clip), '一覧に添付ファイルの有無(📎)が表示される');
+    const noClip = await page.$('#list-items tr:has-text("ご確認お願いします") .att-clip');
+    assert(!noClip, '添付なしのメールには📎が付かない');
+    // 添付ファイル名でも検索できる
+    await page.fill('#mail-search', 'report.pdf');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 1,
+      { timeout: 10000 }
+    );
+    const attSearchRow = await page.textContent('#list-items');
+    assert(attSearchRow.includes('PDF report'), '添付ファイル名で検索できる');
+    await page.fill('#mail-search', '');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length >= 3,
+      { timeout: 10000 }
+    );
     await page.click('#list-items tr:has-text("PDF report")');
     await page.waitForSelector('#preview-pane .attachment-row', { timeout: 10000 });
     const attRow = await page.textContent('#preview-pane .attachment-row');
@@ -1208,6 +1225,67 @@ async function imapCheck(fn) {
         (pdfResp.headers.get('content-type') || '').includes('pdf'),
       `PDFをアプリ内でプレビューできる (content-type: ${pdfResp.headers.get('content-type')})`
     );
+
+    // 複数添付の一括ダウンロード(ZIP)
+    await imapCheck(async (client) => {
+      const b = 'bnd002';
+      const raw = [
+        'From: shiryou@example.co.jp',
+        'To: testuser@example.com',
+        'Subject: Two attachments',
+        `Date: ${new Date().toUTCString()}`,
+        `Content-Type: multipart/mixed; boundary="${b}"`,
+        '',
+        `--${b}`,
+        'Content-Type: text/plain',
+        '',
+        'Two files attached.',
+        `--${b}`,
+        'Content-Type: text/plain; name="alpha.txt"',
+        'Content-Disposition: attachment; filename="alpha.txt"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from('alpha content').toString('base64'),
+        `--${b}`,
+        'Content-Type: text/plain; name="beta.txt"',
+        'Content-Disposition: attachment; filename="beta.txt"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from('beta content').toString('base64'),
+        `--${b}--`,
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Two attachments")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Two attachments")');
+    await page.waitForSelector('#preview-pane .zip-all', { timeout: 10000 });
+    assert(true, '複数添付には「すべてダウンロード」ボタンが出る');
+    const zipHref = await page.$eval('#preview-pane .zip-all', (el) => el.getAttribute('href'));
+    const zipResp = await fetch(`http://localhost:${APP_PORT}${zipHref}`);
+    const zipBuf = Buffer.from(await zipResp.arrayBuffer());
+    assert(
+      zipResp.status === 200 &&
+        (zipResp.headers.get('content-type') || '').includes('zip') &&
+        zipBuf.slice(0, 2).toString() === 'PK',
+      '一括ダウンロードでZIPが返る'
+    );
+    const zipTmp = path.join(os.tmpdir(), `mailapp-test-${Date.now()}.zip`);
+    fs.writeFileSync(zipTmp, zipBuf);
+    const unzipOut = require('child_process')
+      .execSync(`unzip -l "${zipTmp}"`)
+      .toString();
+    require('child_process').execSync(`unzip -t "${zipTmp}"`); // CRC検証(失敗すればthrow)
+    fs.rmSync(zipTmp, { force: true });
+    assert(
+      unzipOut.includes('alpha.txt') && unzipOut.includes('beta.txt'),
+      'ZIPに全添付ファイルが含まれ、破損がない'
+    );
+    // 1件だけの添付には一括ボタンは出ない
+    await page.click('#list-items tr:has-text("PDF report")');
+    await page.waitForSelector('#preview-pane .attachment-row', { timeout: 10000 });
+    const singleZipBtn = await page.$('#preview-pane .zip-all');
+    assert(!singleZipBtn, '添付1件のときは一括ボタンを出さない');
 
     // 予約送信: 未来の予約 → 一覧に出る → キャンセル
     await page.click('#compose-btn');

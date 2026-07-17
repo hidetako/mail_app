@@ -16,6 +16,7 @@ const nodemailer = require('nodemailer');
 const initSqlJs = require('sql.js');
 const Anthropic = require('@anthropic-ai/sdk');
 const { Pop3Client } = require('./lib/pop3');
+const { buildZip } = require('./lib/zip');
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替え可能
@@ -294,9 +295,20 @@ async function pop3Refresh(account) {
         from: parsed.from?.text || '',
         to: parsed.to?.text || '',
         date: (parsed.date || new Date()).toISOString(),
+        hasAttachment: (parsed.attachments || []).length > 0,
       };
     }
   });
+  // 旧バージョンで取り込んだ分の添付有無を補完
+  for (const [id, m] of Object.entries(index)) {
+    if (m.hasAttachment !== undefined) continue;
+    try {
+      const parsed = await simpleParser(fs.readFileSync(path.join(dir, id + '.eml')));
+      m.hasAttachment = (parsed.attachments || []).length > 0;
+    } catch {
+      m.hasAttachment = false;
+    }
+  }
   savePop3Index(account.id, index);
   return index;
 }
@@ -1455,6 +1467,14 @@ async function searchAttachmentUids(client, q) {
   return uids;
 }
 
+// 添付ファイルを含むかどうか(構造を走査)
+function hasAttachmentNode(node) {
+  if (!node) return false;
+  if (node.disposition === 'attachment') return true;
+  if (node.dispositionParameters?.filename || node.parameters?.name) return true;
+  return (node.childNodes || []).some(hasAttachmentNode);
+}
+
 function imapMsgToJson(msg) {
   return {
     uid: msg.uid,
@@ -1465,8 +1485,11 @@ function imapMsgToJson(msg) {
     seen: msg.flags.has('\\Seen'),
     flagged: msg.flags.has('\\Flagged'),
     needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
+    hasAttachment: hasAttachmentNode(msg.bodyStructure),
   };
 }
+
+const LIST_FETCH_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true };
 
 // POP3のローカル取り込み分を検索・フィルタ
 function filterPop3Entries(account, index, q, unseenOnly) {
@@ -1527,6 +1550,8 @@ app.get('/api/messages', async (req, res, next) => {
         seen: m.seen,
         flagged: Boolean(m.flagged),
         needsReply: Boolean(m.needsReply),
+      hasAttachment: Boolean(m.hasAttachment),
+        hasAttachment: Boolean(m.hasAttachment),
       }));
       return res.json({ total, page, pageSize, messages });
     }
@@ -1543,11 +1568,7 @@ app.get('/api/messages', async (req, res, next) => {
           const uids = found.slice(-300);
           const messages = [];
           if (uids.length) {
-            for await (const msg of client.fetch(uids.join(','), {
-              uid: true,
-              envelope: true,
-              flags: true,
-            }, { uid: true })) {
+            for await (const msg of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
               messages.push(imapMsgToJson(msg));
             }
           }
@@ -1566,11 +1587,7 @@ app.get('/api/messages', async (req, res, next) => {
         const start = Math.max(1, end - pageSize + 1);
         if (end < 1) return { total, page, pageSize, messages: [] };
         const messages = [];
-        for await (const msg of client.fetch(`${start}:${end}`, {
-          uid: true,
-          envelope: true,
-          flags: true,
-        })) {
+        for await (const msg of client.fetch(`${start}:${end}`, LIST_FETCH_FIELDS)) {
           messages.push(imapMsgToJson(msg));
         }
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -1653,34 +1670,41 @@ app.get('/api/messages/:uid', async (req, res, next) => {
 });
 
 // 既読/未読の切り替え
+// メッセージを取得してパースする(添付取得用の共通処理)
+async function parseFullMessage(account, uidParam, mailbox) {
+  if (isPop3(account)) {
+    const emlPath = path.join(pop3Paths(account.id).dir, String(uidParam) + '.eml');
+    if (!fs.existsSync(emlPath)) {
+      const err = new Error('メールが見つかりません');
+      err.status = 404;
+      throw err;
+    }
+    return simpleParser(fs.readFileSync(emlPath));
+  }
+  const uid = Number(uidParam);
+  return withImap(account.id, async (client) => {
+    const lock = await client.getMailboxLock(mailbox);
+    try {
+      const raw = await client.download(String(uid), undefined, { uid: true });
+      if (!raw?.content) {
+        const err = new Error('メールが見つかりません');
+        err.status = 404;
+        throw err;
+      }
+      return simpleParser(raw.content);
+    } finally {
+      lock.release();
+    }
+  });
+}
+
 // 添付ファイルの取得(ダウンロード/プレビュー用)
 app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   const idx = Number(req.params.idx);
   try {
     const account = getAccount(req.query.account);
-    let parsed;
-    if (isPop3(account)) {
-      const emlPath = path.join(pop3Paths(account.id).dir, String(req.params.uid) + '.eml');
-      if (!fs.existsSync(emlPath)) return res.status(404).json({ error: 'メールが見つかりません' });
-      parsed = await simpleParser(fs.readFileSync(emlPath));
-    } else {
-      const uid = Number(req.params.uid);
-      parsed = await withImap(req.query.account, async (client) => {
-        const lock = await client.getMailboxLock(mailbox);
-        try {
-          const raw = await client.download(String(uid), undefined, { uid: true });
-          if (!raw?.content) {
-            const err = new Error('メールが見つかりません');
-            err.status = 404;
-            throw err;
-          }
-          return simpleParser(raw.content);
-        } finally {
-          lock.release();
-        }
-      });
-    }
+    const parsed = await parseFullMessage(account, req.params.uid, mailbox);
     const att = (parsed.attachments || [])[idx];
     if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
     res.set('Content-Type', att.contentType || 'application/octet-stream');
@@ -1689,6 +1713,29 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
       `inline; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment')}`
     );
     res.send(att.content);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 添付ファイルの一括ダウンロード(ZIP)
+app.get('/api/messages/:uid/attachments.zip', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  try {
+    const account = getAccount(req.query.account);
+    const parsed = await parseFullMessage(account, req.params.uid, mailbox);
+    const atts = parsed.attachments || [];
+    if (!atts.length) return res.status(404).json({ error: '添付ファイルがありません' });
+    const zip = buildZip(
+      atts.map((a, i) => ({ name: a.filename || `attachment-${i + 1}`, data: a.content }))
+    );
+    const zipName = `${(parsed.subject || 'attachments').slice(0, 40)}.zip`;
+    res.set('Content-Type', 'application/zip');
+    res.set(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`
+    );
+    res.send(zip);
   } catch (err) {
     next(err);
   }
@@ -1752,6 +1799,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
       seen: Boolean(m.seen),
       flagged: Boolean(m.flagged),
       needsReply: Boolean(m.needsReply),
+      hasAttachment: Boolean(m.hasAttachment),
     }));
   }
   const client = createImapClient(account);
@@ -1763,11 +1811,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
       if (q || unseenOnly) {
         const uids = (await searchImapUids(client, q, unseenOnly)).slice(-limit);
         if (uids.length) {
-          for await (const msg of client.fetch(uids.join(','), {
-            uid: true,
-            envelope: true,
-            flags: true,
-          }, { uid: true })) {
+          for await (const msg of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
             messages.push(imapMsgToJson(msg));
           }
         }
@@ -1776,11 +1820,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
       const total = client.mailbox.exists;
       if (!total) return [];
       const start = Math.max(1, total - limit + 1);
-      for await (const msg of client.fetch(`${start}:${total}`, {
-        uid: true,
-        envelope: true,
-        flags: true,
-      })) {
+      for await (const msg of client.fetch(`${start}:${total}`, LIST_FETCH_FIELDS)) {
         messages.push(imapMsgToJson(msg));
       }
       return messages;
@@ -2054,6 +2094,7 @@ app.get('/api/needs-reply', async (req, res, next) => {
                 seen: Boolean(m.seen),
                 flagged: Boolean(m.flagged),
                 needsReply: true,
+                hasAttachment: Boolean(m.hasAttachment),
               }));
           } else {
             const client = createImapClient(a);
@@ -2081,11 +2122,7 @@ app.get('/api/needs-reply', async (req, res, next) => {
                   }
                 }
                 if (uids.length) {
-                  for await (const m of client.fetch(uids.join(','), {
-                    uid: true,
-                    envelope: true,
-                    flags: true,
-                  }, { uid: true })) {
+                  for await (const m of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
                     messages.push(imapMsgToJson(m));
                   }
                 }
