@@ -146,6 +146,33 @@ main[hidden] { display: none; }
   font-size: 11px;
   font-weight: bold;
 }
+.avatar.avatar-multi { border-radius: 6px; font-size: 9px; width: auto; min-width: 22px; padding: 0 4px; }
+.avatar.avatar-unified { background: transparent; font-size: 15px; }
+.account-row.unified-row.active-unified {
+  background: var(--accent-light);
+  border-radius: 6px;
+}
+
+/* アカウント設定のアイコンプレビュー */
+.avatar-preview-label { display: flex; flex-direction: column; gap: 6px; }
+#cfg-avatar-preview {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: bold;
+}
+#cfg-avatar-preview.avatar-multi { border-radius: 6px; width: auto; min-width: 26px; padding: 0 5px; font-size: 10px; }
+#cfg-avatar-color { padding: 2px !important; height: 32px; }
+
+/* 自分にBCC */
+.bcc-self { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-dim); margin: 0 !important; }
+.bcc-self input { width: auto !important; margin: 0 !important; }
 .account-row .label {
   white-space: nowrap;
   overflow: hidden;
@@ -228,7 +255,7 @@ main[hidden] { display: none; }
   margin-right: 4px;
 }
 
-/* メール一覧+プレビュー(縦分割) */
+/* メール一覧+プレビュー(上下分割 / 縦3列) */
 #mail-right {
   flex: 1;
   display: flex;
@@ -242,6 +269,33 @@ main[hidden] { display: none; }
   flex-direction: column;
   background: #fff;
   border-bottom: 1px solid var(--border);
+}
+body[data-layout="threecol"] #mail-right { flex-direction: row; }
+body[data-layout="threecol"] #list-pane {
+  height: auto !important;
+  min-height: 0;
+  min-width: 240px;
+  border-bottom: none;
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+/* ペイン幅のドラッグ調整 */
+.resizer {
+  flex-shrink: 0;
+  background: transparent;
+  transition: background 0.15s;
+  z-index: 5;
+}
+.resizer:hover { background: var(--accent-light); }
+#resizer-folder { width: 5px; margin-left: -5px; cursor: col-resize; }
+#resizer-split { height: 5px; margin-top: -5px; cursor: row-resize; }
+body[data-layout="threecol"] #resizer-split {
+  height: auto;
+  width: 5px;
+  margin-top: 0;
+  margin-left: -5px;
+  cursor: col-resize;
 }
 #message-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 #message-table thead th {
@@ -258,8 +312,39 @@ main[hidden] { display: none; }
 #list-pane { overflow: hidden; }
 #list-scroll { flex: 1; overflow-y: auto; }
 .col-dot { width: 26px; text-align: center; }
+.col-mark { width: 26px; text-align: center; }
 .col-corr { width: 26%; }
 .col-date { width: 90px; }
+
+/* 重要(★)/要返信(↩)マーク */
+#message-table td.mark {
+  text-align: center;
+  cursor: pointer;
+  color: #d0d0d5;
+  font-weight: normal;
+}
+#message-table td.mark:hover { color: var(--text-dim); }
+#message-table td.mark-star.on { color: #e6a817; }
+#message-table td.mark-reply.on { color: #e05d2d; }
+#message-table tbody tr.selected td.mark { color: #ffffff88; }
+#message-table tbody tr.selected td.mark.on { color: #fff; }
+.mail-actions button.mark-on {
+  background: var(--accent-light) !important;
+  border-color: var(--accent) !important;
+  color: var(--accent-dark);
+}
+
+/* 統合トレイのアカウントチップ */
+.acc-chip {
+  display: inline-block;
+  border-radius: 8px;
+  padding: 0 7px;
+  color: #fff;
+  font-size: 10px;
+  margin-right: 6px;
+  vertical-align: 1px;
+  font-weight: normal;
+}
 #message-table tbody tr {
   cursor: pointer;
   border-bottom: 1px solid var(--border-light);

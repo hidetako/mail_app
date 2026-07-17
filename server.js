@@ -111,6 +111,8 @@ function accountSummary(a) {
     email: a.email || a.user,
     user: a.user,
     type: a.type || 'imap',
+    avatarColor: a.avatarColor || '',
+    avatarText: a.avatarText || '',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
     hasPass: Boolean(a.pass),
@@ -750,6 +752,8 @@ function accountDefs(config) {
     email: a.email || a.user,
     user: a.user,
     type: a.type || 'imap',
+    avatarColor: a.avatarColor || '',
+    avatarText: a.avatarText || '',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
   }));
@@ -852,6 +856,8 @@ async function syncPull() {
           local.type = r.type === 'pop3' ? 'pop3' : 'imap';
           local.imap = r.imap;
           local.smtp = r.smtp;
+          if (r.avatarColor !== undefined) local.avatarColor = r.avatarColor;
+          if (r.avatarText !== undefined) local.avatarText = r.avatarText;
         }
       }
       stamps.accounts = remote.accounts;
@@ -966,7 +972,8 @@ app.get('/api/config', (req, res) => {
 
 // アカウントの追加・更新
 app.post('/api/accounts', async (req, res) => {
-  const { id, name, email, user, pass, imap, smtp, signature, type } = req.body || {};
+  const { id, name, email, user, pass, imap, smtp, signature, type, avatarColor, avatarText } =
+    req.body || {};
   if (!user || !imap?.host || !smtp?.host) {
     return res
       .status(400)
@@ -983,6 +990,12 @@ app.post('/api/accounts', async (req, res) => {
     type: recvType,
     pass: pass || existing?.pass || '',
     signature: signature !== undefined ? String(signature) : existing?.signature || '',
+    avatarColor:
+      avatarColor !== undefined ? String(avatarColor) : existing?.avatarColor || '',
+    avatarText:
+      avatarText !== undefined
+        ? String(avatarText).slice(0, 3)
+        : existing?.avatarText || '',
     imap: {
       host: imap.host,
       port: Number(imap.port) || (recvType === 'pop3' ? 995 : 993),
@@ -1318,6 +1331,8 @@ app.get('/api/messages', async (req, res, next) => {
           to: m.to,
           date: m.date,
           seen: m.seen,
+          flagged: Boolean(m.flagged),
+          needsReply: Boolean(m.needsReply),
         }));
       return res.json({ total, page, pageSize, messages });
     }
@@ -1343,6 +1358,8 @@ app.get('/api/messages', async (req, res, next) => {
             to: addressToText(msg.envelope.to),
             date: msg.envelope.date,
             seen: msg.flags.has('\\Seen'),
+            flagged: msg.flags.has('\\Flagged'),
+            needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
           });
         }
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -1423,16 +1440,21 @@ app.get('/api/messages/:uid', async (req, res, next) => {
 });
 
 // 既読/未読の切り替え
+// 既読/重要(★)/要返信(↩)フラグの切り替え
+const FLAG_NAMES = { seen: '\\Seen', flagged: '\\Flagged', needsReply: 'NeedsReply' };
+
 app.post('/api/messages/:uid/flags', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
-  const { seen } = req.body || {};
+  const body = req.body || {};
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
       const index = loadPop3Index(account.id);
       const entry = index[String(req.params.uid)];
       if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
-      entry.seen = Boolean(seen);
+      for (const key of Object.keys(FLAG_NAMES)) {
+        if (body[key] !== undefined) entry[key] = Boolean(body[key]);
+      }
       savePop3Index(account.id, index);
       return res.json({ ok: true });
     }
@@ -1440,16 +1462,110 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
     await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
-        if (seen) {
-          await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
-        } else {
-          await client.messageFlagsRemove(uid, ['\\Seen'], { uid: true });
+        for (const [key, flag] of Object.entries(FLAG_NAMES)) {
+          if (body[key] === undefined) continue;
+          if (body[key]) {
+            await client.messageFlagsAdd(uid, [flag], { uid: true });
+          } else {
+            await client.messageFlagsRemove(uid, [flag], { uid: true });
+          }
         }
       } finally {
         lock.release();
       }
     });
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示
+async function listInboxMessages(account, limit = 50) {
+  if (isPop3(account)) {
+    let index;
+    try {
+      index = await pop3Refresh(account);
+    } catch {
+      index = loadPop3Index(account.id);
+    }
+    return Object.entries(index).map(([id, m]) => ({
+      uid: id,
+      subject: m.subject,
+      from: m.from,
+      to: m.to,
+      date: m.date,
+      seen: Boolean(m.seen),
+      flagged: Boolean(m.flagged),
+      needsReply: Boolean(m.needsReply),
+    }));
+  }
+  const client = createImapClient(account);
+  await client.connect();
+  try {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const total = client.mailbox.exists;
+      if (!total) return [];
+      const start = Math.max(1, total - limit + 1);
+      const messages = [];
+      for await (const msg of client.fetch(`${start}:${total}`, {
+        uid: true,
+        envelope: true,
+        flags: true,
+      })) {
+        messages.push({
+          uid: msg.uid,
+          subject: msg.envelope.subject || '(件名なし)',
+          from: addressToText(msg.envelope.from),
+          to: addressToText(msg.envelope.to),
+          date: msg.envelope.date,
+          seen: msg.flags.has('\\Seen'),
+          flagged: msg.flags.has('\\Flagged'),
+          needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
+        });
+      }
+      return messages;
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+app.get('/api/unified', async (req, res, next) => {
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const pageSize = 50;
+  try {
+    const config = loadConfig();
+    const targets = config.accounts.filter((a) => a.pass);
+    const results = await Promise.all(
+      targets.map(async (a) => {
+        try {
+          const messages = await listInboxMessages(a);
+          return messages.map((m) => ({
+            ...m,
+            account: {
+              id: a.id,
+              name: a.name || a.email || a.user,
+              avatarColor: a.avatarColor || '',
+              avatarText: a.avatarText || '',
+            },
+          }));
+        } catch (err) {
+          console.log(`統合受信トレイ: ${a.email || a.user} の取得に失敗 (${err.message})`);
+          return [];
+        }
+      })
+    );
+    const all = results.flat().sort((a, b) => new Date(b.date) - new Date(a.date));
+    res.json({
+      total: all.length,
+      page,
+      pageSize,
+      messages: all.slice((page - 1) * pageSize, page * pageSize),
+    });
   } catch (err) {
     next(err);
   }
@@ -1493,7 +1609,7 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
 
 // メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
 app.post('/api/send', async (req, res, next) => {
-  const { account: accountId, to, subject, text } = req.body || {};
+  const { account: accountId, to, subject, text, bccSelf } = req.body || {};
   if (!to || !text) {
     return res.status(400).json({ error: '宛先と本文は必須です' });
   }
@@ -1511,6 +1627,8 @@ app.post('/api/send', async (req, res, next) => {
     const info = await transporter.sendMail({
       from,
       to,
+      // 自分にBCC(控え)。POP3等で送信控えを残すため
+      bcc: bccSelf ? account.email || account.user : undefined,
       subject: subject || '(件名なし)',
       text,
     });

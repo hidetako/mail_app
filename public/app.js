@@ -18,7 +18,72 @@ const state = {
   abookGroup: null, // アドレス帳の絞り込み中グループ(null=すべて, '__none'=グループなし)
   selectedContacts: new Set(),
   filteredContacts: [],
+  unified: false, // 統合受信トレイ表示中
+  ui: null, // レイアウト等のUI設定(localStorage)
 };
+
+// ---- UI設定(レイアウト・ペイン幅)。端末ごとの好みなので localStorage に保存 ----
+
+function loadUi() {
+  let ui = null;
+  try {
+    ui = JSON.parse(localStorage.getItem('mailapp-ui'));
+  } catch {}
+  state.ui = { layout: 'classic', folderW: 220, listH: 0, listW: 400, bccSelf: true, ...ui };
+}
+
+function saveUi() {
+  localStorage.setItem('mailapp-ui', JSON.stringify(state.ui));
+}
+
+function applyLayout() {
+  const ui = state.ui;
+  document.body.dataset.layout = ui.layout;
+  $('#folder-pane').style.width = `${ui.folderW}px`;
+  const list = $('#list-pane');
+  if (ui.layout === 'threecol') {
+    list.style.height = 'auto';
+    list.style.width = `${ui.listW}px`;
+  } else {
+    list.style.width = 'auto';
+    list.style.height = ui.listH > 0 ? `${ui.listH}px` : '45%';
+  }
+}
+
+function initResizers() {
+  const drag = (resizer, onMove) => {
+    resizer.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const move = (ev) => onMove(ev);
+      const up = () => {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        saveUi();
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  };
+  drag($('#resizer-folder'), (e) => {
+    state.ui.folderW = Math.min(420, Math.max(140, e.clientX));
+    applyLayout();
+  });
+  drag($('#resizer-split'), (e) => {
+    const rect = $('#mail-right').getBoundingClientRect();
+    if (state.ui.layout === 'threecol') {
+      state.ui.listW = Math.min(rect.width - 200, Math.max(240, e.clientX - rect.left));
+    } else {
+      state.ui.listH = Math.min(rect.height - 120, Math.max(100, e.clientY - rect.top));
+    }
+    applyLayout();
+  });
+  $('#layout-btn').onclick = () => {
+    state.ui.layout = state.ui.layout === 'threecol' ? 'classic' : 'threecol';
+    saveUi();
+    applyLayout();
+    toast(state.ui.layout === 'threecol' ? '縦3列レイアウトに切り替えました' : '上下分割レイアウトに切り替えました');
+  };
+}
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
@@ -162,20 +227,37 @@ async function reloadConfig() {
   renderFolderPane();
 }
 
+function avatarHtml(acc) {
+  const text = acc.avatarText || ((acc.name || acc.email || '?')[0] || '?').toUpperCase();
+  const style = acc.avatarColor ? ` style="background:${escapeHtml(acc.avatarColor)}"` : '';
+  const cls = text.length > 1 ? 'avatar avatar-multi' : 'avatar';
+  return `<span class="${cls}"${style}>${escapeHtml(text)}</span>`;
+}
+
 function renderFolderPane() {
   const pane = $('#folder-pane');
   pane.innerHTML = '';
+
+  // 統合受信トレイ(パスワード設定済みアカウントが2つ以上のとき)
+  if (state.accounts.filter((a) => a.hasPass).length >= 2) {
+    const uni = document.createElement('div');
+    uni.className = 'account-row unified-row' + (state.unified ? ' active-unified' : '');
+    uni.innerHTML = `<span class="avatar avatar-unified">📥</span><span class="label">すべての受信トレイ</span>`;
+    uni.onclick = () => selectUnified();
+    pane.appendChild(uni);
+  }
+
   for (const acc of state.accounts) {
     const row = document.createElement('div');
     row.className = 'account-row';
     row.innerHTML = `
-      <span class="avatar">${escapeHtml((acc.name || acc.email)[0] || '?').toUpperCase()}</span>
+      ${avatarHtml(acc)}
       <span class="label" title="${escapeHtml(acc.email)}">${escapeHtml(acc.name || acc.email)}</span>
       ${acc.hasPass ? '' : '<span class="warn" title="パスワード未設定">🔑</span>'}`;
     row.onclick = () => selectAccount(acc.id);
     pane.appendChild(row);
 
-    if (acc.id === state.accountId) {
+    if (acc.id === state.accountId && !state.unified) {
       for (const box of state.folders) {
         const depth = box.delimiter ? box.path.split(box.delimiter).length - 1 : 0;
         const div = document.createElement('div');
@@ -195,6 +277,17 @@ function renderFolderPane() {
   }
 }
 
+function selectUnified() {
+  state.unified = true;
+  state.mailbox = 'INBOX';
+  state.mailboxSpecialUse = null;
+  state.page = 1;
+  state.selectedUid = null;
+  clearPreview();
+  renderFolderPane();
+  loadMessages();
+}
+
 async function selectAccount(accountId) {
   const acc = state.accounts.find((a) => a.id === accountId);
   if (!acc) return;
@@ -202,6 +295,7 @@ async function selectAccount(accountId) {
     openPasswordDialog(acc);
     return;
   }
+  state.unified = false;
   state.accountId = accountId;
   state.mailbox = 'INBOX';
   state.mailboxSpecialUse = null;
@@ -236,40 +330,79 @@ function clearPreview() {
     '<div class="placeholder">メッセージを選択してください</div>';
 }
 
+// メッセージの属するアカウントID(統合トレイでは行ごとに異なる)
+function msgAccountId(msg) {
+  return msg.account?.id || state.accountId;
+}
+
+// 重要(★)/要返信(↩)マークの切り替え
+async function toggleMark(msg, tr, key) {
+  const next = !msg[key];
+  await api(
+    `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(msgAccountId(msg))}` +
+      `&mailbox=${encodeURIComponent(state.unified ? 'INBOX' : state.mailbox)}`,
+    { method: 'POST', body: JSON.stringify({ [key]: next }) }
+  );
+  msg[key] = next;
+  const cell = tr.querySelector(key === 'flagged' ? '.mark-star' : '.mark-reply');
+  cell.classList.toggle('on', next);
+}
+
+function buildMessageRow(msg) {
+  const tr = document.createElement('tr');
+  tr.className = msg.seen ? '' : 'unread';
+  tr.dataset.uid = msg.uid;
+  const isSent = !state.unified && state.mailboxSpecialUse === '\\Sent';
+  const corr = isSent ? msg.to : msg.from;
+  const accChip = msg.account
+    ? `<span class="acc-chip" style="background:${escapeHtml(
+        msg.account.avatarColor || '#1373d9'
+      )}">${escapeHtml(msg.account.avatarText || msg.account.name.slice(0, 2))}</span>`
+    : '';
+  tr.innerHTML = `
+    <td class="dot"><span></span></td>
+    <td class="mark mark-star ${msg.flagged ? 'on' : ''}" title="重要">★</td>
+    <td class="mark mark-reply ${msg.needsReply ? 'on' : ''}" title="要返信">↩</td>
+    <td>${accChip}${escapeHtml(msg.subject)}</td>
+    <td class="dim" title="${escapeHtml(corr)}">${escapeHtml(displayName(corr))}</td>
+    <td class="dim">${formatDate(msg.date)}</td>`;
+  tr.querySelector('.mark-star').onclick = (e) => {
+    e.stopPropagation();
+    toggleMark(msg, tr, 'flagged').catch((err) => toast(`⚠️ ${err.message}`));
+  };
+  tr.querySelector('.mark-reply').onclick = (e) => {
+    e.stopPropagation();
+    toggleMark(msg, tr, 'needsReply').catch((err) => toast(`⚠️ ${err.message}`));
+  };
+  tr.onclick = () => openMessage(msg, tr);
+  return tr;
+}
+
 async function loadMessages() {
-  if (!state.accountId) return;
+  if (!state.accountId && !state.unified) return;
   const tbody = $('#list-items');
-  tbody.innerHTML = '<tr><td colspan="4">読み込み中…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="6">読み込み中…</td></tr>';
   setStatus('メッセージを受信中…');
   try {
-    const data = await api(
-      `/api/messages?account=${encodeURIComponent(state.accountId)}` +
-        `&mailbox=${encodeURIComponent(state.mailbox)}&page=${state.page}`
-    );
+    const data = state.unified
+      ? await api(`/api/unified?page=${state.page}`)
+      : await api(
+          `/api/messages?account=${encodeURIComponent(state.accountId)}` +
+            `&mailbox=${encodeURIComponent(state.mailbox)}&page=${state.page}`
+        );
     state.total = data.total;
     state.pageSize = data.pageSize;
     tbody.innerHTML = '';
     if (!data.messages.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="dim">メッセージはありません</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="dim">メッセージはありません</td></tr>';
     }
-    const isSent = state.mailboxSpecialUse === '\\Sent';
     for (const msg of data.messages) {
-      const tr = document.createElement('tr');
-      tr.className = msg.seen ? '' : 'unread';
-      tr.dataset.uid = msg.uid;
-      const corr = isSent ? msg.to : msg.from;
-      tr.innerHTML = `
-        <td class="dot"><span></span></td>
-        <td>${escapeHtml(msg.subject)}</td>
-        <td class="dim" title="${escapeHtml(corr)}">${escapeHtml(displayName(corr))}</td>
-        <td class="dim">${formatDate(msg.date)}</td>`;
-      tr.onclick = () => openMessage(msg, tr);
-      tbody.appendChild(tr);
+      tbody.appendChild(buildMessageRow(msg));
     }
     updatePager();
-    setStatus(`${folderLabel()}: 全 ${state.total} 件`);
+    setStatus(`${state.unified ? 'すべての受信トレイ' : folderLabel()}: 全 ${state.total} 件`);
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="4">⚠️ ${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6">⚠️ ${escapeHtml(err.message)}</td></tr>`;
     setStatus(`⚠️ ${err.message}`);
   }
 }
@@ -291,14 +424,16 @@ function updatePager() {
 
 async function openMessage(msgMeta, rowEl) {
   state.selectedUid = msgMeta.uid;
+  const accId = msgAccountId(msgMeta);
+  const mailbox = state.unified ? 'INBOX' : state.mailbox;
   $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
   rowEl.classList.add('selected');
   const view = $('#preview-pane');
   view.innerHTML = '<div class="placeholder">読み込み中…</div>';
   try {
     const msg = await api(
-      `/api/messages/${msgMeta.uid}?account=${encodeURIComponent(state.accountId)}` +
-        `&mailbox=${encodeURIComponent(state.mailbox)}`
+      `/api/messages/${msgMeta.uid}?account=${encodeURIComponent(accId)}` +
+        `&mailbox=${encodeURIComponent(mailbox)}`
     );
     rowEl.classList.remove('unread');
 
@@ -316,6 +451,8 @@ async function openMessage(msgMeta, rowEl) {
           </div>
           <div class="mail-actions">
             <button id="reply-btn">↩️ 返信</button>
+            <button id="mark-star-btn" class="${msgMeta.flagged ? 'mark-on' : ''}">⭐ 重要</button>
+            <button id="mark-reply-btn" class="${msgMeta.needsReply ? 'mark-on' : ''}">↩ 要返信</button>
             <button id="unread-btn">📩 未読にする</button>
             <button id="delete-btn">🗑️ 削除</button>
           </div>
@@ -355,10 +492,18 @@ async function openMessage(msgMeta, rowEl) {
         }
       );
     };
+    $('#mark-star-btn').onclick = async () => {
+      await toggleMark(msgMeta, rowEl, 'flagged');
+      $('#mark-star-btn').classList.toggle('mark-on', msgMeta.flagged);
+    };
+    $('#mark-reply-btn').onclick = async () => {
+      await toggleMark(msgMeta, rowEl, 'needsReply');
+      $('#mark-reply-btn').classList.toggle('mark-on', msgMeta.needsReply);
+    };
     $('#unread-btn').onclick = async () => {
       await api(
-        `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(state.accountId)}` +
-          `&mailbox=${encodeURIComponent(state.mailbox)}`,
+        `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(accId)}` +
+          `&mailbox=${encodeURIComponent(mailbox)}`,
         { method: 'POST', body: JSON.stringify({ seen: false }) }
       );
       rowEl.classList.add('unread');
@@ -367,8 +512,8 @@ async function openMessage(msgMeta, rowEl) {
     $('#delete-btn').onclick = async () => {
       if (!confirm('このメッセージを削除しますか?')) return;
       await api(
-        `/api/messages/${msg.uid}?account=${encodeURIComponent(state.accountId)}` +
-          `&mailbox=${encodeURIComponent(state.mailbox)}`,
+        `/api/messages/${msg.uid}?account=${encodeURIComponent(accId)}` +
+          `&mailbox=${encodeURIComponent(mailbox)}`,
         { method: 'DELETE' }
       );
       clearPreview();
@@ -430,6 +575,7 @@ function openCompose(prefill = {}, replyContext = null) {
     composeSignature = newSig;
   };
 
+  $('#compose-bcc-self').checked = state.ui.bccSelf !== false;
   $('#compose-error').textContent = '';
   $('#ai-instructions').value = '';
   $('#ai-compose-error').textContent = '';
@@ -454,6 +600,9 @@ $('#compose-form').onsubmit = async (e) => {
   const errEl = $('#compose-error');
   errEl.textContent = '送信中…';
   try {
+    const bccSelf = $('#compose-bcc-self').checked;
+    state.ui.bccSelf = bccSelf; // 次回のデフォルトとして記憶
+    saveUi();
     await api('/api/send', {
       method: 'POST',
       body: JSON.stringify({
@@ -461,6 +610,7 @@ $('#compose-form').onsubmit = async (e) => {
         to: $('#compose-to').value.trim(),
         subject: $('#compose-subject').value.trim(),
         text: $('#compose-text').value,
+        bccSelf,
       }),
     });
     $('#compose-dialog').close();
@@ -646,8 +796,23 @@ function fillSettingsForm(acc) {
   $('#cfg-smtp-port').value = acc?.smtp.port || 465;
   $('#cfg-smtp-sec').value = acc && acc.smtp.secure === false ? 'plain' : 'ssl';
   $('#cfg-signature').value = acc?.signature || '';
+  $('#cfg-avatar-color').value = acc?.avatarColor || '#1373d9';
+  $('#cfg-avatar-text').value = acc?.avatarText || '';
+  updateAvatarPreview(acc);
   $('#account-delete-btn').hidden = !acc;
 }
+
+function updateAvatarPreview(acc) {
+  const preview = $('#cfg-avatar-preview');
+  const text =
+    $('#cfg-avatar-text').value.trim() ||
+    ((acc?.name || acc?.email || $('#cfg-name').value || '?')[0] || '?').toUpperCase();
+  preview.textContent = text;
+  preview.style.background = $('#cfg-avatar-color').value;
+  preview.classList.toggle('avatar-multi', text.length > 1);
+}
+$('#cfg-avatar-color').oninput = () => updateAvatarPreview();
+$('#cfg-avatar-text').oninput = () => updateAvatarPreview();
 
 $('#settings-form').onsubmit = async (e) => {
   e.preventDefault();
@@ -665,6 +830,8 @@ $('#settings-form').onsubmit = async (e) => {
         type: $('#cfg-recv-type').value,
         pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
         signature: $('#cfg-signature').value.trim(),
+        avatarColor: $('#cfg-avatar-color').value,
+        avatarText: $('#cfg-avatar-text').value.trim(),
         imap: {
           host: $('#cfg-imap-host').value.trim(),
           port: $('#cfg-imap-port').value,
@@ -1096,6 +1263,9 @@ $$('dialog .cancel').forEach((btn) => {
 // ---- 初期化 ----
 
 async function init() {
+  loadUi();
+  applyLayout();
+  initResizers();
   initPasswordToggles();
   await reloadContacts().catch(() => {});
   await reloadAiConfig();

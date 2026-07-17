@@ -921,9 +921,9 @@ async function imapCheck(fn) {
     });
     assert(true, 'POP3アカウントの接続テストが通り保存できる');
 
-    // 受信
+    // 受信(POP3のメールが実際に描画されるまで待つ)
     await page.click('#folder-pane .account-row:has-text("GMOテスト")');
-    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    await page.waitForSelector('#list-items tr:has-text("Invoice for July")', { timeout: 15000 });
     const popFolders = await page.textContent('#folder-pane');
     assert(popFolders.includes('受信トレイ'), 'POP3アカウントは受信トレイのみ表示');
     const popRows = await page.$$('#list-items tr[data-uid]');
@@ -944,6 +944,111 @@ async function imapCheck(fn) {
       { timeout: 10000 }
     );
     assert(pop3Messages.length === 1, `削除がPOP3サーバーにも反映される (サーバー残: ${pop3Messages.length})`);
+
+    console.log('== 16. レイアウト・マーク・BCC・統合トレイ・アバター ==');
+    // レイアウト切り替え(縦3列)と保存
+    await page.click('#layout-btn');
+    let layout = await page.evaluate(() => document.body.dataset.layout);
+    assert(layout === 'threecol', '縦3列レイアウトに切り替わる');
+    const savedLayout = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).layout
+    );
+    assert(savedLayout === 'threecol', 'レイアウト設定が保存される');
+    // フォルダペインの幅をドラッグで調整
+    const rf = await page.$('#resizer-folder');
+    const rfBox = await rf.boundingBox();
+    await page.mouse.move(rfBox.x + 2, rfBox.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(300, rfBox.y + 200);
+    await page.mouse.up();
+    const folderW = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).folderW
+    );
+    assert(folderW >= 290 && folderW <= 310, `ペイン幅をドラッグで調整できる (実際: ${folderW}px)`);
+    await page.click('#layout-btn'); // 上下分割に戻す
+
+    // 重要(★)・要返信(↩)マーク → IMAPサーバーに同期
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Weekly digest") .mark-star');
+    await page.waitForSelector('#list-items tr:has-text("Weekly digest") .mark-star.on');
+    await page.click('#list-items tr:has-text("ご確認お願いします") .mark-reply');
+    await page.waitForSelector('#list-items tr:has-text("ご確認お願いします") .mark-reply.on');
+    const serverFlags = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        const out = { flagged: 0, needsReply: 0 };
+        for await (const m of client.fetch('1:*', { flags: true })) {
+          if (m.flags.has('\\Flagged')) out.flagged++;
+          if (m.flags.has('NeedsReply')) out.needsReply++;
+        }
+        return out;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(serverFlags.flagged === 1, `重要マークがIMAPサーバーに同期される (実際: ${serverFlags.flagged})`);
+    assert(serverFlags.needsReply === 1, `要返信マークがIMAPサーバーに同期される (実際: ${serverFlags.needsReply})`);
+
+    // 統合受信トレイ
+    await page.click('#folder-pane .unified-row');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 3,
+      { timeout: 15000 }
+    );
+    const accChips = await page.$$('#list-items .acc-chip');
+    assert(accChips.length === 3, `統合トレイに全アカウントのメールがアカウント表示付きで並ぶ (実際: ${accChips.length})`);
+    await page.click('#list-items tr:has-text("Server maintenance notice")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const uniBody = await page.textContent('#preview-pane');
+    assert(uniBody.includes('maintenance'), '統合トレイからPOP3アカウントのメールも開ける');
+
+    // 自分にBCC(デフォルトON)
+    const sentBefore = smtpReceived.length;
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    const bccChecked = await page.$eval('#compose-bcc-self', (el) => el.checked);
+    assert(bccChecked, '「自分にBCC」がデフォルトでONになっている');
+    await page.fill('#compose-to', 'bob@example.com');
+    await page.fill('#compose-subject', 'BCC test');
+    await page.fill('#compose-text', 'BCC本文テスト');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(500);
+    const lastSent = smtpReceived[smtpReceived.length - 1];
+    assert(smtpReceived.length === sentBefore + 1, 'メールが送信される');
+    assert(
+      lastSent.to.includes('bob@example.com') && lastSent.to.includes(USER),
+      `自分宛のBCCが付与される (実際: ${lastSent.to.join(', ')})`
+    );
+
+    // アバターのカスタマイズ(背景色+文字)
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.click('#account-list .acc:has-text("テスト 太郎")');
+    await page.fill('#cfg-avatar-text', '院内');
+    await page.$eval('#cfg-avatar-color', (el) => {
+      el.value = '#cc0000';
+      el.dispatchEvent(new Event('input'));
+    });
+    const avatarPreviewText = await page.textContent('#cfg-avatar-preview');
+    assert(avatarPreviewText === '院内', 'アイコンのプレビューが更新される');
+    await page.click('#settings-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#settings-dialog[open]'), {
+      timeout: 10000,
+    });
+    const avatarInfo = await page.$eval(
+      '#folder-pane .account-row:has-text("テスト 太郎") .avatar',
+      (el) => ({ text: el.textContent, bg: getComputedStyle(el).backgroundColor })
+    );
+    assert(avatarInfo.text === '院内', `アイコン文字が反映される (実際: ${avatarInfo.text})`);
+    assert(
+      avatarInfo.bg === 'rgb(204, 0, 0)',
+      `アイコン背景色が反映される (実際: ${avatarInfo.bg})`
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, '6-marks-unified.png') });
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {

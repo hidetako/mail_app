@@ -18,6 +18,9 @@
     <button id="refresh-btn" class="tool mail-only" title="新着メッセージを受信">
       <span class="icon">🔄</span>受信
     </button>
+    <button id="layout-btn" class="tool mail-only" title="レイアウト切り替え(上下分割 ⇔ 縦3列)">
+      <span class="icon">◫</span>レイアウト
+    </button>
     <button id="compose-btn" class="tool accent" title="新しいメッセージを作成">
       <span class="icon">✏️</span>メッセージ作成
     </button>
@@ -40,6 +43,7 @@
   <!-- メールビュー(3ペイン) -->
   <main id="mail-view">
     <aside id="folder-pane"></aside>
+    <div id="resizer-folder" class="resizer" title="ドラッグで幅を調整"></div>
     <div id="mail-right">
       <section id="list-pane">
         <div id="list-scroll">
@@ -47,6 +51,8 @@
           <thead>
             <tr>
               <th class="col-dot" title="未読">●</th>
+              <th class="col-mark" title="重要">★</th>
+              <th class="col-mark" title="要返信">↩</th>
               <th class="col-subject">件名</th>
               <th class="col-corr">通信相手</th>
               <th class="col-date">日付</th>
@@ -61,6 +67,7 @@
           <button id="next-page">→</button>
         </div>
       </section>
+      <div id="resizer-split" class="resizer" title="ドラッグでサイズを調整"></div>
       <section id="preview-pane">
         <div class="placeholder">メッセージを選択してください</div>
       </section>
@@ -153,6 +160,17 @@
           </select>
         </label>
       </div>
+      <div class="row">
+        <label class="narrow">アイコン色
+          <input type="color" id="cfg-avatar-color" value="#1373d9">
+        </label>
+        <label class="narrow">アイコン文字(2〜3文字)
+          <input type="text" id="cfg-avatar-text" maxlength="3" placeholder="例: 院内">
+        </label>
+        <label class="avatar-preview-label">プレビュー
+          <span class="avatar" id="cfg-avatar-preview">?</span>
+        </label>
+      </div>
       <label>署名(作成・返信時に本文へ自動挿入)
         <textarea id="cfg-signature" rows="3"
           placeholder="例:&#10;〇〇病院 〇〇科&#10;山田 太郎 / naiyoubu@example.jp"></textarea>
@@ -225,6 +243,11 @@
         <textarea id="compose-text" rows="12" required></textarea>
       </label>
       <div class="dialog-actions">
+        <label class="bcc-self">
+          <input type="checkbox" id="compose-bcc-self" checked>
+          自分にBCC(送信控えを受信)
+        </label>
+        <div class="spacer"></div>
         <button type="button" class="cancel">キャンセル</button>
         <button type="submit" class="primary">📨 送信</button>
       </div>
