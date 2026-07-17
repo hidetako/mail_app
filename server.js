@@ -1035,6 +1035,31 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({ error: err.message, code: err.code });
 });
 
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`シンプル同期メール: http://localhost:${PORT} で起動しました`);
+// 既定のブラウザでURLを開く(NO_BROWSER=1 で抑止)
+function openBrowser(url) {
+  if (process.env.NO_BROWSER) return;
+  const { exec } = require('child_process');
+  const cmd =
+    process.platform === 'win32'
+      ? `start "" "${url}"`
+      : process.platform === 'darwin'
+        ? `open "${url}"`
+        : `xdg-open "${url}"`;
+  exec(cmd, () => {});
+}
+
+const server = app.listen(PORT, '127.0.0.1', () => {
+  const url = `http://localhost:${PORT}`;
+  console.log(`シンプル同期メール: ${url} で起動しました(このウィンドウを閉じると終了します)`);
+  openBrowser(url);
+});
+
+// すでに起動済みの場合はブラウザだけ開いて終了
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`すでに起動しています → http://localhost:${PORT} を開きます`);
+    openBrowser(`http://localhost:${PORT}`);
+    process.exit(0);
+  }
+  throw err;
 });

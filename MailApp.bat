@@ -1,0 +1,30 @@
+@echo off
+rem ============================================================
+rem  Simple Sync Mail - one-click launcher
+rem  Double-click this file to start the app.
+rem  (Closing this window stops the app.)
+rem ============================================================
+title Simple Sync Mail
+cd /d "%~dp0"
+
+where node >nul 2>nul
+if errorlevel 1 (
+  echo Node.js is required but not installed.
+  echo Opening the download page... Install the LTS version, then run this again.
+  start "" https://nodejs.org/
+  pause
+  exit /b 1
+)
+
+if not exist node_modules (
+  echo First run: installing dependencies. This takes a minute...
+  call npm install --no-fund --no-audit
+  if errorlevel 1 (
+    echo npm install failed. Check your network and try again.
+    pause
+    exit /b 1
+  )
+)
+
+node server.js
+pause

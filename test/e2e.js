@@ -281,6 +281,7 @@ async function imapCheck(fn) {
     PORT: String(APP_PORT),
     DATA_DIR: dataDir,
     HOME: homeDir,
+    NO_BROWSER: '1',
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
