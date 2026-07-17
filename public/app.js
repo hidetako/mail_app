@@ -15,6 +15,9 @@ const state = {
   ai: { configured: false, patterns: [] },
   aiPatternId: null,
   replyContext: null, // 返信時の元メール(AI生成の文脈に使う)
+  abookGroup: null, // アドレス帳の絞り込み中グループ(null=すべて, '__none'=グループなし)
+  selectedContacts: new Set(),
+  filteredContacts: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -343,7 +346,6 @@ async function openMessage(msgMeta, rowEl) {
         {
           to: extractEmail(msg.from),
           subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
-          text: `\n\n----- 元のメッセージ -----\n${msg.text}`,
         },
         {
           from: msg.from,
@@ -380,6 +382,12 @@ async function openMessage(msgMeta, rowEl) {
 
 // ---- 作成 ----
 
+let composeSignature = ''; // 現在本文に挿入されている署名
+
+function signatureOf(accountId) {
+  return state.accounts.find((a) => a.id === accountId)?.signature || '';
+}
+
 function openCompose(prefill = {}, replyContext = null) {
   state.replyContext = replyContext;
   const select = $('#compose-from');
@@ -398,7 +406,30 @@ function openCompose(prefill = {}, replyContext = null) {
   }
   $('#compose-to').value = prefill.to || '';
   $('#compose-subject').value = prefill.subject || '';
-  $('#compose-text').value = prefill.text || '';
+
+  // 差出人アカウントの署名を自動挿入(返信時は引用の前)
+  const sig = signatureOf(select.value);
+  composeSignature = sig;
+  let text = prefill.text || '';
+  if (replyContext) {
+    text = `\n\n${sig ? sig + '\n\n' : ''}----- 元のメッセージ -----\n${replyContext.text}`;
+  } else if (sig) {
+    text = `${text}\n\n${sig}`;
+  }
+  $('#compose-text').value = text;
+
+  // 差出人を切り替えたら署名も入れ替える
+  select.onchange = () => {
+    const newSig = signatureOf(select.value);
+    const ta = $('#compose-text');
+    if (composeSignature && ta.value.includes(composeSignature)) {
+      ta.value = ta.value.replace(composeSignature, newSig);
+    } else if (newSig && !ta.value.includes(newSig)) {
+      ta.value += `\n\n${newSig}`;
+    }
+    composeSignature = newSig;
+  };
+
   $('#compose-error').textContent = '';
   $('#ai-instructions').value = '';
   $('#ai-compose-error').textContent = '';
@@ -490,6 +521,9 @@ $('#ai-generate-btn').onclick = async () => {
       }),
     });
     let text = r.draft;
+    const sig = signatureOf($('#compose-from').value);
+    if (sig) text += `\n\n${sig}`;
+    composeSignature = sig;
     if (state.replyContext) {
       text += `\n\n----- 元のメッセージ -----\n${state.replyContext.text}`;
     }
@@ -609,6 +643,7 @@ function fillSettingsForm(acc) {
   $('#cfg-smtp-host').value = acc?.smtp.host || '';
   $('#cfg-smtp-port').value = acc?.smtp.port || 465;
   $('#cfg-smtp-sec').value = acc && acc.smtp.secure === false ? 'plain' : 'ssl';
+  $('#cfg-signature').value = acc?.signature || '';
   $('#account-delete-btn').hidden = !acc;
 }
 
@@ -626,6 +661,7 @@ $('#settings-form').onsubmit = async (e) => {
         email: user,
         user,
         pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
+        signature: $('#cfg-signature').value.trim(),
         imap: {
           host: $('#cfg-imap-host').value.trim(),
           port: $('#cfg-imap-port').value,
@@ -694,64 +730,200 @@ async function reloadContacts() {
   if (state.view === 'abook') renderContacts();
 }
 
-function renderContacts() {
+// グループ(サイドバー)
+function renderAbookSidebar() {
+  const side = $('#abook-side');
+  side.innerHTML = '';
+  const counts = {};
+  let untagged = 0;
+  for (const c of state.contacts) {
+    if (!c.tags?.length) untagged++;
+    for (const t of c.tags || []) counts[t] = (counts[t] || 0) + 1;
+  }
+  const groups = Object.keys(counts).sort((a, b) => a.localeCompare(b, 'ja'));
+
+  const addBox = (label, value, count, mailable) => {
+    const div = document.createElement('div');
+    div.className = 'box' + (state.abookGroup === value ? ' active' : '');
+    div.dataset.group = value ?? '';
+    const mailBtn = mailable
+      ? `<button class="group-mail" title="このグループ全員にメールを作成">✉️</button>`
+      : '';
+    div.innerHTML = `<span class="label">${escapeHtml(label)}</span><span class="count">${count}</span>${mailBtn}`;
+    div.onclick = (e) => {
+      if (e.target.closest('button')) return;
+      state.abookGroup = value;
+      state.selectedContacts.clear();
+      renderContacts();
+    };
+    const btn = div.querySelector('.group-mail');
+    if (btn) {
+      btn.onclick = () => {
+        const members = state.contacts.filter((c) => c.tags?.includes(value));
+        switchView('mail');
+        openCompose({ to: members.map((c) => c.email).join(', ') });
+      };
+    }
+    side.appendChild(div);
+  };
+
+  addBox('📇 すべての連絡先', null, state.contacts.length, false);
+  for (const g of groups) addBox(`🏷️ ${g}`, g, counts[g], true);
+  if (untagged > 0 && groups.length) addBox('未分類', '__none', untagged, false);
+}
+
+function contactMatchesFilter(c) {
   const q = $('#contact-search').value.trim().toLowerCase();
+  if (q && !c.name.toLowerCase().includes(q) && !c.email.toLowerCase().includes(q)) {
+    return false;
+  }
+  if (state.abookGroup === '__none') return !c.tags?.length;
+  if (state.abookGroup) return c.tags?.includes(state.abookGroup);
+  return true;
+}
+
+function renderContacts() {
+  renderAbookSidebar();
   const tbody = $('#contact-items');
   tbody.innerHTML = '';
-  const filtered = state.contacts.filter(
-    (c) => !q || c.name.toLowerCase().includes(q) || c.email.toLowerCase().includes(q)
+  state.selectedContacts = new Set(
+    [...state.selectedContacts].filter((id) => state.contacts.some((c) => c.id === id))
   );
+  const filtered = state.contacts.filter(contactMatchesFilter);
+  state.filteredContacts = filtered;
   if (!filtered.length) {
     tbody.innerHTML =
-      '<tr><td colspan="3" class="dim">連絡先がありません。「インポート」から Thunderbird のアドレス帳を取り込めます。</td></tr>';
+      '<tr><td colspan="5" class="dim">連絡先がありません。「インポート」から Thunderbird のアドレス帳を取り込めます。</td></tr>';
   }
   for (const c of filtered) {
     const tr = document.createElement('tr');
+    tr.dataset.contactId = c.id;
+    const tagChips = (c.tags || [])
+      .map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
+      .join('');
     tr.innerHTML = `
+      <td class="sel"><input type="checkbox" ${
+        state.selectedContacts.has(c.id) ? 'checked' : ''
+      }></td>
       <td>${escapeHtml(c.name)}</td>
-      <td>${escapeHtml(c.email)}</td>
+      <td class="dim">${escapeHtml(c.email)}</td>
+      <td class="tags">${tagChips}</td>
       <td class="actions">
         <button title="メールを作成">✉️</button>
         <button title="削除">🗑️</button>
       </td>`;
-    const [mailBtn, delBtn] = tr.querySelectorAll('button');
-    mailBtn.onclick = () => {
+    const checkbox = tr.querySelector('input[type="checkbox"]');
+    checkbox.onchange = () => {
+      if (checkbox.checked) state.selectedContacts.add(c.id);
+      else state.selectedContacts.delete(c.id);
+      updateBulkbar();
+    };
+    const [mailBtn, delBtn] = tr.querySelectorAll('.actions button');
+    mailBtn.onclick = (e) => {
+      e.stopPropagation();
       switchView('mail');
       openCompose({ to: c.email });
     };
-    delBtn.onclick = async () => {
+    delBtn.onclick = async (e) => {
+      e.stopPropagation();
       if (!confirm(`「${c.name}」を削除しますか?`)) return;
       await api(`/api/contacts/${c.id}`, { method: 'DELETE' });
       await reloadContacts();
       toast('連絡先を削除しました');
     };
+    // 行クリックで編集(ボタン・チェックボックスを除く)
+    tr.onclick = (e) => {
+      if (e.target.closest('button, input')) return;
+      openContactDialog(c);
+    };
     tbody.appendChild(tr);
   }
-  setStatus(`アドレス帳: ${filtered.length} 件`);
+  updateBulkbar();
+  const groupLabel =
+    state.abookGroup === '__none' ? '未分類' : state.abookGroup || 'すべて';
+  setStatus(`アドレス帳 (${groupLabel}): ${filtered.length} 件`);
 }
+
+// 一括操作バー
+function updateBulkbar() {
+  const n = state.selectedContacts.size;
+  $('#abook-bulkbar').hidden = n === 0;
+  $('#bulk-count').textContent = `${n} 件選択中:`;
+  const selAll = $('#sel-all');
+  selAll.checked = n > 0 && n === state.filteredContacts.length;
+}
+
+$('#sel-all').onchange = () => {
+  if ($('#sel-all').checked) {
+    for (const c of state.filteredContacts) state.selectedContacts.add(c.id);
+  } else {
+    state.selectedContacts.clear();
+  }
+  renderContacts();
+};
+
+async function bulkAction(action, tag) {
+  try {
+    await api('/api/contacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids: [...state.selectedContacts], tag }),
+    });
+    state.selectedContacts.clear(); // 操作完了後は選択を解除
+    await reloadContacts();
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+  }
+}
+
+$('#bulk-tag-add').onclick = () => {
+  const tag = $('#bulk-tag').value.trim();
+  if (!tag) return toast('グループ名を入力してください');
+  bulkAction('tag-add', tag).then(() => toast(`グループ「${tag}」に追加しました`));
+};
+$('#bulk-tag-remove').onclick = () => {
+  const tag = $('#bulk-tag').value.trim();
+  if (!tag) return toast('グループ名を入力してください');
+  bulkAction('tag-remove', tag).then(() => toast(`グループ「${tag}」から外しました`));
+};
+$('#bulk-delete').onclick = () => {
+  const n = state.selectedContacts.size;
+  if (!confirm(`選択した ${n} 件の連絡先を削除しますか?`)) return;
+  bulkAction('delete').then(() => toast('削除しました'));
+};
 
 $('#contact-search').oninput = () => renderContacts();
 
-$('#new-contact-btn').onclick = () => {
-  $('#contact-name').value = '';
-  $('#contact-email').value = '';
+// 追加・編集ダイアログ
+function openContactDialog(contact = null) {
+  $('#contact-dialog-title').textContent = contact ? '👤 連絡先を編集' : '👤 新しい連絡先';
+  $('#contact-id').value = contact?.id || '';
+  $('#contact-name').value = contact?.name || '';
+  $('#contact-email').value = contact?.email || '';
+  $('#contact-tags').value = (contact?.tags || []).join(', ');
+  $('#contact-memo').value = contact?.memo || '';
   $('#contact-error').textContent = '';
   $('#contact-dialog').showModal();
-};
+}
+
+$('#new-contact-btn').onclick = () => openContactDialog();
 
 $('#contact-form').onsubmit = async (e) => {
   e.preventDefault();
+  const id = $('#contact-id').value;
+  const body = {
+    name: $('#contact-name').value.trim(),
+    email: $('#contact-email').value.trim(),
+    tags: $('#contact-tags').value.split(/[,、]/).map((t) => t.trim()).filter(Boolean),
+    memo: $('#contact-memo').value.trim(),
+  };
   try {
-    await api('/api/contacts', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: $('#contact-name').value.trim(),
-        email: $('#contact-email').value.trim(),
-      }),
+    await api(id ? `/api/contacts/${id}` : '/api/contacts', {
+      method: id ? 'PUT' : 'POST',
+      body: JSON.stringify(body),
     });
     $('#contact-dialog').close();
     await reloadContacts();
-    toast('連絡先を追加しました');
+    toast(id ? '連絡先を更新しました' : '連絡先を追加しました');
   } catch (err) {
     $('#contact-error').textContent = err.message;
   }

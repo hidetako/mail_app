@@ -559,6 +559,151 @@ async function imapCheck(fn) {
     await page.screenshot({ path: path.join(SHOT_DIR, '4-ai-compose.png') });
     await page.click('#compose-dialog .cancel');
 
+    console.log('== 12. アドレス帳の整理(編集・グループ・一括操作) ==');
+    await page.click('.tab[data-view="abook"]');
+    await page.waitForSelector('#abook-view:not([hidden])');
+    // 行クリックで編集
+    await page.click('#contact-items tr:has-text("新規 追加") td:nth-child(2)');
+    await page.waitForSelector('#contact-dialog[open]');
+    let title = await page.textContent('#contact-dialog-title');
+    assert(title.includes('編集'), '行クリックで編集ダイアログが開く');
+    const editName = await page.inputValue('#contact-name');
+    assert(editName === '新規 追加', '既存の値がフォームに入る');
+    await page.fill('#contact-name', '田中 太郎');
+    await page.fill('#contact-tags', 'テスト, 院内');
+    await page.click('#contact-form button.primary');
+    await page.waitForSelector('#contact-items tr:has-text("田中 太郎")', { timeout: 5000 });
+    const tanakaChips = await page.textContent('#contact-items tr:has-text("田中 太郎") .tags');
+    assert(
+      tanakaChips.includes('テスト') && tanakaChips.includes('院内'),
+      `名前とグループを編集できる (実際: ${tanakaChips.trim()})`
+    );
+
+    // 重複メールアドレスの登録を防ぐ
+    await page.click('#new-contact-btn');
+    await page.fill('#contact-email', 'bob@example.com');
+    await page.click('#contact-form button.primary');
+    await page.waitForFunction(
+      () => document.querySelector('#contact-error').textContent.length > 0,
+      { timeout: 5000 }
+    );
+    const dupError = await page.textContent('#contact-error');
+    assert(dupError.includes('既に登録'), `重複メールはエラーになる (実際: ${dupError})`);
+    await page.click('#contact-dialog .cancel');
+
+    // 一括選択 → グループに追加
+    await page.check('#contact-items tr:has-text("佐藤 花子") input[type="checkbox"]');
+    await page.check('#contact-items tr:has-text("鈴木 一郎") input[type="checkbox"]');
+    const bulkbarVisible = await page.$eval('#abook-bulkbar', (el) => !el.hidden);
+    assert(bulkbarVisible, '選択すると一括操作バーが表示される');
+    const bulkCount = await page.textContent('#bulk-count');
+    assert(bulkCount.includes('2'), `選択件数が表示される (実際: ${bulkCount})`);
+    await page.fill('#bulk-tag', '院内');
+    await page.click('#bulk-tag-add');
+    // 反映後(院内=3件)まで待つ(編集済みの田中1件+一括追加2件)
+    await page.waitForFunction(
+      () => {
+        const box = [...document.querySelectorAll('#abook-side .box')].find((b) =>
+          b.textContent.includes('院内')
+        );
+        return box && box.textContent.includes('3');
+      },
+      { timeout: 5000 }
+    );
+    const groupBox = await page.textContent('#abook-side .box:has-text("院内")');
+    assert(groupBox.includes('3'), `サイドバーにグループと件数が出る (実際: ${groupBox.trim()})`);
+
+    // グループで絞り込み
+    await page.click('#abook-side .box:has-text("院内")');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#contact-items tr[data-contact-id]').length === 3,
+      { timeout: 5000 }
+    );
+    assert(true, 'グループをクリックすると絞り込まれる (3件)');
+
+    // グループ全員にメール作成
+    await page.hover('#abook-side .box:has-text("院内")');
+    await page.click('#abook-side .box:has-text("院内") .group-mail');
+    await page.waitForSelector('#compose-dialog[open]');
+    const groupTo = await page.inputValue('#compose-to');
+    assert(
+      groupTo.split(',').length === 3,
+      `グループ全員が宛先に入る (実際: ${groupTo})`
+    );
+    await page.click('#compose-dialog .cancel');
+    await page.click('.tab[data-view="abook"]');
+
+    // グループから外す
+    await page.click('#abook-side .box:has-text("すべての連絡先")');
+    await page.check('#contact-items tr:has-text("田中 太郎") input[type="checkbox"]');
+    await page.fill('#bulk-tag', '院内');
+    await page.click('#bulk-tag-remove');
+    await page.waitForFunction(
+      () => {
+        const box = [...document.querySelectorAll('#abook-side .box')].find((b) =>
+          b.textContent.includes('院内')
+        );
+        return box && box.textContent.includes('2');
+      },
+      { timeout: 5000 }
+    );
+    assert(true, 'グループから外すと件数が減る (院内: 2件)');
+
+    // 一括削除
+    await page.check('#contact-items tr:has-text("Bob Smith") input[type="checkbox"]');
+    await page.click('#bulk-delete');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#contact-items tr[data-contact-id]').length === 3,
+      { timeout: 5000 }
+    );
+    assert(true, '一括削除できる (残り3件)');
+
+    console.log('== 13. アカウントごとの署名 ==');
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.click('#account-list .acc');
+    await page.fill('#cfg-signature', '〇〇病院 放射線科\nテスト 太郎');
+    await page.click('#settings-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#settings-dialog[open]'), {
+      timeout: 10000,
+    });
+    assert(true, '署名を保存できる');
+
+    // 新規作成: 本文に署名が入る
+    await page.click('.tab[data-view="mail"]');
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    let composeBody = await page.inputValue('#compose-text');
+    assert(composeBody.includes('〇〇病院 放射線科'), '新規作成で署名が自動挿入される');
+    await page.click('#compose-dialog .cancel');
+
+    // 返信: 署名が引用の前に入る
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#reply-btn');
+    await page.click('#reply-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    composeBody = await page.inputValue('#compose-text');
+    const sigPos = composeBody.indexOf('〇〇病院');
+    const quotePos = composeBody.indexOf('----- 元のメッセージ -----');
+    assert(sigPos !== -1 && quotePos !== -1 && sigPos < quotePos, '返信では署名が引用の前に入る');
+
+    // AI生成: 下書き → 署名 → 引用 の順になる
+    await page.click('#ai-generate-btn');
+    await page.waitForFunction(
+      () => document.querySelector('#compose-text').value.includes('お世話になっております'),
+      { timeout: 10000 }
+    );
+    composeBody = await page.inputValue('#compose-text');
+    const draftPos = composeBody.indexOf('ご連絡いただいた件');
+    const sigPos2 = composeBody.indexOf('〇〇病院');
+    const quotePos2 = composeBody.indexOf('----- 元のメッセージ -----');
+    assert(
+      draftPos !== -1 && draftPos < sigPos2 && sigPos2 < quotePos2,
+      'AI生成でも 下書き→署名→引用 の順になる'
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, '5-signature.png') });
+    await page.click('#compose-dialog .cancel');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

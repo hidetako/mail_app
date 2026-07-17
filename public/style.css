@@ -171,14 +171,61 @@ main[hidden] { display: none; }
   font-weight: 600;
 }
 #abook-side .box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 7px 10px;
   border-radius: 6px;
   cursor: pointer;
 }
+#abook-side .box:hover { background: var(--hover); }
 #abook-side .box.active {
   background: var(--accent-light);
   color: var(--accent-dark);
   font-weight: 600;
+}
+#abook-side .box .label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#abook-side .box .count { font-size: 11px; color: var(--text-dim); }
+#abook-side .box .group-mail {
+  padding: 1px 4px;
+  font-size: 12px;
+  visibility: hidden;
+}
+#abook-side .box:hover .group-mail { visibility: visible; }
+
+/* 一括操作バー・グループチップ */
+#abook-bulkbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--accent-light);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+#abook-bulkbar input {
+  width: 160px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+#abook-bulkbar button { border: 1px solid var(--border); background: #fff; }
+.col-sel { width: 34px; }
+#contacts-table td.sel { text-align: center; }
+.tag-chip {
+  display: inline-block;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-right: 4px;
 }
 
 /* メール一覧+プレビュー(縦分割) */

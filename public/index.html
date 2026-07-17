@@ -69,13 +69,24 @@
 
   <!-- アドレス帳ビュー -->
   <main id="abook-view" hidden>
-    <aside id="abook-side">
-      <div class="box active">📇 すべての連絡先</div>
-    </aside>
+    <aside id="abook-side"></aside>
     <section id="abook-main">
+      <div id="abook-bulkbar" hidden>
+        <span id="bulk-count"></span>
+        <input type="text" id="bulk-tag" placeholder="グループ名(例: 院内)">
+        <button id="bulk-tag-add">🏷️ グループに追加</button>
+        <button id="bulk-tag-remove">グループから外す</button>
+        <button id="bulk-delete" class="danger">🗑️ 削除</button>
+      </div>
       <table id="contacts-table">
         <thead>
-          <tr><th>名前</th><th>メールアドレス</th><th class="col-actions"></th></tr>
+          <tr>
+            <th class="col-sel"><input type="checkbox" id="sel-all" title="表示中をすべて選択"></th>
+            <th>名前</th>
+            <th>メールアドレス</th>
+            <th>グループ</th>
+            <th class="col-actions"></th>
+          </tr>
         </thead>
         <tbody id="contact-items"></tbody>
       </table>
@@ -130,6 +141,10 @@
           </select>
         </label>
       </div>
+      <label>署名(作成・返信時に本文へ自動挿入)
+        <textarea id="cfg-signature" rows="3"
+          placeholder="例:&#10;〇〇病院 〇〇科&#10;山田 太郎 / naiyoubu@example.jp"></textarea>
+      </label>
       <p class="hint">
         同じアカウントを各PCに設定するだけで、既読・送信・削除が全PCで同期されます。
         Gmail は<a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>を使用してください。
@@ -205,15 +220,22 @@
     </form>
   </dialog>
 
-  <!-- 連絡先追加ダイアログ -->
+  <!-- 連絡先の追加・編集ダイアログ -->
   <dialog id="contact-dialog">
     <form id="contact-form">
-      <h2>👤 新しい連絡先</h2>
+      <h2 id="contact-dialog-title">👤 新しい連絡先</h2>
+      <input type="hidden" id="contact-id">
       <label>名前
         <input type="text" id="contact-name">
       </label>
       <label>メールアドレス
         <input type="email" id="contact-email" required>
+      </label>
+      <label>グループ
+        <input type="text" id="contact-tags" placeholder="カンマ区切りで複数可(例: 院内, 医局)">
+      </label>
+      <label>メモ
+        <textarea id="contact-memo" rows="2" placeholder="所属・肩書きなど(任意)"></textarea>
       </label>
       <div class="dialog-actions">
         <button type="button" class="cancel">キャンセル</button>

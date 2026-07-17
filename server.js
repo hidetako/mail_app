@@ -23,6 +23,21 @@ const CONTACTS_PATH = path.join(DATA_DIR, 'contacts.json');
 
 const app = express();
 app.use(express.json({ limit: '30mb' }));
+
+// LAN公開時(HOST=0.0.0.0)の簡易認証。LAN_PIN 設定時のみ有効
+if (process.env.LAN_PIN) {
+  app.use((req, res, next) => {
+    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+    const pass =
+      scheme === 'Basic' && encoded
+        ? Buffer.from(encoded, 'base64').toString('utf8').split(':').slice(1).join(':')
+        : '';
+    if (pass === process.env.LAN_PIN) return next();
+    res.set('WWW-Authenticate', 'Basic realm="simple-sync-mail"');
+    res.status(401).send('PIN authentication required');
+  });
+}
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ---- 設定の読み書き ----
@@ -61,10 +76,27 @@ function saveConfig(config) {
 
 function loadContacts() {
   try {
-    return JSON.parse(fs.readFileSync(CONTACTS_PATH, 'utf8'));
+    const contacts = JSON.parse(fs.readFileSync(CONTACTS_PATH, 'utf8'));
+    // 旧データにtags/memoが無い場合の補完
+    return contacts.map((c) => ({ tags: [], memo: '', ...c }));
   } catch {
     return [];
   }
+}
+
+function normalizeTags(tags) {
+  if (!Array.isArray(tags)) return [];
+  return [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))];
+}
+
+function sortContacts(contacts) {
+  contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+  return contacts;
+}
+
+function findDuplicateEmail(contacts, email, excludeId) {
+  const key = email.trim().toLowerCase();
+  return contacts.find((c) => c.id !== excludeId && c.email.toLowerCase() === key);
 }
 
 function saveContacts(contacts) {
@@ -80,6 +112,7 @@ function accountSummary(a) {
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
     hasPass: Boolean(a.pass),
+    signature: a.signature || '',
   };
 }
 
@@ -558,7 +591,8 @@ app.post('/api/ai/reply', async (req, res) => {
   const system = [
     'あなたは日本語のメール返信を下書きするアシスタントです。',
     '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
-    '差出人の署名は「' + (senderName || '') + '」名義を想定し、末尾に簡単な結びを入れてください。',
+    '差出人は「' + (senderName || '') + '」です。末尾は「よろしくお願いいたします。」等の簡単な結びで終えてください。',
+    '署名ブロック(氏名・所属・連絡先の羅列)は含めないでください。アプリ側で自動挿入されます。',
     '',
     '## 返信のトーン・スタイル指定',
     pattern.instruction,
@@ -621,7 +655,7 @@ app.get('/api/config', (req, res) => {
 
 // アカウントの追加・更新
 app.post('/api/accounts', async (req, res) => {
-  const { id, name, email, user, pass, imap, smtp } = req.body || {};
+  const { id, name, email, user, pass, imap, smtp, signature } = req.body || {};
   if (!user || !imap?.host || !smtp?.host) {
     return res
       .status(400)
@@ -635,6 +669,7 @@ app.post('/api/accounts', async (req, res) => {
     email: email || user,
     user,
     pass: pass || existing?.pass || '',
+    signature: signature !== undefined ? String(signature) : existing?.signature || '',
     imap: {
       host: imap.host,
       port: Number(imap.port) || 993,
@@ -793,20 +828,76 @@ app.get('/api/contacts', (req, res) => {
 });
 
 app.post('/api/contacts', (req, res) => {
-  const { name, email } = req.body || {};
+  const { name, email, tags, memo } = req.body || {};
   if (!email || !email.includes('@')) {
     return res.status(400).json({ error: '有効なメールアドレスを入力してください' });
   }
   const contacts = loadContacts();
+  const dup = findDuplicateEmail(contacts, email, null);
+  if (dup) {
+    return res
+      .status(400)
+      .json({ error: `このメールアドレスは「${dup.name}」として既に登録されています` });
+  }
   const contact = {
     id: crypto.randomUUID(),
-    name: (name || '').trim() || email,
+    name: (name || '').trim() || email.trim(),
     email: email.trim(),
+    tags: normalizeTags(tags),
+    memo: String(memo || '').trim(),
   };
   contacts.push(contact);
-  contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
-  saveContacts(contacts);
+  saveContacts(sortContacts(contacts));
   res.json(contact);
+});
+
+// 連絡先の編集
+app.put('/api/contacts/:id', (req, res) => {
+  const { name, email, tags, memo } = req.body || {};
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: '有効なメールアドレスを入力してください' });
+  }
+  const contacts = loadContacts();
+  const contact = contacts.find((c) => c.id === req.params.id);
+  if (!contact) return res.status(404).json({ error: '連絡先が見つかりません' });
+  const dup = findDuplicateEmail(contacts, email, contact.id);
+  if (dup) {
+    return res
+      .status(400)
+      .json({ error: `このメールアドレスは「${dup.name}」として既に登録されています` });
+  }
+  contact.name = (name || '').trim() || email.trim();
+  contact.email = email.trim();
+  contact.tags = normalizeTags(tags);
+  contact.memo = String(memo || '').trim();
+  saveContacts(sortContacts(contacts));
+  res.json(contact);
+});
+
+// 一括操作(削除・タグ付け・タグ外し)
+app.post('/api/contacts/bulk', (req, res) => {
+  const { action, ids, tag } = req.body || {};
+  if (!Array.isArray(ids) || !ids.length) {
+    return res.status(400).json({ error: '対象の連絡先を選択してください' });
+  }
+  let contacts = loadContacts();
+  const idSet = new Set(ids);
+  if (action === 'delete') {
+    contacts = contacts.filter((c) => !idSet.has(c.id));
+  } else if (action === 'tag-add' || action === 'tag-remove') {
+    const t = String(tag || '').trim();
+    if (!t) return res.status(400).json({ error: 'タグ名を入力してください' });
+    for (const c of contacts) {
+      if (!idSet.has(c.id)) continue;
+      c.tags = action === 'tag-add'
+        ? normalizeTags([...(c.tags || []), t])
+        : (c.tags || []).filter((x) => x !== t);
+    }
+  } else {
+    return res.status(400).json({ error: '不明な操作です' });
+  }
+  saveContacts(sortContacts(contacts));
+  res.json({ ok: true, count: ids.length });
 });
 
 app.delete('/api/contacts/:id', (req, res) => {
@@ -1048,9 +1139,23 @@ function openBrowser(url) {
   exec(cmd, () => {});
 }
 
-const server = app.listen(PORT, '127.0.0.1', () => {
+const HOST = process.env.HOST || '127.0.0.1';
+
+const server = app.listen(PORT, HOST, () => {
   const url = `http://localhost:${PORT}`;
   console.log(`シンプル同期メール: ${url} で起動しました(このウィンドウを閉じると終了します)`);
+  if (HOST !== '127.0.0.1') {
+    const ips = Object.values(os.networkInterfaces())
+      .flat()
+      .filter((i) => i && i.family === 'IPv4' && !i.internal)
+      .map((i) => i.address);
+    for (const ip of ips) {
+      console.log(`  iPad など他の端末からは: http://${ip}:${PORT} (このPCと同じWi-Fiに接続)`);
+    }
+    if (!process.env.LAN_PIN) {
+      console.log('  ⚠️ LAN_PIN が未設定です。同じネットワークの誰でもアクセスできます');
+    }
+  }
   openBrowser(url);
 });
 
