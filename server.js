@@ -15,6 +15,7 @@ const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
 const initSqlJs = require('sql.js');
 const Anthropic = require('@anthropic-ai/sdk');
+const { Pop3Client } = require('./lib/pop3');
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替え可能
@@ -109,6 +110,7 @@ function accountSummary(a) {
     name: a.name || a.email || a.user,
     email: a.email || a.user,
     user: a.user,
+    type: a.type || 'imap',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
     hasPass: Boolean(a.pass),
@@ -155,6 +157,81 @@ async function withImap(accountId, fn) {
   } finally {
     await client.logout().catch(() => {});
   }
+}
+
+// ---- POP3 対応 ----
+// POP3 はサーバー側にフラグ/フォルダが無いため、メールを端末に取り込み、
+// 既読状態はローカル(DATA_DIR/pop3/<accountId>/)で管理する。
+
+function isPop3(account) {
+  return account.type === 'pop3';
+}
+
+async function withPop3(account, fn) {
+  const client = new Pop3Client({
+    host: account.imap.host,
+    port: account.imap.port,
+    secure: account.imap.secure !== false,
+    user: account.user,
+    pass: account.pass,
+  });
+  await client.connect();
+  await client.login();
+  try {
+    return await fn(client);
+  } finally {
+    await client.quit();
+  }
+}
+
+function md5(s) {
+  return crypto.createHash('md5').update(s).digest('hex');
+}
+
+function pop3Paths(accountId) {
+  const dir = path.join(DATA_DIR, 'pop3', accountId);
+  return { dir, indexPath: path.join(dir, 'index.json') };
+}
+
+function loadPop3Index(accountId) {
+  try {
+    return JSON.parse(fs.readFileSync(pop3Paths(accountId).indexPath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function savePop3Index(accountId, index) {
+  const { dir, indexPath } = pop3Paths(accountId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(indexPath, JSON.stringify(index));
+}
+
+// サーバーから新着を取り込む(既存はスキップ)。失敗時は呼び出し側でキャッシュにフォールバック
+async function pop3Refresh(account) {
+  const { dir } = pop3Paths(account.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const index = loadPop3Index(account.id);
+  await withPop3(account, async (client) => {
+    const list = await client.uidl();
+    const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-100); // 初回は新しい100件まで
+    for (const e of fresh) {
+      const raw = await client.retr(e.num);
+      const parsed = await simpleParser(raw);
+      const id = md5(e.uid);
+      fs.writeFileSync(path.join(dir, id + '.eml'), raw);
+      index[id] = {
+        uidl: e.uid,
+        seen: false,
+        subject: parsed.subject || '(件名なし)',
+        from: parsed.from?.text || '',
+        to: parsed.to?.text || '',
+        date: (parsed.date || new Date()).toISOString(),
+      };
+    }
+  });
+  savePop3Index(account.id, index);
+  return index;
 }
 
 function addressToText(addr) {
@@ -672,6 +749,7 @@ function accountDefs(config) {
     name: a.name || '',
     email: a.email || a.user,
     user: a.user,
+    type: a.type || 'imap',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
   }));
@@ -695,8 +773,9 @@ function scheduleSyncPush() {
 }
 
 function getSyncAccount() {
+  // 設定同期はフォルダを使うため IMAP アカウントのみ対象
   const config = loadConfig();
-  return config.accounts.find((a) => a.pass) || null;
+  return config.accounts.find((a) => a.pass && !isPop3(a)) || null;
 }
 
 async function withSyncImap(fn) {
@@ -762,6 +841,7 @@ async function syncPull() {
             name: r.name || key,
             email: r.email || key,
             user: r.user || key,
+            type: r.type === 'pop3' ? 'pop3' : 'imap',
             pass: '', // パスワードは同期しない(このPCで入力)
             imap: r.imap,
             smtp: r.smtp,
@@ -769,6 +849,7 @@ async function syncPull() {
           });
         } else {
           if (r.name) local.name = r.name;
+          local.type = r.type === 'pop3' ? 'pop3' : 'imap';
           local.imap = r.imap;
           local.smtp = r.smtp;
         }
@@ -885,12 +966,13 @@ app.get('/api/config', (req, res) => {
 
 // アカウントの追加・更新
 app.post('/api/accounts', async (req, res) => {
-  const { id, name, email, user, pass, imap, smtp, signature } = req.body || {};
+  const { id, name, email, user, pass, imap, smtp, signature, type } = req.body || {};
   if (!user || !imap?.host || !smtp?.host) {
     return res
       .status(400)
-      .json({ error: 'メールアドレス・IMAP/SMTPホストは必須です' });
+      .json({ error: 'メールアドレス・受信/送信サーバーは必須です' });
   }
+  const recvType = type === 'pop3' ? 'pop3' : 'imap';
   const config = loadConfig();
   const existing = id ? config.accounts.find((a) => a.id === id) : null;
   const account = {
@@ -898,12 +980,16 @@ app.post('/api/accounts', async (req, res) => {
     name: name || email || user,
     email: email || user,
     user,
+    type: recvType,
     pass: pass || existing?.pass || '',
     signature: signature !== undefined ? String(signature) : existing?.signature || '',
     imap: {
       host: imap.host,
-      port: Number(imap.port) || 993,
-      secure: imap.secure !== undefined ? Boolean(imap.secure) : Number(imap.port) !== 143,
+      port: Number(imap.port) || (recvType === 'pop3' ? 995 : 993),
+      secure:
+        imap.secure !== undefined
+          ? Boolean(imap.secure)
+          : ![143, 110].includes(Number(imap.port)),
     },
     smtp: {
       host: smtp.host,
@@ -912,14 +998,18 @@ app.post('/api/accounts', async (req, res) => {
     },
   };
   if (account.pass) {
-    const client = createImapClient(account);
     try {
-      await client.connect();
-      await client.logout().catch(() => {});
+      if (isPop3(account)) {
+        await withPop3(account, async () => {});
+      } else {
+        const client = createImapClient(account);
+        await client.connect();
+        await client.logout().catch(() => {});
+      }
     } catch (err) {
       return res
         .status(400)
-        .json({ error: `IMAPサーバーに接続できませんでした: ${err.message}` });
+        .json({ error: `受信サーバーに接続できませんでした: ${err.message}` });
     }
   }
   const sigChanged = existing
@@ -947,10 +1037,14 @@ app.post('/api/accounts/:id/password', async (req, res) => {
   const config = loadConfig();
   const account = config.accounts.find((a) => a.id === req.params.id);
   if (!account) return res.status(404).json({ error: 'アカウントが見つかりません' });
-  const client = createImapClient({ ...account, pass });
   try {
-    await client.connect();
-    await client.logout().catch(() => {});
+    if (isPop3(account)) {
+      await withPop3({ ...account, pass }, async () => {});
+    } else {
+      const client = createImapClient({ ...account, pass });
+      await client.connect();
+      await client.logout().catch(() => {});
+    }
   } catch (err) {
     return res
       .status(400)
@@ -1163,6 +1257,11 @@ const SPECIAL_ORDER = ['INBOX', '\\Drafts', '\\Sent', '\\Archive', '\\Junk', '\\
 
 app.get('/api/mailboxes', async (req, res, next) => {
   try {
+    // POP3 はフォルダの概念がないため受信トレイのみ
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      return res.json([{ path: 'INBOX', name: '受信トレイ', delimiter: '/', specialUse: null }]);
+    }
     const boxes = await withImap(req.query.account, async (client) => {
       const list = await client.list();
       return list
@@ -1195,6 +1294,33 @@ app.get('/api/messages', async (req, res, next) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = 50;
   try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      let index;
+      try {
+        index = await pop3Refresh(account);
+      } catch (err) {
+        // サーバーに到達できなければ取り込み済みのメールで対応(2段構え)
+        index = loadPop3Index(account.id);
+        if (!Object.keys(index).length) throw err;
+        console.log(`POP3受信に失敗(キャッシュで表示): ${err.message}`);
+      }
+      const entries = Object.entries(index)
+        .map(([id, m]) => ({ uid: id, ...m }))
+        .sort((a, b) => new Date(b.date) - new Date(a.date));
+      const total = entries.length;
+      const messages = entries
+        .slice((page - 1) * pageSize, page * pageSize)
+        .map((m) => ({
+          uid: m.uid,
+          subject: m.subject,
+          from: m.from,
+          to: m.to,
+          date: m.date,
+          seen: m.seen,
+        }));
+      return res.json({ total, page, pageSize, messages });
+    }
     const result = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
@@ -1234,8 +1360,34 @@ app.get('/api/messages', async (req, res, next) => {
 // メール本文の取得(開くと既読になり、他の PC にも反映される)
 app.get('/api/messages/:uid', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
-  const uid = Number(req.params.uid);
   try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      const id = String(req.params.uid);
+      const index = loadPop3Index(account.id);
+      const entry = index[id];
+      const emlPath = path.join(pop3Paths(account.id).dir, id + '.eml');
+      if (!entry || !fs.existsSync(emlPath)) {
+        return res.status(404).json({ error: 'メールが見つかりません' });
+      }
+      const parsed = await simpleParser(fs.readFileSync(emlPath));
+      entry.seen = true;
+      savePop3Index(account.id, index);
+      return res.json({
+        uid: id,
+        subject: parsed.subject || '(件名なし)',
+        from: parsed.from?.text || '',
+        to: parsed.to?.text || '',
+        date: parsed.date,
+        text: parsed.text || '',
+        html: parsed.html || null,
+        attachments: (parsed.attachments || []).map((a) => ({
+          filename: a.filename,
+          size: a.size,
+        })),
+      });
+    }
+    const uid = Number(req.params.uid);
     const message = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
@@ -1273,9 +1425,18 @@ app.get('/api/messages/:uid', async (req, res, next) => {
 // 既読/未読の切り替え
 app.post('/api/messages/:uid/flags', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
-  const uid = String(Number(req.params.uid));
   const { seen } = req.body || {};
   try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      const index = loadPop3Index(account.id);
+      const entry = index[String(req.params.uid)];
+      if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
+      entry.seen = Boolean(seen);
+      savePop3Index(account.id, index);
+      return res.json({ ok: true });
+    }
+    const uid = String(Number(req.params.uid));
     await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
@@ -1297,8 +1458,25 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
 // メールの削除
 app.delete('/api/messages/:uid', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
-  const uid = String(Number(req.params.uid));
   try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      const id = String(req.params.uid);
+      const index = loadPop3Index(account.id);
+      const entry = index[id];
+      if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
+      // サーバー側からも削除(既に無ければローカルのみ削除)
+      await withPop3(account, async (client) => {
+        const list = await client.uidl();
+        const found = list.find((e) => e.uid === entry.uidl);
+        if (found) await client.dele(found.num);
+      }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
+      delete index[id];
+      savePop3Index(account.id, index);
+      fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
+      return res.json({ ok: true });
+    }
+    const uid = String(Number(req.params.uid));
     await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
@@ -1338,7 +1516,9 @@ app.post('/api/send', async (req, res, next) => {
     });
 
     // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い)
+    // POP3 アカウントはフォルダが無いためスキップ
     try {
+      if (isPop3(account)) throw new Error('skip');
       await withImap(accountId, async (client) => {
         const list = await client.list();
         const sent =

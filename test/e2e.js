@@ -24,10 +24,15 @@ const { ImapFlow } = require('imapflow');
 const initSqlJs = require('sql.js');
 const { chromium } = require('playwright-core');
 
+const net = require('net');
+
 const APP_PORT = 3999;
 const IMAP_PORT = 3143;
 const SMTP_PORT = 3025;
 const CLAUDE_PORT = 3888;
+const POP3_PORT = 3110;
+const POP_USER = 'popuser@example.com';
+const POP_PASS = 'poppass';
 const AI_DRAFT =
   'いつもお世話になっております。\n\nご連絡いただいた件、承知いたしました。詳細を確認のうえ、改めてご連絡いたします。\n\nよろしくお願いいたします。';
 const USER = 'testuser@example.com';
@@ -196,6 +201,70 @@ function startSmtp(received) {
   );
 }
 
+// 最小限の POP3 モックサーバー (GMOサーバー等のPOP3運用を模擬)
+function startPop3(messages) {
+  const server = net.createServer((socket) => {
+    let user = '';
+    const deleted = new Set();
+    socket.write('+OK mock POP3 server ready\r\n');
+    let buf = '';
+    socket.on('data', (d) => {
+      buf += d.toString('utf8');
+      let i;
+      while ((i = buf.indexOf('\r\n')) !== -1) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        handle(line);
+      }
+    });
+    socket.on('error', () => {});
+    function handle(line) {
+      const [cmd, ...args] = line.split(' ');
+      switch (cmd.toUpperCase()) {
+        case 'USER':
+          user = args[0];
+          socket.write('+OK\r\n');
+          break;
+        case 'PASS':
+          socket.write(
+            user === POP_USER && args[0] === POP_PASS ? '+OK\r\n' : '-ERR auth failed\r\n'
+          );
+          break;
+        case 'STAT':
+          socket.write(`+OK ${messages.length - deleted.size} 1000\r\n`);
+          break;
+        case 'UIDL': {
+          let out = '+OK\r\n';
+          messages.forEach((m, idx) => {
+            if (!deleted.has(idx + 1)) out += `${idx + 1} ${m.uid}\r\n`;
+          });
+          socket.write(out + '.\r\n');
+          break;
+        }
+        case 'RETR': {
+          const n = Number(args[0]);
+          const m = messages[n - 1];
+          if (!m || deleted.has(n)) return socket.write('-ERR no such message\r\n');
+          socket.write('+OK\r\n' + m.raw + '\r\n.\r\n');
+          break;
+        }
+        case 'DELE':
+          deleted.add(Number(args[0]));
+          socket.write('+OK\r\n');
+          break;
+        case 'QUIT':
+          [...deleted].sort((a, b) => b - a).forEach((n) => messages.splice(n - 1, 1));
+          socket.write('+OK bye\r\n');
+          socket.end();
+          break;
+        default:
+          socket.write('-ERR unsupported\r\n');
+      }
+    }
+  });
+  return new Promise((resolve) => server.listen(POP3_PORT, '127.0.0.1', () => resolve(server)));
+}
+
 // Claude API (/v1/messages) のモック
 function startClaudeMock(captured) {
   const server = http.createServer((req, res) => {
@@ -277,6 +346,23 @@ async function imapCheck(fn) {
   const smtpServer = await startSmtp(smtpReceived);
   const claudeRequests = [];
   const claudeMock = await startClaudeMock(claudeRequests);
+  const pop3Messages = [
+    {
+      uid: 'gmo-uid-001',
+      raw:
+        'From: kanri@example-hosp.jp\r\nTo: popuser@example.com\r\n' +
+        'Subject: Server maintenance notice\r\nDate: Wed, 15 Jul 2026 09:00:00 +0900\r\n\r\n' +
+        'The server will be under maintenance this weekend.',
+    },
+    {
+      uid: 'gmo-uid-002',
+      raw:
+        'From: torihiki@example.co.jp\r\nTo: popuser@example.com\r\n' +
+        'Subject: Invoice for July\r\nDate: Thu, 16 Jul 2026 10:00:00 +0900\r\n\r\n' +
+        'Please find the invoice attached.',
+    },
+  ];
+  const pop3Server = await startPop3(pop3Messages);
   const appProc = await startApp({
     PORT: String(APP_PORT),
     DATA_DIR: dataDir,
@@ -811,6 +897,54 @@ async function imapCheck(fn) {
     const folderText = await page.textContent('#folder-pane');
     assert(!folderText.includes('SimpleSyncMail'), '同期用フォルダはフォルダ一覧に出ない');
 
+    console.log('== 15. POP3 アカウント (GMOサーバー等) ==');
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.click('#account-list .new-acc');
+    await page.fill('#cfg-name', 'GMOテスト');
+    await page.fill('#cfg-user', POP_USER);
+    await page.fill('#cfg-pass', POP_PASS);
+    await page.selectOption('#cfg-recv-type', 'pop3');
+    const pop3HintShown = await page.$eval('#pop3-hint', (el) => !el.hidden);
+    assert(pop3HintShown, 'POP3選択時に説明(GMOの設定例)が表示される');
+    await page.selectOption('#cfg-imap-sec', 'plain');
+    const autoPort = await page.inputValue('#cfg-imap-port');
+    assert(autoPort === '110', `POP3+保護なしでポートが110に自動補完される (実際: ${autoPort})`);
+    await page.fill('#cfg-imap-host', '127.0.0.1');
+    await page.fill('#cfg-imap-port', String(POP3_PORT));
+    await page.fill('#cfg-smtp-host', '127.0.0.1');
+    await page.fill('#cfg-smtp-port', String(SMTP_PORT));
+    await page.selectOption('#cfg-smtp-sec', 'plain');
+    await page.click('#settings-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#settings-dialog[open]'), {
+      timeout: 10000,
+    });
+    assert(true, 'POP3アカウントの接続テストが通り保存できる');
+
+    // 受信
+    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const popFolders = await page.textContent('#folder-pane');
+    assert(popFolders.includes('受信トレイ'), 'POP3アカウントは受信トレイのみ表示');
+    const popRows = await page.$$('#list-items tr[data-uid]');
+    assert(popRows.length === 2, `POP3のメールが受信できる (実際: ${popRows.length} 件)`);
+
+    // 開封 → 既読(ローカル管理)
+    await page.click('#list-items tr:has-text("Invoice for July")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const popBody = await page.textContent('#preview-pane');
+    assert(popBody.includes('Please find the invoice'), 'POP3メールの本文が表示される');
+    const popUnread = await page.$$('#list-items tr.unread');
+    assert(popUnread.length === 1, `開封したメールが既読になる (未読: ${popUnread.length})`);
+
+    // 削除(サーバーからも消える)
+    await page.click('#delete-btn');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 1,
+      { timeout: 10000 }
+    );
+    assert(pop3Messages.length === 1, `削除がPOP3サーバーにも反映される (サーバー残: ${pop3Messages.length})`);
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -823,6 +957,7 @@ async function imapCheck(fn) {
     imapServer.close();
     smtpServer.close();
     claudeMock.close();
+    pop3Server.close();
   }
 
   console.log(`\n結果: ${checks - failures}/${checks} 成功, 失敗 ${failures}`);

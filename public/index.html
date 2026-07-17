@@ -114,7 +114,13 @@
         <input type="password" id="cfg-pass" placeholder="編集時は空欄で現在の値を維持">
       </label>
       <div class="row">
-        <label>IMAPホスト
+        <label class="narrow">受信方式
+          <select id="cfg-recv-type">
+            <option value="imap">IMAP</option>
+            <option value="pop3">POP3</option>
+          </select>
+        </label>
+        <label>受信サーバー
           <input type="text" id="cfg-imap-host" required placeholder="imap.gmail.com">
         </label>
         <label class="narrow">ポート
@@ -127,6 +133,12 @@
           </select>
         </label>
       </div>
+      <p class="hint" id="pop3-hint" hidden>
+        POP3 はメールをこのPCに取り込む方式です(GMOサーバー等)。
+        既読状態は端末ごとの管理となり、IMAPのようなPC間同期はされません。
+        例: GMOサーバーは 受信 <code>pop4.gmoserver.jp</code> ポート110(なし)/
+        送信 <code>smtp4.gmoserver.jp</code> ポート587(なし)。
+      </p>
       <div class="row">
         <label>SMTPホスト
           <input type="text" id="cfg-smtp-host" required placeholder="smtp.gmail.com">

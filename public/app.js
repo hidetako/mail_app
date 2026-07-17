@@ -637,6 +637,8 @@ function fillSettingsForm(acc) {
   $('#cfg-name').value = acc?.name || '';
   $('#cfg-user').value = acc?.user || '';
   $('#cfg-pass').value = '';
+  $('#cfg-recv-type').value = acc?.type || 'imap';
+  $('#pop3-hint').hidden = (acc?.type || 'imap') !== 'pop3';
   $('#cfg-imap-host').value = acc?.imap.host || '';
   $('#cfg-imap-port').value = acc?.imap.port || 993;
   $('#cfg-imap-sec').value = acc && acc.imap.secure === false ? 'plain' : 'ssl';
@@ -660,6 +662,7 @@ $('#settings-form').onsubmit = async (e) => {
         name: $('#cfg-name').value.trim(),
         email: user,
         user,
+        type: $('#cfg-recv-type').value,
         pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
         signature: $('#cfg-signature').value.trim(),
         imap: {
@@ -682,6 +685,20 @@ $('#settings-form').onsubmit = async (e) => {
     errEl.textContent = err.message;
   }
 };
+
+// 受信方式・接続の保護に応じて標準ポートを自動補完(手入力済みの値は変えない)
+function autoFillRecvPort() {
+  const defaults = { imap: { ssl: 993, plain: 143 }, pop3: { ssl: 995, plain: 110 } };
+  const cur = Number($('#cfg-imap-port').value);
+  if (![993, 143, 995, 110, 0].includes(cur || 0)) return; // カスタム値は尊重
+  $('#cfg-imap-port').value =
+    defaults[$('#cfg-recv-type').value][$('#cfg-imap-sec').value];
+}
+$('#cfg-recv-type').onchange = () => {
+  $('#pop3-hint').hidden = $('#cfg-recv-type').value !== 'pop3';
+  autoFillRecvPort();
+};
+$('#cfg-imap-sec').onchange = autoFillRecvPort;
 
 $('#account-delete-btn').onclick = async () => {
   const id = $('#cfg-id').value;
