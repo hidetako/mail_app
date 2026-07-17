@@ -5,3 +5,4 @@ lan-pin.txt
 outbox.json
 pop3/
 npm-debug.log
+sessions.json

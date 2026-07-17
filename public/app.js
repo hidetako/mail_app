@@ -28,6 +28,8 @@ const state = {
   unreadCounts: {}, // アカウントごとの未読件数
   outbox: [], // 送信予約
   contactPhotoDraft: undefined, // 連絡先ダイアログで選択中の写真
+  special: null, // 'needsReply' = 要返信ビュー
+  loadedMessages: [], // 読み込み済みメッセージ(スレッド表示用に保持)
 };
 
 // ---- UI設定(レイアウト・ペイン幅)。端末ごとの好みなので localStorage に保存 ----
@@ -37,7 +39,23 @@ function loadUi() {
   try {
     ui = JSON.parse(localStorage.getItem('mailapp-ui'));
   } catch {}
-  state.ui = { layout: 'classic', folderW: 220, listH: 0, listW: 400, bccSelf: true, ...ui };
+  state.ui = {
+    layout: 'classic',
+    folderW: 220,
+    listH: 0,
+    listW: 400,
+    bccSelf: true,
+    dark: false,
+    zoom: 100,
+    threading: false,
+    ...ui,
+  };
+}
+
+function applyTheme() {
+  document.body.classList.toggle('dark', Boolean(state.ui.dark));
+  document.body.style.zoom = state.ui.zoom / 100;
+  $('#thread-btn').classList.toggle('filter-on', Boolean(state.ui.threading));
 }
 
 function saveUi() {
@@ -90,6 +108,24 @@ function initResizers() {
     saveUi();
     applyLayout();
     toast(state.ui.layout === 'threecol' ? '縦3列レイアウトに切り替えました' : '上下分割レイアウトに切り替えました');
+  };
+  $('#theme-btn').onclick = () => {
+    state.ui.dark = !state.ui.dark;
+    saveUi();
+    applyTheme();
+  };
+  $('#font-btn').onclick = () => {
+    const steps = [100, 110, 125, 90];
+    state.ui.zoom = steps[(steps.indexOf(state.ui.zoom) + 1) % steps.length] || 100;
+    saveUi();
+    applyTheme();
+    toast(`文字サイズ: ${state.ui.zoom}%`);
+  };
+  $('#thread-btn').onclick = () => {
+    state.ui.threading = !state.ui.threading;
+    saveUi();
+    applyTheme();
+    renderList();
   };
 }
 
@@ -258,7 +294,7 @@ function openMessageTab(msgMeta) {
       key,
       title: msgMeta.subject.slice(0, 18) || '(件名なし)',
       accId: msgAccountId(msgMeta),
-      mailbox: state.unified ? 'INBOX' : state.mailbox,
+      mailbox: viewMailbox(),
       uid: msgMeta.uid,
     });
   }
@@ -359,6 +395,16 @@ function renderFolderPane() {
     pane.appendChild(uni);
   }
 
+  // 要返信ビュー(全アカウント横断)
+  {
+    const nr = document.createElement('div');
+    nr.className =
+      'account-row needsreply-row' + (state.special === 'needsReply' ? ' active-unified' : '');
+    nr.innerHTML = `<span class="avatar avatar-unified">↩</span><span class="label">要返信</span>`;
+    nr.onclick = () => selectNeedsReply();
+    pane.appendChild(nr);
+  }
+
   // 送信予約があれば表示
   if (state.outbox.length) {
     const ob = document.createElement('div');
@@ -399,8 +445,19 @@ function renderFolderPane() {
   }
 }
 
+function selectNeedsReply() {
+  state.special = 'needsReply';
+  state.unified = false;
+  state.page = 1;
+  state.selectedUid = null;
+  clearPreview();
+  renderFolderPane();
+  loadMessages();
+}
+
 function selectUnified() {
   state.unified = true;
+  state.special = null;
   state.mailbox = 'INBOX';
   state.mailboxSpecialUse = null;
   state.page = 1;
@@ -418,6 +475,7 @@ async function selectAccount(accountId) {
     return;
   }
   state.unified = false;
+  state.special = null;
   state.accountId = accountId;
   state.mailbox = 'INBOX';
   state.mailboxSpecialUse = null;
@@ -437,6 +495,7 @@ async function selectAccount(accountId) {
 
 function selectMailbox(box) {
   state.mailbox = box.path;
+  state.special = null;
   state.mailboxSpecialUse = box.specialUse;
   state.page = 1;
   state.selectedUid = null;
@@ -455,6 +514,11 @@ function clearPreview() {
 // メッセージの属するアカウントID(統合トレイでは行ごとに異なる)
 function msgAccountId(msg) {
   return msg.account?.id || state.accountId;
+}
+
+// 表示中ビューでのメールボックス(統合・要返信ビューはINBOX固定)
+function viewMailbox() {
+  return state.unified || state.special ? 'INBOX' : state.mailbox;
 }
 
 // 差出人のアイコン: アドレス帳に写真があれば写真、なければイニシャル
@@ -547,7 +611,7 @@ async function toggleMark(msg, tr, key) {
   const next = !msg[key];
   await api(
     `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(msgAccountId(msg))}` +
-      `&mailbox=${encodeURIComponent(state.unified ? 'INBOX' : state.mailbox)}`,
+      `&mailbox=${encodeURIComponent(viewMailbox())}`,
     { method: 'POST', body: JSON.stringify({ [key]: next }) }
   );
   msg[key] = next;
@@ -558,8 +622,12 @@ async function toggleMark(msg, tr, key) {
 function buildMessageRow(msg) {
   const tr = document.createElement('tr');
   tr.className = msg.seen ? '' : 'unread';
+  // 要返信のまま3日以上経過したメールは色を変えて放置を防ぐ
+  if (msg.needsReply && Date.now() - new Date(msg.date).getTime() > 3 * 86400000) {
+    tr.classList.add('overdue');
+  }
   tr.dataset.uid = msg.uid;
-  const isSent = !state.unified && state.mailboxSpecialUse === '\\Sent';
+  const isSent = !state.unified && !state.special && state.mailboxSpecialUse === '\\Sent';
   const corr = isSent ? msg.to : msg.from;
   const accChip = msg.account
     ? `<span class="acc-chip" style="background:${escapeHtml(
@@ -593,8 +661,67 @@ function listQueryParams() {
   return p;
 }
 
+// スレッド表示用: Re:/Fwd: を除いた件名で同一スレッド判定
+function threadKey(subject) {
+  return String(subject || '')
+    .replace(/^((re|fwd?|返信|転送)[::]\s*)+/i, '')
+    .trim()
+    .toLowerCase();
+}
+
+// 読み込み済みメッセージから一覧を描画(フラット or スレッド)
+function renderList() {
+  const tbody = $('#list-items');
+  tbody.innerHTML = '';
+  const msgs = state.loadedMessages || [];
+  if (!msgs.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="dim">メッセージはありません</td></tr>';
+    return;
+  }
+  if (!state.ui.threading) {
+    for (const msg of msgs) tbody.appendChild(buildMessageRow(msg));
+    return;
+  }
+  // スレッド: 同じ件名をまとめ、最新をまとめ役にする
+  const groups = new Map();
+  for (const msg of msgs) {
+    const key = threadKey(msg.subject);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(msg);
+  }
+  const rendered = new Set();
+  for (const msg of msgs) {
+    const key = threadKey(msg.subject);
+    if (rendered.has(key)) continue;
+    rendered.add(key);
+    const group = groups.get(key);
+    const parentRow = buildMessageRow(group[0]);
+    tbody.appendChild(parentRow);
+    if (group.length > 1) {
+      const childRows = group.slice(1).map((m) => {
+        const tr = buildMessageRow(m);
+        tr.classList.add('thread-child');
+        tr.hidden = true;
+        return tr;
+      });
+      const badge = document.createElement('span');
+      badge.className = 'thread-count';
+      badge.textContent = `▸ ${group.length}`;
+      badge.title = 'スレッドを展開/折りたたみ';
+      badge.onclick = (e) => {
+        e.stopPropagation();
+        const open = childRows[0].hidden;
+        childRows.forEach((tr) => (tr.hidden = !open));
+        badge.textContent = `${open ? '▾' : '▸'} ${group.length}`;
+      };
+      parentRow.children[3].prepend(badge);
+      for (const tr of childRows) tbody.appendChild(tr);
+    }
+  }
+}
+
 async function loadMessages(append = false) {
-  if (!state.accountId && !state.unified) return;
+  if (!state.accountId && !state.unified && !state.special) return;
   if (append && state.loadingMore) return;
   const tbody = $('#list-items');
   if (append) {
@@ -606,25 +733,24 @@ async function loadMessages(append = false) {
     setStatus('メッセージを受信中…');
   }
   try {
-    const data = state.unified
-      ? await api(`/api/unified?dummy=1${listQueryParams()}`)
-      : await api(
-          `/api/messages?account=${encodeURIComponent(state.accountId)}` +
-            `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
-        );
+    const data =
+      state.special === 'needsReply'
+        ? await api('/api/needs-reply')
+        : state.unified
+          ? await api(`/api/unified?dummy=1${listQueryParams()}`)
+          : await api(
+              `/api/messages?account=${encodeURIComponent(state.accountId)}` +
+                `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
+            );
     state.total = data.total;
     state.pageSize = data.pageSize;
     if (!append) {
-      tbody.innerHTML = '';
+      state.loadedMessages = [];
       state.loadedCount = 0;
     }
-    if (!data.messages.length && !append) {
-      tbody.innerHTML = '<tr><td colspan="6" class="dim">メッセージはありません</td></tr>';
-    }
-    for (const msg of data.messages) {
-      tbody.appendChild(buildMessageRow(msg));
-    }
+    state.loadedMessages.push(...data.messages);
     state.loadedCount += data.messages.length;
+    renderList();
     const filters = [
       state.searchQ ? `「${state.searchQ}」で検索` : '',
       state.unreadOnly ? '未読のみ' : '',
@@ -635,9 +761,13 @@ async function loadMessages(append = false) {
       state.loadedCount < state.total
         ? `${state.loadedCount} / ${state.total} 件(スクロールで続きを読み込み)`
         : `全 ${state.total} 件`;
-    setStatus(
-      `${state.unified ? 'すべての受信トレイ' : folderLabel()}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`
-    );
+    const viewLabel =
+      state.special === 'needsReply'
+        ? '要返信'
+        : state.unified
+          ? 'すべての受信トレイ'
+          : folderLabel();
+    setStatus(`${viewLabel}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`);
   } catch (err) {
     if (!append) tbody.innerHTML = `<tr><td colspan="6">⚠️ ${escapeHtml(err.message)}</td></tr>`;
     setStatus(`⚠️ ${err.message}`);
@@ -683,7 +813,7 @@ function folderLabel() {
 async function openMessage(msgMeta, rowEl) {
   state.selectedUid = msgMeta.uid;
   const accId = msgAccountId(msgMeta);
-  const mailbox = state.unified ? 'INBOX' : state.mailbox;
+  const mailbox = viewMailbox();
   $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
   rowEl.classList.add('selected');
   const view = $('#preview-pane');
@@ -695,13 +825,19 @@ async function openMessage(msgMeta, rowEl) {
     );
     rowEl.classList.remove('unread');
 
+    const senderEmail = extractEmail(msg.from).toLowerCase();
+    const senderKnown = state.contacts.some((c) => c.email.toLowerCase() === senderEmail);
     view.innerHTML = `
       <div class="mail-header">
         <h2>${escapeHtml(msg.subject)}</h2>
         <div class="from-line">
           ${senderAvatarHtml(msg.from)}
           <div class="meta">
-            <div class="from-name">${escapeHtml(prettyAddress(msg.from))}</div>
+            <div class="from-name">${escapeHtml(prettyAddress(msg.from))}${
+              senderKnown
+                ? ''
+                : ' <button id="add-contact-btn" title="この差出人をアドレス帳に追加">➕ アドレス帳へ</button>'
+            }</div>
             <div>宛先: ${escapeHtml(prettyAddress(msg.to))} — ${
               msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''
             }</div>
@@ -720,6 +856,17 @@ async function openMessage(msgMeta, rowEl) {
 
     renderMailBody(view.querySelector('.mail-body'), msg);
     renderAttachments(view.querySelector('.mail-attachments'), msg, accId, mailbox);
+
+    // 未登録の差出人をワンクリックでアドレス帳へ
+    const addBtn = $('#add-contact-btn');
+    if (addBtn) {
+      addBtn.onclick = () => {
+        openContactDialog({
+          name: displayName(msg.from),
+          email: extractEmail(msg.from),
+        });
+      };
+    }
 
     $('#reply-btn').onclick = () => {
       openCompose(
@@ -868,20 +1015,83 @@ function openCompose(prefill = {}, replyContext = null) {
   $('#ai-instructions').value = '';
   $('#ai-compose-error').textContent = '';
   renderAiPanel();
-  renderContactsDatalist();
+  hideToSuggest();
   $('#compose-dialog').showModal();
 }
 
-function renderContactsDatalist() {
-  const dl = $('#contacts-datalist');
-  dl.innerHTML = '';
-  for (const c of state.contacts) {
-    const opt = document.createElement('option');
-    opt.value = c.email;
-    opt.label = c.name;
-    dl.appendChild(opt);
-  }
+// ---- 宛先の補完(名前・アドレスの部分一致で候補を表示) ----
+
+let acItems = [];
+let acIndex = -1;
+let acKeyTyped = false; // 実際のキー入力かどうか(自動入力と区別)
+
+function hideToSuggest() {
+  $('#to-suggest').hidden = true;
+  acIndex = -1;
 }
+
+function pickSuggest(c) {
+  const input = $('#compose-to');
+  const parts = input.value.split(',');
+  parts[parts.length - 1] = ` ${c.name} <${c.email}>`;
+  input.value = parts.join(',').replace(/^\s+/, '');
+  hideToSuggest();
+  input.focus();
+}
+
+function showToSuggest() {
+  const input = $('#compose-to');
+  const token = input.value.split(',').pop().trim().toLowerCase();
+  const box = $('#to-suggest');
+  if (!token) return hideToSuggest();
+  acItems = state.contacts
+    .filter(
+      (c) =>
+        c.name.toLowerCase().includes(token) || c.email.toLowerCase().includes(token)
+    )
+    .slice(0, 8);
+  if (!acItems.length) return hideToSuggest();
+  box.innerHTML = '';
+  acItems.forEach((c, i) => {
+    const div = document.createElement('div');
+    div.className = 'ac-item' + (i === acIndex ? ' active' : '');
+    div.innerHTML = `${
+      c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''
+    }<strong>${escapeHtml(c.name)}</strong> <span class="dim">${escapeHtml(c.email)}</span>`;
+    div.onmousedown = (e) => {
+      e.preventDefault(); // blurより先に選択を確定
+      pickSuggest(c);
+    };
+    box.appendChild(div);
+  });
+  box.hidden = false;
+}
+
+$('#compose-to').addEventListener('keydown', (e) => {
+  acKeyTyped = true;
+  const box = $('#to-suggest');
+  if (box.hidden) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    acIndex =
+      (acIndex + (e.key === 'ArrowDown' ? 1 : -1) + acItems.length) % acItems.length;
+    [...box.children].forEach((el, i) => el.classList.toggle('active', i === acIndex));
+  } else if (e.key === 'Enter' && acIndex >= 0) {
+    e.preventDefault();
+    pickSuggest(acItems[acIndex]);
+  } else if (e.key === 'Escape') {
+    hideToSuggest();
+  }
+});
+
+$('#compose-to').addEventListener('input', () => {
+  if (!acKeyTyped) return hideToSuggest(); // プログラムからの値設定では出さない
+  acKeyTyped = false;
+  acIndex = -1;
+  showToSuggest();
+});
+
+$('#compose-to').addEventListener('blur', () => setTimeout(hideToSuggest, 150));
 
 // 添付ファイルの選択内容を表示
 $('#compose-files').onchange = () => {
@@ -1260,24 +1470,27 @@ function renderAbookSidebar() {
     const div = document.createElement('div');
     div.className = 'box' + (state.abookGroup === value ? ' active' : '');
     div.dataset.group = value ?? '';
-    const mailBtn = mailable
-      ? `<button class="group-mail" title="このグループ全員にメールを作成">✉️</button>`
+    const groupBtns = mailable
+      ? `<button class="group-edit" title="グループ名・メンバーを編集">✏️</button>
+         <button class="group-mail" title="このグループ全員にメールを作成">✉️</button>`
       : '';
-    div.innerHTML = `<span class="label">${escapeHtml(label)}</span><span class="count">${count}</span>${mailBtn}`;
+    div.innerHTML = `<span class="label">${escapeHtml(label)}</span><span class="count">${count}</span>${groupBtns}`;
     div.onclick = (e) => {
       if (e.target.closest('button')) return;
       state.abookGroup = value;
       state.selectedContacts.clear();
       renderContacts();
     };
-    const btn = div.querySelector('.group-mail');
-    if (btn) {
-      btn.onclick = () => {
+    const mailBtn = div.querySelector('.group-mail');
+    if (mailBtn) {
+      mailBtn.onclick = () => {
         const members = state.contacts.filter((c) => c.tags?.includes(value));
         switchView('mail');
         openCompose({ to: members.map((c) => c.email).join(', ') });
       };
     }
+    const editBtn = div.querySelector('.group-edit');
+    if (editBtn) editBtn.onclick = () => openGroupDialog(value);
     side.appendChild(div);
   };
 
@@ -1409,6 +1622,98 @@ $('#bulk-delete').onclick = () => {
 
 $('#contact-search').oninput = () => renderContacts();
 
+// ---- グループの編集(名前・メンバー構成) ----
+
+let editingGroupName = null;
+
+function openGroupDialog(groupName) {
+  editingGroupName = groupName;
+  $('#group-name').value = groupName;
+  const list = $('#group-members');
+  list.innerHTML = '';
+  for (const c of state.contacts) {
+    const row = document.createElement('label');
+    row.className = 'group-member-row';
+    row.innerHTML = `
+      <input type="checkbox" data-contact-id="${c.id}" ${
+        c.tags?.includes(groupName) ? 'checked' : ''
+      }>
+      ${c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''}
+      <span>${escapeHtml(c.name)}</span>
+      <span class="dim">${escapeHtml(c.email)}</span>`;
+    list.appendChild(row);
+  }
+  $('#group-error').textContent = '';
+  $('#group-dialog').showModal();
+}
+
+$('#group-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const newName = $('#group-name').value.trim();
+  if (!newName) return;
+  const errEl = $('#group-error');
+  errEl.textContent = '保存中…';
+  try {
+    const checked = [...$$('#group-members input:checked')].map(
+      (el) => el.dataset.contactId
+    );
+    const currentMembers = state.contacts
+      .filter((c) => c.tags?.includes(editingGroupName))
+      .map((c) => c.id);
+    if (newName !== editingGroupName) {
+      // 改名: 旧グループを全員から外し、チェックされた人に新グループを付ける
+      if (currentMembers.length) {
+        await api('/api/contacts/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'tag-remove', ids: currentMembers, tag: editingGroupName }),
+        });
+      }
+      if (checked.length) {
+        await api('/api/contacts/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'tag-add', ids: checked, tag: newName }),
+        });
+      }
+    } else {
+      const toAdd = checked.filter((id) => !currentMembers.includes(id));
+      const toRemove = currentMembers.filter((id) => !checked.includes(id));
+      if (toAdd.length) {
+        await api('/api/contacts/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'tag-add', ids: toAdd, tag: newName }),
+        });
+      }
+      if (toRemove.length) {
+        await api('/api/contacts/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'tag-remove', ids: toRemove, tag: newName }),
+        });
+      }
+    }
+    $('#group-dialog').close();
+    await reloadContacts();
+    toast('グループを更新しました');
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+};
+
+$('#group-delete-btn').onclick = async () => {
+  if (!confirm(`グループ「${editingGroupName}」を解散しますか?(連絡先自体は残ります)`)) return;
+  const members = state.contacts
+    .filter((c) => c.tags?.includes(editingGroupName))
+    .map((c) => c.id);
+  if (members.length) {
+    await api('/api/contacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'tag-remove', ids: members, tag: editingGroupName }),
+    });
+  }
+  $('#group-dialog').close();
+  await reloadContacts();
+  toast('グループを解散しました');
+};
+
 // 追加・編集ダイアログ
 function renderContactPhotoPreview() {
   const box = $('#contact-photo-preview');
@@ -1418,7 +1723,7 @@ function renderContactPhotoPreview() {
 }
 
 function openContactDialog(contact = null) {
-  $('#contact-dialog-title').textContent = contact ? '👤 連絡先を編集' : '👤 新しい連絡先';
+  $('#contact-dialog-title').textContent = contact?.id ? '👤 連絡先を編集' : '👤 新しい連絡先';
   $('#contact-id').value = contact?.id || '';
   $('#contact-name').value = contact?.name || '';
   $('#contact-email').value = contact?.email || '';
@@ -1635,8 +1940,13 @@ $$('dialog .cancel').forEach((btn) => {
 async function init() {
   loadUi();
   applyLayout();
+  applyTheme();
   initResizers();
   initPasswordToggles();
+  // PWA: サービスワーカー登録(https または localhost でのみ有効)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
   const config = await api('/api/config');

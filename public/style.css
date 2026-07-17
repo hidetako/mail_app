@@ -765,6 +765,148 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
   border-bottom: 1px solid var(--border-light);
 }
 
+/* 宛先の補完ドロップダウン */
+.ac-wrap { position: relative; }
+#to-suggest {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 0 0 8px 8px;
+  box-shadow: 0 6px 16px rgba(0,0,0,0.15);
+  z-index: 50;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.ac-item {
+  padding: 7px 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.ac-item:hover, .ac-item.active { background: var(--accent-light); }
+
+/* スレッド表示 */
+.thread-count {
+  display: inline-block;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-size: 11px;
+  padding: 0 7px;
+  margin-right: 6px;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-weight: normal;
+}
+.thread-count:hover { background: var(--accent-light); color: var(--accent-dark); }
+tr.thread-child td:nth-child(4) { padding-left: 34px; }
+
+/* 要返信の放置(3日以上)は色を変える */
+tr.overdue td:nth-child(4) { color: #c14a00; }
+tr.overdue.unread td:nth-child(4) { font-weight: 700; }
+
+/* 差出人をアドレス帳へ追加 */
+#add-contact-btn {
+  font-size: 11px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-pane);
+  vertical-align: 1px;
+  margin-left: 6px;
+}
+
+/* グループ編集ダイアログ */
+#group-members {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 6px;
+  margin-bottom: 10px;
+}
+.group-member-row {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  margin: 0 !important;
+}
+.group-member-row:hover { background: var(--hover); }
+.group-member-row input { width: auto !important; margin: 0 !important; }
+#abook-side .box .group-edit {
+  padding: 1px 4px;
+  font-size: 12px;
+  visibility: hidden;
+}
+#abook-side .box:hover .group-edit { visibility: visible; }
+
+/* ダークモード */
+body.dark {
+  --bg-chrome: #1d1d23;
+  --bg-pane: #26262e;
+  --bg-sidebar: #222228;
+  --border: #3c3c46;
+  --border-light: #32323c;
+  --text: #e7e7ee;
+  --text-dim: #9c9ca8;
+  --hover: #30303a;
+  --accent-light: #1d3a5f;
+  --selected: #1e63b4;
+  background: var(--bg-chrome);
+  color: var(--text);
+}
+body.dark #toolbar,
+body.dark #list-pane,
+body.dark #preview-pane,
+body.dark #abook-main,
+body.dark #tab-view,
+body.dark #tab-content {
+  background: #232329;
+}
+body.dark .tab.active { background: #232329; color: var(--text); }
+body.dark button { color: var(--text); }
+body.dark button:hover { background: var(--hover); }
+body.dark button.accent, body.dark button.primary { background: var(--accent); color: #fff; }
+body.dark #message-table tbody tr:hover { background: var(--hover); }
+body.dark #contacts-table tr:hover { background: var(--hover); }
+body.dark dialog {
+  background: #26262e;
+  color: var(--text);
+  border-color: var(--border);
+}
+body.dark dialog input:not([type="file"]),
+body.dark dialog textarea,
+body.dark dialog select,
+body.dark #mail-search,
+body.dark #contact-search,
+body.dark #abook-bulkbar input {
+  background: #1d1d23;
+  color: var(--text);
+  border-color: var(--border);
+}
+body.dark #abook-bulkbar { background: var(--accent-light); }
+body.dark .mail-header { background: var(--bg-pane); }
+body.dark .mail-header .mail-actions button { background: #2c2c34; border-color: var(--border); }
+body.dark .hint { background: #1d1d23; border-color: var(--border); }
+body.dark .html-banner { background: #1d1d23; border-color: var(--border); }
+body.dark .mail-body iframe { background: #fff; } /* HTMLメール自体は白背景のまま */
+body.dark #to-suggest { background: #26262e; border-color: var(--border); }
+body.dark .chip { background: #2c2c34; border-color: var(--border); color: var(--text); }
+body.dark .chip.selected { background: var(--accent); color: #fff; }
+body.dark .tag-chip { background: #2c2c34; color: var(--text-dim); border-color: var(--border); }
+body.dark #account-list .acc { border-color: var(--border); }
+body.dark #abook-bulkbar button, body.dark .ai-row button { background: #2c2c34; }
+body.dark .file-chip { background: #1d1d23; border-color: var(--border); }
+body.dark #outbox-table th, body.dark #outbox-table td { border-color: var(--border-light); }
+body.dark .thread-count { background: #2c2c34; border-color: var(--border); }
+
 /* トースト */
 #toast {
   position: fixed;

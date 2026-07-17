@@ -25,17 +25,82 @@ const CONTACTS_PATH = path.join(DATA_DIR, 'contacts.json');
 const app = express();
 app.use(express.json({ limit: '30mb' }));
 
-// LAN公開時(HOST=0.0.0.0)の簡易認証。LAN_PIN 設定時のみ有効
+// LAN公開時(HOST=0.0.0.0)の認証。LAN_PIN 設定時のみ有効。
+// ログイン画面+セッションCookie方式(curl等向けにBasic認証も併用可)
+const SESSIONS_PATH = () => path.join(DATA_DIR, 'sessions.json');
+let authSessions = null;
+
+function loadAuthSessions() {
+  if (authSessions) return authSessions;
+  try {
+    authSessions = new Set(JSON.parse(fs.readFileSync(SESSIONS_PATH(), 'utf8')));
+  } catch {
+    authSessions = new Set();
+  }
+  return authSessions;
+}
+
+function saveAuthSessions() {
+  fs.writeFileSync(SESSIONS_PATH(), JSON.stringify([...loadAuthSessions()]), { mode: 0o600 });
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+const LOGIN_PAGE = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ログイン - シンプル同期メール</title>
+<style>body{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f2f2f4}
+.card{background:#fff;border:1px solid #d4d4d8;border-radius:12px;padding:32px;width:300px;text-align:center}
+input{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;box-sizing:border-box;margin:12px 0;text-align:center}
+button{width:100%;padding:10px;font-size:15px;border:none;border-radius:8px;background:#1373d9;color:#fff;cursor:pointer}
+.err{color:#c0392b;font-size:13px;min-height:1em}</style></head><body>
+<div class="card"><h2>📮 シンプル同期メール</h2><p>PIN を入力してください</p>
+<form id="f"><input type="password" id="pin" autofocus autocomplete="current-password">
+<button type="submit">ログイン</button><p class="err" id="err"></p></form>
+<script>document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();
+const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({pin:document.getElementById('pin').value})});
+if(r.ok){location.reload()}else{document.getElementById('err').textContent='PINが違います'}};
+</script></div></body></html>`;
+
 if (process.env.LAN_PIN) {
+  app.post('/api/login', express.json(), async (req, res) => {
+    const pin = String(req.body?.pin || '');
+    if (pin !== process.env.LAN_PIN) {
+      await new Promise((r) => setTimeout(r, 700)); // 総当たり対策の遅延
+      return res.status(401).json({ error: 'PINが違います' });
+    }
+    const token = crypto.randomBytes(24).toString('hex');
+    loadAuthSessions().add(token);
+    saveAuthSessions();
+    res.set(
+      'Set-Cookie',
+      `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}`
+    );
+    res.json({ ok: true });
+  });
+
   app.use((req, res, next) => {
+    // セッションCookie
+    if (loadAuthSessions().has(parseCookies(req).sid)) return next();
+    // Basic認証(curl等の互換用)
     const [scheme, encoded] = (req.headers.authorization || '').split(' ');
     const pass =
       scheme === 'Basic' && encoded
         ? Buffer.from(encoded, 'base64').toString('utf8').split(':').slice(1).join(':')
         : '';
     if (pass === process.env.LAN_PIN) return next();
-    res.set('WWW-Authenticate', 'Basic realm="simple-sync-mail"');
-    res.status(401).send('PIN authentication required');
+    if (req.path.startsWith('/api/')) {
+      return res.status(401).json({ error: 'ログインが必要です' });
+    }
+    res.status(401).type('html').send(LOGIN_PAGE);
   });
 }
 
@@ -1324,6 +1389,33 @@ async function searchImapUids(client, q, unseenOnly) {
   return [...found];
 }
 
+// 添付ファイル名で検索(bodyStructureからファイル名を集めて照合)
+function collectAttachmentNames(node, out = []) {
+  if (!node) return out;
+  const name = node.dispositionParameters?.filename || node.parameters?.name;
+  if (name) out.push(String(name));
+  for (const child of node.childNodes || []) collectAttachmentNames(child, out);
+  return out;
+}
+
+async function searchAttachmentUids(client, q) {
+  const total = client.mailbox.exists;
+  if (!total) return [];
+  const start = Math.max(1, total - 200 + 1);
+  const lower = q.toLowerCase();
+  const uids = [];
+  try {
+    for await (const msg of client.fetch(`${start}:${total}`, {
+      uid: true,
+      bodyStructure: true,
+    })) {
+      const names = collectAttachmentNames(msg.bodyStructure);
+      if (names.some((n) => n.toLowerCase().includes(lower))) uids.push(msg.uid);
+    }
+  } catch {}
+  return uids;
+}
+
 function imapMsgToJson(msg) {
   return {
     uid: msg.uid,
@@ -1402,9 +1494,14 @@ app.get('/api/messages', async (req, res, next) => {
     const result = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
-        // 検索・未読フィルタ時はUID検索してから取得
+        // 検索・未読フィルタ時はUID検索してから取得(添付ファイル名も対象)
         if (q || unseenOnly) {
-          const uids = (await searchImapUids(client, q, unseenOnly)).slice(-300);
+          let found = await searchImapUids(client, q, unseenOnly);
+          if (q) {
+            const attUids = await searchAttachmentUids(client, q);
+            found = [...new Set([...found, ...attUids])];
+          }
+          const uids = found.slice(-300);
           const messages = [];
           if (uids.length) {
             for await (const msg of client.fetch(uids.join(','), {
@@ -1895,6 +1992,92 @@ async function processOutbox() {
   if (changed) saveOutbox(remaining);
 }
 
+// ---- 要返信ビュー(全アカウント横断) ----
+
+app.get('/api/needs-reply', async (req, res, next) => {
+  try {
+    const config = loadConfig();
+    const targets = config.accounts.filter((a) => a.pass);
+    const results = await Promise.all(
+      targets.map(async (a) => {
+        try {
+          let messages = [];
+          if (isPop3(a)) {
+            const index = loadPop3Index(a.id);
+            messages = filterPop3Entries(a, index, '', false)
+              .filter((m) => m.needsReply)
+              .map((m) => ({
+                uid: m.uid,
+                subject: m.subject,
+                from: m.from,
+                to: m.to,
+                date: m.date,
+                seen: Boolean(m.seen),
+                flagged: Boolean(m.flagged),
+                needsReply: true,
+              }));
+          } else {
+            const client = createImapClient(a);
+            await client.connect();
+            try {
+              const lock = await client.getMailboxLock('INBOX');
+              try {
+                let uids = [];
+                try {
+                  uids = await client.search({ keyword: 'NeedsReply' }, { uid: true });
+                } catch {}
+                if (!uids.length) {
+                  // KEYWORD検索非対応サーバー向けフォールバック: 最新200件のフラグを見る
+                  const total = client.mailbox.exists;
+                  if (total) {
+                    const start = Math.max(1, total - 200 + 1);
+                    for await (const m of client.fetch(`${start}:${total}`, {
+                      uid: true,
+                      flags: true,
+                    })) {
+                      if (m.flags.has('NeedsReply') || m.flags.has('$NeedsReply')) {
+                        uids.push(m.uid);
+                      }
+                    }
+                  }
+                }
+                if (uids.length) {
+                  for await (const m of client.fetch(uids.join(','), {
+                    uid: true,
+                    envelope: true,
+                    flags: true,
+                  }, { uid: true })) {
+                    messages.push(imapMsgToJson(m));
+                  }
+                }
+              } finally {
+                lock.release();
+              }
+            } finally {
+              await client.logout().catch(() => {});
+            }
+          }
+          return messages.map((m) => ({
+            ...m,
+            account: {
+              id: a.id,
+              name: a.name || a.email || a.user,
+              avatarColor: a.avatarColor || '',
+              avatarText: a.avatarText || '',
+            },
+          }));
+        } catch {
+          return [];
+        }
+      })
+    );
+    const all = results.flat().sort((a, b) => new Date(b.date) - new Date(a.date));
+    res.json({ total: all.length, page: 1, pageSize: all.length || 1, messages: all });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---- 未読件数 ----
 
 app.get('/api/unread-counts', async (req, res) => {
@@ -1946,8 +2129,26 @@ function openBrowser(url) {
 
 const HOST = process.env.HOST || '127.0.0.1';
 
-const server = app.listen(PORT, HOST, () => {
-  const url = `http://localhost:${PORT}`;
+// certs/key.pem と certs/cert.pem があれば HTTPS で起動(mkcert等で作成)
+function createServer() {
+  const keyPath = path.join(__dirname, 'certs', 'key.pem');
+  const certPath = path.join(__dirname, 'certs', 'cert.pem');
+  if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+    console.log('HTTPS証明書を検出: https で起動します');
+    return {
+      server: require('https').createServer(
+        { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+        app
+      ),
+      proto: 'https',
+    };
+  }
+  return { server: require('http').createServer(app), proto: 'http' };
+}
+
+const { server, proto } = createServer();
+server.listen(PORT, HOST, () => {
+  const url = `${proto}://localhost:${PORT}`;
   console.log(`シンプル同期メール: ${url} で起動しました(このウィンドウを閉じると終了します)`);
   if (HOST !== '127.0.0.1') {
     const ips = Object.values(os.networkInterfaces())
@@ -1955,7 +2156,7 @@ const server = app.listen(PORT, HOST, () => {
       .filter((i) => i && i.family === 'IPv4' && !i.internal)
       .map((i) => i.address);
     for (const ip of ips) {
-      console.log(`  iPad など他の端末からは: http://${ip}:${PORT} (このPCと同じWi-Fiに接続)`);
+      console.log(`  iPad など他の端末からは: ${proto}://${ip}:${PORT} (このPCと同じWi-Fiに接続)`);
     }
     if (!process.env.LAN_PIN) {
       console.log('  ⚠️ LAN_PIN が未設定です。同じネットワークの誰でもアクセスできます');

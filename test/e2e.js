@@ -373,6 +373,7 @@ async function imapCheck(fn) {
   });
 
   let appProcB = null;
+  let appProcC = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -523,8 +524,18 @@ async function imapCheck(fn) {
     await page.waitForSelector('#compose-dialog[open]');
     const composeTo = await page.inputValue('#compose-to');
     assert(composeTo.includes('@'), `連絡先の ✉️ から宛先が入る (実際: ${composeTo})`);
-    const datalistCount = await page.$$eval('#contacts-datalist option', (o) => o.length);
-    assert(datalistCount === 4, `宛先補完リストに全連絡先が入る (実際: ${datalistCount})`);
+    // 名前・アドレスの一部から補完
+    await page.fill('#compose-to', '');
+    await page.type('#compose-to', 'bob');
+    await page.waitForSelector('#to-suggest .ac-item', { timeout: 5000 });
+    const acText = await page.textContent('#to-suggest .ac-item');
+    assert(acText.includes('Bob Smith'), `部分一致で候補が出る (実際: ${acText.trim()})`);
+    await page.dispatchEvent('#to-suggest .ac-item', 'mousedown');
+    const pickedTo = await page.inputValue('#compose-to');
+    assert(
+      pickedTo.includes('bob@example.com'),
+      `候補を選ぶと宛先に入る (実際: ${pickedTo})`
+    );
     await page.click('#compose-dialog .cancel');
 
     console.log('== 10. 未読に戻す / 削除 ==');
@@ -1261,6 +1272,169 @@ async function imapCheck(fn) {
     assert(!tabGone, '× でタブを閉じられる');
     await page.screenshot({ path: path.join(SHOT_DIR, '7-final.png') });
 
+    console.log('== 18. 要返信ビュー・スレッド・テーマ・PWA・ログイン・グループ編集 ==');
+    // 要返信ビュー(全アカウント横断+放置の色変化)
+    await page.click('#folder-pane .needsreply-row');
+    await page.waitForSelector('#list-items tr:has-text("ご確認お願いします")', {
+      timeout: 15000,
+    });
+    const nrChip = await page.$('#list-items tr:has-text("ご確認") .acc-chip');
+    assert(Boolean(nrChip), '要返信ビューに全アカウント横断でマーク済みメールが並ぶ');
+    const overdue = await page.$('#list-items tr.overdue');
+    assert(Boolean(overdue), '3日以上放置した要返信メールは色が変わる');
+
+    // スレッド表示
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr:has-text("Weekly digest")', { timeout: 10000 });
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: testuser@example.com',
+        'To: kaikei@example.co.jp',
+        'Subject: Re: PDF report',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'Thanks, received.',
+      ].join('\r\n');
+      await client.append('INBOX', raw, ['\\Seen']);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Re: PDF report")', { timeout: 10000 });
+    await page.click('#thread-btn');
+    await page.waitForSelector('#list-items .thread-count', { timeout: 5000 });
+    const threadBadge = await page.textContent('#list-items .thread-count');
+    assert(threadBadge.includes('2'), `同じ件名がスレッドにまとまる (実際: ${threadBadge})`);
+    const hiddenChild = await page.$('#list-items tr.thread-child[hidden]');
+    assert(Boolean(hiddenChild), 'スレッドの子メールは折りたたまれている');
+    await page.click('#list-items .thread-count');
+    await page.waitForSelector('#list-items tr.thread-child:not([hidden])', { timeout: 5000 });
+    assert(true, 'バッジをクリックするとスレッドが展開される');
+    await page.click('#thread-btn'); // 解除
+
+    // ダークモードと文字サイズ
+    await page.click('#theme-btn');
+    let isDark = await page.evaluate(() => document.body.classList.contains('dark'));
+    assert(isDark, 'ダークモードに切り替わる');
+    const darkSaved = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).dark
+    );
+    assert(darkSaved === true, 'テーマ設定が保存される');
+    await page.click('#theme-btn'); // 戻す
+    await page.click('#font-btn');
+    const zoom = await page.evaluate(() => document.body.style.zoom);
+    assert(String(zoom) === '1.1', `文字サイズを変更できる (実際: ${zoom})`);
+    await page.click('#font-btn');
+    await page.click('#font-btn');
+    await page.click('#font-btn'); // 100%に戻す
+
+    // PWA(マニフェスト・サービスワーカー・アイコン)
+    const manifestResp = await fetch(`http://localhost:${APP_PORT}/manifest.json`);
+    const manifest = await manifestResp.json();
+    assert(
+      manifestResp.status === 200 && manifest.display === 'standalone',
+      'PWAマニフェストが配信される'
+    );
+    const swResp = await fetch(`http://localhost:${APP_PORT}/sw.js`);
+    assert(swResp.status === 200, 'サービスワーカーが配信される');
+    const swCount = await page.evaluate(() =>
+      navigator.serviceWorker.getRegistrations().then((r) => r.length)
+    );
+    assert(swCount > 0, 'サービスワーカーが登録されている');
+    for (const icon of ['icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'icon.svg']) {
+      const r = await fetch(`http://localhost:${APP_PORT}/${icon}`);
+      if (r.status !== 200) {
+        assert(false, `アイコン ${icon} が配信される`);
+      }
+    }
+    assert(true, 'アプリアイコン(SVG+PNG各サイズ)が配信される');
+
+    // 差出人をアドレス帳へ追加(Gmail経由で受信した相手の登録)
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#add-contact-btn', { timeout: 10000 });
+    await page.click('#add-contact-btn');
+    await page.waitForSelector('#contact-dialog[open]');
+    const prefilledEmail = await page.inputValue('#contact-email');
+    assert(
+      prefilledEmail === 'sato@example.jp',
+      `受信メールの差出人がアドレス帳登録画面に引き継がれる (実際: ${prefilledEmail})`
+    );
+    const dialogTitle = await page.textContent('#contact-dialog-title');
+    assert(dialogTitle.includes('新しい連絡先'), '新規登録として開く');
+    await page.click('#contact-dialog .cancel');
+
+    // グループのメンバー編集
+    await page.click('.tab[data-view="abook"]');
+    await page.waitForSelector('#abook-view:not([hidden])');
+    await page.hover('#abook-side .box:has-text("院内")');
+    await page.click('#abook-side .box:has-text("院内") .group-edit');
+    await page.waitForSelector('#group-dialog[open]');
+    const groupName = await page.inputValue('#group-name');
+    assert(groupName === '院内', 'グループ編集ダイアログが開く');
+    const checkedBefore = await page.$$eval(
+      '#group-members input:checked',
+      (els) => els.length
+    );
+    assert(checkedBefore === 2, `現在のメンバーにチェックが入っている (実際: ${checkedBefore})`);
+    // 佐藤を外して同期 花子を入れる
+    await page.uncheck('#group-members .group-member-row:has-text("佐藤 花子") input');
+    await page.check('#group-members .group-member-row:has-text("同期 花子") input');
+    await page.click('#group-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#group-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.click('#abook-side .box:has-text("院内")');
+    await page.waitForFunction(
+      () => {
+        const rows = [...document.querySelectorAll('#contact-items tr[data-contact-id]')];
+        return (
+          rows.length === 2 &&
+          rows.some((r) => r.textContent.includes('同期 花子')) &&
+          rows.some((r) => r.textContent.includes('鈴木 一郎'))
+        );
+      },
+      { timeout: 10000 }
+    );
+    assert(true, 'グループのメンバー構成を編集できる(佐藤→同期 花子に入替)');
+
+    // ログイン認証(LAN公開時のセッション方式)
+    const dataDirC = path.join(tmp, 'dataC');
+    const homeDirC = path.join(tmp, 'homeC');
+    fs.mkdirSync(dataDirC, { recursive: true });
+    fs.mkdirSync(homeDirC, { recursive: true });
+    appProcC = await startApp({
+      PORT: '3996',
+      DATA_DIR: dataDirC,
+      HOME: homeDirC,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+      LAN_PIN: '8888',
+    });
+    const noAuth = await fetch('http://localhost:3996/');
+    const noAuthBody = await noAuth.text();
+    assert(
+      noAuth.status === 401 && noAuthBody.includes('PIN'),
+      '未ログインではログイン画面が表示される'
+    );
+    const badLogin = await fetch('http://localhost:3996/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '0000' }),
+    });
+    assert(badLogin.status === 401, '間違ったPINは拒否される');
+    const goodLogin = await fetch('http://localhost:3996/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '8888' }),
+    });
+    const setCookie = goodLogin.headers.get('set-cookie') || '';
+    assert(
+      goodLogin.status === 200 && setCookie.includes('sid='),
+      'ログイン成功でセッションCookieが発行される'
+    );
+    const withCookie = await fetch('http://localhost:3996/api/config', {
+      headers: { cookie: setCookie.split(';')[0] },
+    });
+    assert(withCookie.status === 200, 'Cookieがあれば以後のアクセスが通る');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -1270,6 +1444,7 @@ async function imapCheck(fn) {
     await browser.close().catch(() => {});
     appProc.kill();
     if (appProcB) appProcB.kill();
+    if (appProcC) appProcC.kill();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();

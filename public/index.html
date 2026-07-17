@@ -3,8 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#1373d9">
   <title>シンプル同期メール</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.json">
 </head>
 <body data-view="mail">
   <!-- タブバー(Thunderbird風) -->
@@ -26,6 +30,15 @@
            placeholder="🔍 検索(件名・差出人・本文)">
     <button id="filter-unread" class="tool mail-only" title="未読メールだけを表示">
       <span class="icon">●</span>未読のみ
+    </button>
+    <button id="thread-btn" class="tool mail-only" title="同じ件名の返信をまとめて表示">
+      <span class="icon">🧵</span>スレッド
+    </button>
+    <button id="theme-btn" class="tool" title="ダーク/ライトモード切り替え">
+      <span class="icon">🌓</span>
+    </button>
+    <button id="font-btn" class="tool" title="文字サイズを変更">
+      <span class="icon">🔠</span>
     </button>
     <button id="compose-btn" class="tool accent" title="新しいメッセージを作成">
       <span class="icon">✏️</span>メッセージ作成
@@ -226,9 +239,11 @@
         <select id="compose-from"></select>
       </label>
       <label>宛先
-        <input type="text" id="compose-to" required list="contacts-datalist"
-               placeholder="to@example.com(アドレス帳から補完できます)">
-        <datalist id="contacts-datalist"></datalist>
+        <div class="ac-wrap">
+          <input type="text" id="compose-to" required autocomplete="off"
+                 placeholder="名前かアドレスの一部を入力すると候補が出ます(カンマで複数)">
+          <div id="to-suggest" hidden></div>
+        </div>
       </label>
       <label>件名
         <input type="text" id="compose-subject">
@@ -300,6 +315,25 @@
         <button type="submit" class="primary">保存</button>
       </div>
       <p class="error" id="contact-error"></p>
+    </form>
+  </dialog>
+
+  <!-- グループ編集ダイアログ -->
+  <dialog id="group-dialog">
+    <form id="group-form">
+      <h2>🏷️ グループの編集</h2>
+      <label>グループ名
+        <input type="text" id="group-name" required>
+      </label>
+      <p class="hint">チェックした連絡先がこのグループのメンバーになります。</p>
+      <div id="group-members"></div>
+      <div class="dialog-actions">
+        <button type="button" id="group-delete-btn" class="danger">グループを解散</button>
+        <div class="spacer"></div>
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+      <p class="error" id="group-error"></p>
     </form>
   </dialog>
 
