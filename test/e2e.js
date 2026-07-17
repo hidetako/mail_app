@@ -1579,6 +1579,291 @@ async function imapCheck(fn) {
     const gmoD = cfgD.accounts.find((a) => a.email === POP_USER);
     assert(gmoD.type === 'pop3' && gmoD.hasPass === false, 'POP3種別は保持されパスワードは空');
 
+    console.log('== 20. 転送・全員に返信・CC/BCC・下書き・移動・通知・一括操作 ==');
+    await page.click('.tab[data-view="mail"]');
+    await page.waitForSelector('#mail-view:not([hidden])');
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+
+    // CC付き送信: エンベロープにCC宛先が含まれ、ヘッダーにも出る
+    const ccPre = smtpReceived.length;
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    await page.fill('#compose-to', 'bob@example.com');
+    await page.fill('#compose-cc', 'hanako@example.jp');
+    await page.fill('#compose-subject', 'CC test');
+    await page.fill('#compose-text', 'CCのテストです');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(500);
+    assert(smtpReceived.length === ccPre + 1, 'CC付きメールが送信される');
+    const ccMail = smtpReceived[smtpReceived.length - 1];
+    const ccParsed = await simpleParser(ccMail.raw);
+    assert(
+      ccMail.to.includes('hanako@example.jp') &&
+        (ccParsed.cc?.text || '').includes('hanako@example.jp'),
+      'CCの宛先がエンベロープとヘッダーの両方に入る'
+    );
+
+    // CC表示と全員に返信: 自分を除いた全員がCCに入る
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: leader@example.co.jp',
+        'To: testuser@example.com, member@example.co.jp',
+        'Cc: watcher@example.co.jp',
+        'Subject: Team update',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'Weekly team update.',
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Team update")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Team update")');
+    await page.waitForSelector('#reply-all-btn', { timeout: 10000 });
+    const metaText = await page.textContent('#preview-pane .meta');
+    assert(metaText.includes('CC:') && metaText.includes('watcher@example.co.jp'),
+      'プレビューにCCが表示される');
+    await page.click('#reply-all-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    const raTo = await page.inputValue('#compose-to');
+    const raCc = await page.inputValue('#compose-cc');
+    assert(raTo === 'leader@example.co.jp', `全員に返信: 宛先は元の差出人 (実際: ${raTo})`);
+    assert(
+      raCc.includes('member@example.co.jp') &&
+        raCc.includes('watcher@example.co.jp') &&
+        !raCc.includes('testuser@example.com'),
+      `全員に返信: CCに自分以外の全員が入る (実際: ${raCc})`
+    );
+    await page.click('#compose-dialog .cancel');
+
+    // 転送: 元メールの添付ファイルごと転送される
+    await imapCheck(async (client) => {
+      const b = 'bndfwd';
+      const raw = [
+        'From: sender-fwd@example.co.jp',
+        'To: testuser@example.com',
+        'Subject: Forward source',
+        `Date: ${new Date().toUTCString()}`,
+        `Content-Type: multipart/mixed; boundary="${b}"`,
+        '',
+        `--${b}`,
+        'Content-Type: text/plain',
+        '',
+        'Please forward this.',
+        `--${b}`,
+        'Content-Type: text/plain; name="spec.txt"',
+        'Content-Disposition: attachment; filename="spec.txt"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from('spec file body').toString('base64'),
+        `--${b}--`,
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Forward source")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Forward source")');
+    await page.waitForSelector('#forward-btn', { timeout: 10000 });
+    await page.click('#forward-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    const fwdSubject = await page.inputValue('#compose-subject');
+    assert(fwdSubject === 'Fwd: Forward source', `転送: 件名にFwd:が付く (実際: ${fwdSubject})`);
+    const fwdBody = await page.inputValue('#compose-text');
+    assert(
+      fwdBody.includes('転送元メッセージ') && fwdBody.includes('Please forward this.'),
+      '転送: 本文に元メッセージが引用される'
+    );
+    const fwdPre = smtpReceived.length;
+    await page.fill('#compose-to', 'fwd-dest@example.com');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 15000,
+    });
+    await page.waitForTimeout(800);
+    assert(smtpReceived.length === fwdPre + 1, '転送メールが送信される');
+    const fwdParsed = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    assert(
+      fwdParsed.attachments.length === 1 &&
+        fwdParsed.attachments[0].filename === 'spec.txt' &&
+        fwdParsed.attachments[0].content.toString() === 'spec file body',
+      '転送: 元メールの添付ファイルが一緒に送られる'
+    );
+
+    // 下書き: 保存 → フォルダペインに出る → 開いて復元 → 送信すると消える
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    await page.fill('#compose-to', 'draft-dest@example.com');
+    await page.fill('#compose-subject', '書きかけのメール');
+    await page.fill('#compose-text', 'ここまで書いた。続きは後で。');
+    await page.click('#compose-save-draft');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForSelector('#folder-pane .drafts-row', { timeout: 10000 });
+    assert(true, '下書き保存でフォルダペインに「下書き」が表示される');
+    await page.click('#folder-pane .drafts-row');
+    await page.waitForSelector('#drafts-dialog[open]');
+    const draftRow = await page.textContent('#drafts-items');
+    assert(
+      draftRow.includes('draft-dest@example.com') && draftRow.includes('書きかけのメール'),
+      '下書き一覧に宛先と件名が表示される'
+    );
+    await page.click('#drafts-items .draft-open');
+    await page.waitForSelector('#compose-dialog[open]');
+    const draftTo = await page.inputValue('#compose-to');
+    const draftBody = await page.inputValue('#compose-text');
+    assert(
+      draftTo === 'draft-dest@example.com' && draftBody === 'ここまで書いた。続きは後で。',
+      '下書きを開くと書きかけの内容が復元される'
+    );
+    await page.fill('#compose-text', 'ここまで書いた。続きは後で。\n\n続きを書いて完成。');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(500);
+    const draftsAfterSend = await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) =>
+      r.json()
+    );
+    assert(draftsAfterSend.length === 0, '下書きから送信すると下書きは消える');
+
+    // メールの移動: ダイアログでフォルダを選んで移動 → IMAP上でも移動している
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: mover@example.com',
+        'To: testuser@example.com',
+        'Subject: Move me please',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'This message will be moved.',
+      ].join('\r\n');
+      await client.append('INBOX', raw, ['\\Seen']);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Move me please")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Move me please")');
+    await page.waitForSelector('#move-btn', { timeout: 10000 });
+    await page.click('#move-btn');
+    await page.waitForSelector('#move-dialog[open]');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#move-target option').length >= 2,
+      { timeout: 10000 }
+    );
+    await page.selectOption('#move-target', 'Trash');
+    await page.click('#move-confirm');
+    await page.waitForFunction(
+      () =>
+        ![...document.querySelectorAll('#list-items tr')].some((tr) =>
+          tr.textContent.includes('Move me please')
+        ),
+      { timeout: 10000 }
+    );
+    assert(true, '移動すると一覧から消える');
+    const movedInTrash = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('Trash');
+      try {
+        let found = false;
+        for await (const m of client.fetch('1:*', { envelope: true })) {
+          if (m.envelope.subject === 'Move me please') found = true;
+        }
+        return found;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(movedInTrash, 'IMAPサーバー上でもごみ箱に移動している');
+
+    // 新着デスクトップ通知: 通知APIをスタブして未読増加で発火することを確認
+    await page.evaluate(() => {
+      window.__notifs = [];
+      window.Notification = class {
+        static permission = 'granted';
+        static requestPermission() {
+          return Promise.resolve('granted');
+        }
+        constructor(title, opts) {
+          window.__notifs.push({ title, opts });
+        }
+      };
+    });
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.check('#notify-toggle');
+    await page.waitForFunction(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).notify === true,
+      { timeout: 5000 }
+    );
+    assert(true, '設定で新着通知をオンにできる(設定が保存される)');
+    await page.click('#settings-dialog .cancel');
+    await page.evaluate(() => refreshBadges()); // 現在の未読数を基準にする
+    await page.waitForTimeout(300);
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: breaking@example.com',
+        'To: testuser@example.com',
+        'Subject: Breaking news',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'New unread mail arrives.',
+      ].join('\r\n');
+      await client.append('INBOX', raw); // 未読で追加
+    });
+    await page.evaluate(() => refreshBadges());
+    await page.waitForFunction(() => (window.__notifs || []).length > 0, { timeout: 10000 });
+    const notif = await page.evaluate(() => window.__notifs[0]);
+    assert(
+      notif.title === '新着メール' && notif.opts.body.includes('未読'),
+      `未読が増えるとデスクトップ通知が出る (実際: ${notif.title} / ${notif.opts.body})`
+    );
+
+    // 一括操作: 全選択 → 一括既読 → 個別選択 → 一括削除
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Breaking news")', { timeout: 10000 });
+    await page.check('#mail-sel-all');
+    await page.waitForSelector('#mail-bulkbar:not([hidden])', { timeout: 5000 });
+    const mailBulkCount = await page.textContent('#mail-bulk-count');
+    const mailRowCount = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    assert(
+      mailBulkCount.startsWith(`${mailRowCount} 件`),
+      `全選択で一括操作バーに件数が出る (実際: ${mailBulkCount} / 行数: ${mailRowCount})`
+    );
+    await page.click('#mail-bulk-read');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr.unread').length === 0,
+      { timeout: 15000 }
+    );
+    assert(true, '一括で既読にできる');
+    const unseenAfterBulk = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        return await client.search({ seen: false });
+      } finally {
+        lock.release();
+      }
+    });
+    assert(
+      (unseenAfterBulk || []).length === 0,
+      'IMAPサーバー上でもすべて既読になっている'
+    );
+    // 1件だけ選んで一括削除
+    await page.waitForSelector('#list-items tr:has-text("Breaking news")');
+    await page.check('#list-items tr:has-text("Breaking news") td.sel input');
+    await page.waitForSelector('#mail-bulkbar:not([hidden])');
+    await page.click('#mail-bulk-delete');
+    await page.waitForFunction(
+      () =>
+        ![...document.querySelectorAll('#list-items tr')].some((tr) =>
+          tr.textContent.includes('Breaking news')
+        ),
+      { timeout: 15000 }
+    );
+    assert(true, '選択したメールを一括削除できる');
+    await page.screenshot({ path: path.join(SHOT_DIR, '8-fullset.png') });
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

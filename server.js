@@ -1623,6 +1623,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         subject: parsed.subject || '(件名なし)',
         from: parsed.from?.text || '',
         to: parsed.to?.text || '',
+        cc: parsed.cc?.text || '',
         date: parsed.date,
         text: parsed.text || '',
         html: parsed.html || null,
@@ -1650,6 +1651,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
           subject: parsed.subject || '(件名なし)',
           from: parsed.from?.text || '',
           to: parsed.to?.text || '',
+          cc: parsed.cc?.text || '',
           date: parsed.date,
           text: parsed.text || '',
           html: parsed.html || null,
@@ -1849,6 +1851,7 @@ app.get('/api/unified', async (req, res, next) => {
             account: {
               id: a.id,
               name: a.name || a.email || a.user,
+              type: a.type || 'imap',
               avatarColor: a.avatarColor || '',
               avatarText: a.avatarText || '',
             },
@@ -1908,7 +1911,7 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
 });
 
 // メール送信の共通処理(即時送信・予約送信の両方から使う)
-async function deliverMail(account, { to, subject, text, bccSelf, attachments }) {
+async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attachments }) {
   const transporter = nodemailer.createTransport({
     host: account.smtp.host,
     port: account.smtp.port,
@@ -1918,11 +1921,15 @@ async function deliverMail(account, { to, subject, text, bccSelf, attachments })
   const from = account.name
     ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
     : account.email || account.user;
+  const bccList = [
+    ...(bcc ? [bcc] : []),
+    ...(bccSelf ? [account.email || account.user] : []), // 自分にBCC(控え)
+  ];
   const info = await transporter.sendMail({
     from,
     to,
-    // 自分にBCC(控え)。POP3等で送信控えを残すため
-    bcc: bccSelf ? account.email || account.user : undefined,
+    cc: cc || undefined,
+    bcc: bccList.length ? bccList.join(', ') : undefined,
     subject: subject || '(件名なし)',
     text,
     attachments: (attachments || []).map((a) => ({
@@ -1961,15 +1968,118 @@ async function deliverMail(account, { to, subject, text, bccSelf, attachments })
   return info;
 }
 
+// 転送元メールの添付ファイルを取り出して添付リストに変換
+async function resolveForwardAttachments(forwardFrom) {
+  if (!forwardFrom?.account || !forwardFrom?.uid) return [];
+  const account = getAccount(forwardFrom.account);
+  const parsed = await parseFullMessage(
+    account,
+    forwardFrom.uid,
+    forwardFrom.mailbox || 'INBOX'
+  );
+  return (parsed.attachments || []).map((a, i) => ({
+    filename: a.filename || `attachment-${i + 1}`,
+    contentType: a.contentType || 'application/octet-stream',
+    data: a.content.toString('base64'),
+  }));
+}
+
 // メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
 app.post('/api/send', async (req, res, next) => {
-  const { account: accountId, to, subject, text, bccSelf, attachments } = req.body || {};
+  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom } =
+    req.body || {};
   if (!to || !text) {
     return res.status(400).json({ error: '宛先と本文は必須です' });
   }
   try {
     const account = getAccount(accountId);
-    await deliverMail(account, { to, subject, text, bccSelf, attachments });
+    const allAttachments = [
+      ...(attachments || []),
+      ...(await resolveForwardAttachments(forwardFrom)), // 転送時は元の添付も含める
+    ];
+    await deliverMail(account, {
+      to,
+      cc,
+      bcc,
+      subject,
+      text,
+      bccSelf,
+      attachments: allAttachments,
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---- 下書き ----
+
+const DRAFTS_PATH = path.join(DATA_DIR, 'drafts.json');
+
+function loadDrafts() {
+  try {
+    return JSON.parse(fs.readFileSync(DRAFTS_PATH, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function saveDrafts(drafts) {
+  fs.writeFileSync(DRAFTS_PATH, JSON.stringify(drafts));
+}
+
+app.get('/api/drafts', (req, res) => {
+  res.json(loadDrafts());
+});
+
+app.post('/api/drafts', (req, res) => {
+  const { id, account, to, cc, bcc, subject, text, bccSelf } = req.body || {};
+  const drafts = loadDrafts();
+  const draft = {
+    id: id || crypto.randomUUID(),
+    account: account || '',
+    to: to || '',
+    cc: cc || '',
+    bcc: bcc || '',
+    subject: subject || '',
+    text: text || '',
+    bccSelf: Boolean(bccSelf),
+    savedAt: new Date().toISOString(),
+  };
+  const idx = drafts.findIndex((d) => d.id === draft.id);
+  if (idx >= 0) drafts[idx] = draft;
+  else drafts.push(draft);
+  saveDrafts(drafts);
+  res.json(draft);
+});
+
+app.delete('/api/drafts/:id', (req, res) => {
+  const drafts = loadDrafts();
+  const filtered = drafts.filter((d) => d.id !== req.params.id);
+  saveDrafts(filtered);
+  res.json({ ok: true });
+});
+
+// ---- メールの移動(フォルダ間・アーカイブ) ----
+
+app.post('/api/messages/:uid/move', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  const target = String(req.body?.target || '');
+  if (!target) return res.status(400).json({ error: '移動先を指定してください' });
+  try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      return res.status(400).json({ error: 'POP3アカウントではフォルダ移動はできません' });
+    }
+    const uid = String(Number(req.params.uid));
+    await withImap(req.query.account, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        await client.messageMove(uid, target, { uid: true });
+      } finally {
+        lock.release();
+      }
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -1993,31 +2103,41 @@ function saveOutbox(items) {
   fs.writeFileSync(OUTBOX_PATH, JSON.stringify(items));
 }
 
-app.post('/api/outbox', (req, res) => {
-  const { account: accountId, to, subject, text, bccSelf, attachments, sendAt } =
+app.post('/api/outbox', async (req, res, next) => {
+  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, sendAt, forwardFrom } =
     req.body || {};
   if (!to || !text) return res.status(400).json({ error: '宛先と本文は必須です' });
   const when = new Date(sendAt);
   if (!sendAt || isNaN(when)) {
     return res.status(400).json({ error: '予約日時が正しくありません' });
   }
-  getAccount(accountId); // アカウント・パスワードの存在確認
-  const items = loadOutbox();
-  items.push({
-    id: crypto.randomUUID(),
-    accountId,
-    to,
-    subject: subject || '',
-    text,
-    bccSelf: Boolean(bccSelf),
-    attachments: attachments || [],
-    sendAt: when.toISOString(),
-    createdAt: new Date().toISOString(),
-    attempts: 0,
-    lastError: null,
-  });
-  saveOutbox(items);
-  res.json({ ok: true });
+  try {
+    getAccount(accountId); // アカウント・パスワードの存在確認
+    const allAttachments = [
+      ...(attachments || []),
+      ...(await resolveForwardAttachments(forwardFrom)),
+    ];
+    const items = loadOutbox();
+    items.push({
+      id: crypto.randomUUID(),
+      accountId,
+      to,
+      cc: cc || '',
+      bcc: bcc || '',
+      subject: subject || '',
+      text,
+      bccSelf: Boolean(bccSelf),
+      attachments: allAttachments,
+      sendAt: when.toISOString(),
+      createdAt: new Date().toISOString(),
+      attempts: 0,
+      lastError: null,
+    });
+    saveOutbox(items);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/outbox', (req, res) => {
@@ -2138,6 +2258,7 @@ app.get('/api/needs-reply', async (req, res, next) => {
             account: {
               id: a.id,
               name: a.name || a.email || a.user,
+              type: a.type || 'imap',
               avatarColor: a.avatarColor || '',
               avatarText: a.avatarText || '',
             },

@@ -6,3 +6,4 @@ outbox.json
 pop3/
 npm-debug.log
 sessions.json
+drafts.json

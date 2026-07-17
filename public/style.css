@@ -244,6 +244,19 @@ main[hidden] { display: none; }
 #abook-bulkbar button { border: 1px solid var(--border); background: #fff; }
 .col-sel { width: 34px; }
 #contacts-table td.sel { text-align: center; }
+#message-table td.sel { text-align: center; width: 34px; }
+#mail-bulkbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--accent-light);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+#mail-bulkbar button { border: 1px solid var(--border); background: #fff; }
+#mail-bulkbar button.danger { color: #c22; }
+#mail-bulkbar[hidden], #abook-bulkbar[hidden] { display: none; }
 .tag-chip {
   display: inline-block;
   background: var(--bg-chrome);
@@ -778,7 +791,7 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
 
 /* 宛先の補完ドロップダウン */
 .ac-wrap { position: relative; }
-#to-suggest {
+.ac-suggest {
   position: absolute;
   top: 100%;
   left: 0;
@@ -815,11 +828,11 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
   font-weight: normal;
 }
 .thread-count:hover { background: var(--accent-light); color: var(--accent-dark); }
-tr.thread-child td:nth-child(4) { padding-left: 34px; }
+tr.thread-child td:nth-child(5) { padding-left: 34px; }
 
 /* 要返信の放置(3日以上)は色を変える */
-tr.overdue td:nth-child(4) { color: #c14a00; }
-tr.overdue.unread td:nth-child(4) { font-weight: 700; }
+tr.overdue td:nth-child(5) { color: #c14a00; }
+tr.overdue.unread td:nth-child(5) { font-weight: 700; }
 
 /* 差出人をアドレス帳へ追加 */
 #add-contact-btn {
@@ -903,12 +916,14 @@ body.dark #abook-bulkbar input {
   border-color: var(--border);
 }
 body.dark #abook-bulkbar { background: var(--accent-light); }
+body.dark #mail-bulkbar { background: var(--accent-light); }
+body.dark #mail-bulkbar button { background: #2c2c34; }
 body.dark .mail-header { background: var(--bg-pane); }
 body.dark .mail-header .mail-actions button { background: #2c2c34; border-color: var(--border); }
 body.dark .hint { background: #1d1d23; border-color: var(--border); }
 body.dark .html-banner { background: #1d1d23; border-color: var(--border); }
 body.dark .mail-body iframe { background: #fff; } /* HTMLメール自体は白背景のまま */
-body.dark #to-suggest { background: #26262e; border-color: var(--border); }
+body.dark .ac-suggest { background: #26262e; border-color: var(--border); }
 body.dark .chip { background: #2c2c34; border-color: var(--border); color: var(--text); }
 body.dark .chip.selected { background: var(--accent); color: #fff; }
 body.dark .tag-chip { background: #2c2c34; color: var(--text-dim); border-color: var(--border); }

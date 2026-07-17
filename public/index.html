@@ -65,10 +65,17 @@
     <div id="resizer-folder" class="resizer" title="ドラッグで幅を調整"></div>
     <div id="mail-right">
       <section id="list-pane">
+        <div id="mail-bulkbar" hidden>
+          <span id="mail-bulk-count"></span>
+          <button id="mail-bulk-read">既読にする</button>
+          <button id="mail-bulk-unread">未読にする</button>
+          <button id="mail-bulk-delete" class="danger">🗑️ 削除</button>
+        </div>
         <div id="list-scroll">
         <table id="message-table">
           <thead>
             <tr>
+              <th class="col-sel"><input type="checkbox" id="mail-sel-all" title="表示中をすべて選択"></th>
               <th class="col-dot" title="未読">●</th>
               <th class="col-mark" title="重要">★</th>
               <th class="col-mark" title="要返信">↩</th>
@@ -215,6 +222,9 @@
         Gmail は<a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>を使用してください。
       </p>
       <div class="dialog-actions">
+        <label class="bcc-self" title="新着メールが届いたらデスクトップ通知を表示">
+          <input type="checkbox" id="notify-toggle"> 🔔 新着通知
+        </label>
         <button type="button" id="account-delete-btn" class="danger" hidden>削除</button>
         <button type="button" id="sync-now-btn" title="他のPCとの設定同期をすぐに実行">🔄 今すぐ同期</button>
         <div class="spacer"></div>
@@ -258,9 +268,23 @@
         <div class="ac-wrap">
           <input type="text" id="compose-to" required autocomplete="off"
                  placeholder="名前かアドレスの一部を入力すると候補が出ます(カンマで複数)">
-          <div id="to-suggest" hidden></div>
+          <div id="to-suggest" class="ac-suggest" hidden></div>
         </div>
       </label>
+      <div class="row">
+        <label>CC
+          <div class="ac-wrap">
+            <input type="text" id="compose-cc" autocomplete="off" placeholder="(任意)">
+            <div id="cc-suggest" class="ac-suggest" hidden></div>
+          </div>
+        </label>
+        <label>BCC
+          <div class="ac-wrap">
+            <input type="text" id="compose-bcc" autocomplete="off" placeholder="(任意)">
+            <div id="bcc-suggest" class="ac-suggest" hidden></div>
+          </div>
+        </label>
+      </div>
       <label>件名
         <input type="text" id="compose-subject">
       </label>
@@ -295,6 +319,7 @@
           自分にBCC(送信控えを受信)
         </label>
         <div class="spacer"></div>
+        <button type="button" id="compose-save-draft">📝 下書き保存</button>
         <button type="button" class="cancel">キャンセル</button>
         <button type="submit" class="primary">📨 送信</button>
       </div>
@@ -351,6 +376,32 @@
       </div>
       <p class="error" id="group-error"></p>
     </form>
+  </dialog>
+
+  <!-- 下書き一覧ダイアログ -->
+  <dialog id="drafts-dialog">
+    <h2>📝 下書き</h2>
+    <table id="drafts-table">
+      <thead>
+        <tr><th>宛先</th><th>件名</th><th>保存日時</th><th></th></tr>
+      </thead>
+      <tbody id="drafts-items"></tbody>
+    </table>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">閉じる</button>
+    </div>
+  </dialog>
+
+  <!-- メール移動ダイアログ -->
+  <dialog id="move-dialog">
+    <h2>📁 メールの移動</h2>
+    <label>移動先フォルダ
+      <select id="move-target"></select>
+    </label>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">キャンセル</button>
+      <button type="button" id="move-confirm" class="primary">移動</button>
+    </div>
   </dialog>
 
   <!-- 送信予約一覧ダイアログ -->
