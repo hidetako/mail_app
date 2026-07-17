@@ -2035,6 +2035,37 @@ $$('dialog .cancel').forEach((btn) => {
 
 // ---- 初期化 ----
 
+// サーバー(MailApp.bat)が起動していないときの案内画面
+function showServerDown() {
+  document.body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:center;height:100vh;background:#f2f2f4">
+      <div style="background:#fff;border:1px solid #d4d4d8;border-radius:12px;padding:32px;max-width:440px;text-align:center;font-family:sans-serif">
+        <div style="font-size:40px">📮</div>
+        <h2 style="margin:8px 0">サーバーが起動していません</h2>
+        <p style="color:#555;line-height:1.8;text-align:left">
+          このアプリはPC上のメールサーバーと通信して動きます。<br>
+          <strong>C:\\dev\\mail_app の MailApp.bat をダブルクリック</strong>して
+          起動してから、下のボタンを押してください。<br><br>
+          💡 毎回起動するのが面倒な場合は、MailApp.bat のショートカットを
+          スタートアップ(Win+R →「shell:startup」)に入れると、
+          PCの起動時に自動で立ち上がります。
+        </p>
+        <button onclick="location.reload()"
+          style="padding:10px 30px;font-size:15px;border:none;border-radius:8px;background:#1373d9;color:#fff;cursor:pointer">
+          🔄 再接続
+        </button>
+        <p style="color:#999;font-size:12px">10秒ごとに自動で再接続を試みます</p>
+      </div>
+    </div>`;
+  setInterval(() => {
+    fetch('/api/config')
+      .then((r) => {
+        if (r.ok) location.reload();
+      })
+      .catch(() => {});
+  }, 10000);
+}
+
 async function init() {
   loadUi();
   applyLayout();
@@ -2045,9 +2076,16 @@ async function init() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
+  // サーバーに到達できるか確認(PWA起動でサーバー未起動のケース)
+  let config;
+  try {
+    config = await api('/api/config');
+  } catch {
+    showServerDown();
+    return;
+  }
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
-  const config = await api('/api/config');
   state.accounts = config.accounts;
   if (!config.configured) {
     renderFolderPane();
