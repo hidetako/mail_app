@@ -2338,6 +2338,7 @@ $('#settings-form').onsubmit = async (e) => {
     toast('アカウントを保存しました');
     await reloadConfig();
     if (!state.folders.length && state.accountId) selectAccount(state.accountId);
+    pullSharedSettings(); // かんたん設定・新規登録の直後に共有設定を取り込む
   } catch (err) {
     errEl.textContent = err.message;
   }
@@ -2399,6 +2400,20 @@ function openPasswordDialog(acc) {
   $('#password-dialog').showModal();
 }
 
+// アカウントが使えるようになった直後に、共有設定(アドレス帳・署名・
+// 他のアカウント定義など)をサーバーから取り込む。5分の定期同期を待たない
+async function pullSharedSettings() {
+  try {
+    const r = await api('/api/sync/now', { method: 'POST' });
+    await reloadConfig();
+    await reloadContacts();
+    await reloadAiConfig();
+    refreshBadges();
+    if (state.view === 'abook') renderContacts();
+    if (r.pulled) toast('他のPCの設定(アドレス帳・アカウント)を取り込みました');
+  } catch {}
+}
+
 $('#password-form').onsubmit = async (e) => {
   e.preventDefault();
   const errEl = $('#password-error');
@@ -2412,6 +2427,7 @@ $('#password-form').onsubmit = async (e) => {
     toast('パスワードを保存しました');
     await reloadConfig();
     selectAccount(passwordDialogAccount.id);
+    pullSharedSettings(); // 初ログイン直後にアドレス帳などを取り込む
   } catch (err) {
     errEl.textContent = err.message;
   }

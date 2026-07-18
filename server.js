@@ -1231,6 +1231,10 @@ app.post('/api/accounts', async (req, res) => {
   saveConfig(config);
   if (sigChanged) markSync('signatures');
   markSync('accounts');
+  // 使えるアカウントができたので、共有設定(アドレス帳など)をすぐ取り込む
+  if (account.pass && !process.env.SYNC_DISABLED) {
+    setTimeout(() => syncPull().catch(() => {}), 300);
+  }
   res.json({ ok: true, account: accountSummary(account) });
 });
 
@@ -1256,6 +1260,10 @@ app.post('/api/accounts/:id/password', async (req, res) => {
   }
   account.pass = pass;
   saveConfig(config);
+  // 初ログイン直後に共有設定(アドレス帳など)をすぐ取り込む(5分の定期同期を待たない)
+  if (!process.env.SYNC_DISABLED) {
+    setTimeout(() => syncPull().catch(() => {}), 300);
+  }
   res.json({ ok: true });
 });
 

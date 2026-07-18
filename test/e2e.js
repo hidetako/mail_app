@@ -375,6 +375,7 @@ async function imapCheck(fn) {
   let appProcB = null;
   let appProcC = null;
   let appProcD = null;
+  let appProcE = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -2443,6 +2444,49 @@ async function imapCheck(fn) {
     );
     await htmlTab.close();
 
+    console.log('== 30. 新しいPCはログイン直後にアドレス帳が同期される(5分待たない) ==');
+    // まず PC-A の最新の連絡先をサーバーへ確実に反映
+    await fetch(`http://localhost:${APP_PORT}/api/sync/now`, { method: 'POST' });
+    // 同期を無効化していない素の状態で新しいPC(E)を起動(定期同期は10分に設定して
+    // 「アカウント登録直後の即時取り込み」だけで同期されることを確認する)
+    const dataDirE = path.join(tmp, 'dataE');
+    const homeDirE = path.join(tmp, 'homeE');
+    fs.mkdirSync(dataDirE, { recursive: true });
+    fs.mkdirSync(homeDirE, { recursive: true });
+    appProcE = await startApp({
+      PORT: '3994',
+      DATA_DIR: dataDirE,
+      HOME: homeDirE,
+      NO_BROWSER: '1',
+      SYNC_INTERVAL_MS: '600000',
+    });
+    const contactsBefore = await fetch('http://localhost:3994/api/contacts').then((r) => r.json());
+    assert(contactsBefore.length === 0, '起動直後(ログイン前)は連絡先が空');
+    await fetch('http://localhost:3994/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    // アカウント登録直後の自動取り込み(数秒以内)を待つ
+    let contactsAfter = [];
+    for (let i = 0; i < 30; i++) {
+      contactsAfter = await fetch('http://localhost:3994/api/contacts').then((r) => r.json());
+      if (contactsAfter.length > 0) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(
+      contactsAfter.length > 0 &&
+        contactsAfter.some((c) => c.email === 'hanako@example.jp'),
+      `ログイン(アカウント登録)直後にアドレス帳が自動で降りてくる (実際: ${contactsAfter.length} 件)`
+    );
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -2454,6 +2498,7 @@ async function imapCheck(fn) {
     if (appProcB) appProcB.kill();
     if (appProcC) appProcC.kill();
     if (appProcD) appProcD.kill();
+    if (appProcE) appProcE.kill();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();
