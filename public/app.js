@@ -1083,46 +1083,81 @@ $('#mail-sel-all').onchange = () => {
   updateMailBulkbar();
 };
 
+// 選択中のメールをアカウントごとの UID リストにまとめる
+function selectedUidsByAccount() {
+  const groups = new Map();
+  for (const msg of state.selectedMsgs.values()) {
+    const accId = msgAccountId(msg);
+    if (!groups.has(accId)) groups.set(accId, []);
+    groups.get(accId).push(msg.uid);
+  }
+  return groups;
+}
+
+// 一括操作の実行中ガード(二重実行と自動更新の割り込みを防ぐ)
+let mailBulkBusy = false;
+
+async function runMailBulk(progressLabel, fn) {
+  if (mailBulkBusy) return false;
+  mailBulkBusy = true;
+  const buttons = $$('#mail-bulkbar button');
+  buttons.forEach((b) => (b.disabled = true));
+  const countEl = $('#mail-bulk-count');
+  const prevText = countEl.textContent;
+  countEl.textContent = progressLabel;
+  try {
+    await fn();
+    return true;
+  } finally {
+    mailBulkBusy = false;
+    buttons.forEach((b) => (b.disabled = false));
+    countEl.textContent = prevText;
+  }
+}
+
 async function mailBulkFlags(flags) {
-  const targets = [...state.selectedMsgs.values()];
-  await Promise.all(
-    targets.map((msg) =>
-      api(
-        `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(msgAccountId(msg))}` +
-          `&mailbox=${encodeURIComponent(viewMailbox())}`,
-        { method: 'POST', body: JSON.stringify(flags) }
-      ).catch(() => {})
-    )
-  );
-  state.selectedMsgs.clear();
-  await loadMessages();
-  refreshBadges();
+  return runMailBulk('処理中…', async () => {
+    const mailbox = viewMailbox();
+    await Promise.all(
+      [...selectedUidsByAccount()].map(([accId, uids]) =>
+        api('/api/messages/bulk-flags', {
+          method: 'POST',
+          body: JSON.stringify({ account: accId, mailbox, uids, ...flags }),
+        }).catch((err) => toast(`⚠️ ${err.message}`))
+      )
+    );
+    state.selectedMsgs.clear();
+    await loadMessages();
+    refreshBadges();
+  });
 }
 
 $('#mail-bulk-read').onclick = () => {
-  mailBulkFlags({ seen: true }).then(() => toast('既読にしました'));
+  mailBulkFlags({ seen: true }).then((ok) => ok && toast('既読にしました'));
 };
 $('#mail-bulk-unread').onclick = () => {
-  mailBulkFlags({ seen: false }).then(() => toast('未読にしました'));
+  mailBulkFlags({ seen: false }).then((ok) => ok && toast('未読にしました'));
 };
 $('#mail-bulk-delete').onclick = async () => {
   const n = state.selectedMsgs.size;
+  if (mailBulkBusy) return;
   if (!confirm(`選択した ${n} 件のメールを削除しますか?`)) return;
-  const targets = [...state.selectedMsgs.values()];
-  await Promise.all(
-    targets.map((msg) =>
-      api(
-        `/api/messages/${msg.uid}?account=${encodeURIComponent(msgAccountId(msg))}` +
-          `&mailbox=${encodeURIComponent(viewMailbox())}`,
-        { method: 'DELETE' }
-      ).catch(() => {})
-    )
-  );
-  state.selectedMsgs.clear();
-  clearPreview();
-  await loadMessages();
-  refreshBadges();
-  toast(`${n} 件削除しました`);
+  const ok = await runMailBulk(`${n} 件を削除中…`, async () => {
+    const mailbox = viewMailbox();
+    await Promise.all(
+      [...selectedUidsByAccount()].map(([accId, uids]) =>
+        api('/api/messages/bulk-delete', {
+          method: 'POST',
+          body: JSON.stringify({ account: accId, mailbox, uids }),
+        }).catch((err) => toast(`⚠️ ${err.message}`))
+      )
+    );
+    state.selectedMsgs.clear();
+    clearPreview();
+    await loadMessages();
+    refreshBadges();
+  });
+  if (ok) toast(`${n} 件削除しました`);
 };
 
 // スクロールで過去のメールを追加読み込み(無限スクロール)
@@ -2932,6 +2967,7 @@ init();
 // 60秒ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
 setInterval(() => {
   if (document.querySelector('dialog[open]')) return;
+  if (mailBulkBusy) return; // 一括操作中は自動更新で画面を上書きしない
   if (state.view === 'mail' && (state.accountId || state.unified)) loadMessages();
   refreshBadges();
   reloadContacts().catch(() => {});

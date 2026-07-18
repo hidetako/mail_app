@@ -2242,6 +2242,61 @@ async function imapCheck(fn) {
       'グループ名がメンバーのアドレスに展開されて届く'
     );
 
+    console.log('== 27. 検索→全選択→一括削除(まとめて1コマンドで処理) ==');
+    await imapCheck(async (client) => {
+      for (let i = 1; i <= 8; i++) {
+        await client.append(
+          'INBOX',
+          [
+            `From: batch${i}@example.com`,
+            'To: testuser@example.com',
+            `Subject: BatchDel ${i}`,
+            `Date: ${new Date().toUTCString()}`,
+            '',
+            `batch mail ${i}`,
+          ].join('\r\n'),
+          ['\\Seen']
+        );
+      }
+    });
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr:has-text("BatchDel")', { timeout: 10000 });
+    await page.fill('#mail-search', 'BatchDel');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 8,
+      { timeout: 10000 }
+    );
+    await page.check('#mail-sel-all');
+    await page.waitForSelector('#mail-bulkbar:not([hidden])');
+    await page.click('#mail-bulk-delete');
+    // 完了 = 一括操作バーが消える(削除中は「N 件を削除中…」表示のまま)
+    await page.waitForFunction(() => document.querySelector('#mail-bulkbar').hidden, {
+      timeout: 20000,
+    });
+    const rowsAfterDel = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    assert(
+      rowsAfterDel === 0,
+      `検索結果の全選択→一括削除後、画面が固まらず選択も解除される (残り行: ${rowsAfterDel})`
+    );
+    const batchLeft = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        let n = 0;
+        for await (const m of client.fetch('1:*', { envelope: true })) {
+          if ((m.envelope.subject || '').includes('BatchDel')) n++;
+        }
+        return n;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(batchLeft === 0, `一括削除がサーバーにも反映される (残: ${batchLeft})`);
+    await page.fill('#mail-search', '');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length > 0,
+      { timeout: 10000 }
+    );
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

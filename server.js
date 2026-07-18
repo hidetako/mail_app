@@ -1950,6 +1950,88 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
   }
 });
 
+// 複数メールのフラグを一括変更(1回の IMAP コマンドで処理)
+app.post('/api/messages/bulk-flags', async (req, res, next) => {
+  const { account: accountId, mailbox = 'INBOX', uids, ...flags } = req.body || {};
+  if (!Array.isArray(uids) || !uids.length) {
+    return res.status(400).json({ error: '対象のメールを指定してください' });
+  }
+  try {
+    const account = getAccount(accountId);
+    if (isPop3(account)) {
+      const index = loadPop3Index(account.id);
+      for (const id of uids) {
+        const entry = index[String(id)];
+        if (!entry) continue;
+        for (const key of Object.keys(FLAG_NAMES)) {
+          if (flags[key] !== undefined) entry[key] = Boolean(flags[key]);
+        }
+      }
+      savePop3Index(account.id, index);
+      return res.json({ ok: true, count: uids.length });
+    }
+    const uidSet = uids.map((u) => String(Number(u))).join(',');
+    await withImap(accountId, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        for (const [key, flag] of Object.entries(FLAG_NAMES)) {
+          if (flags[key] === undefined) continue;
+          if (flags[key]) await client.messageFlagsAdd(uidSet, [flag], { uid: true });
+          else await client.messageFlagsRemove(uidSet, [flag], { uid: true });
+        }
+      } finally {
+        lock.release();
+      }
+    });
+    res.json({ ok: true, count: uids.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 複数メールの一括削除(1回の IMAP コマンドで処理)
+app.post('/api/messages/bulk-delete', async (req, res, next) => {
+  const { account: accountId, mailbox = 'INBOX', uids } = req.body || {};
+  if (!Array.isArray(uids) || !uids.length) {
+    return res.status(400).json({ error: '対象のメールを指定してください' });
+  }
+  try {
+    const account = getAccount(accountId);
+    if (isPop3(account)) {
+      const index = loadPop3Index(account.id);
+      const entries = uids
+        .map((id) => [String(id), index[String(id)]])
+        .filter(([, e]) => e);
+      // サーバー側の削除は1つの POP3 セッションでまとめて行う
+      await withPop3(account, async (client) => {
+        const list = await client.uidl();
+        for (const [, entry] of entries) {
+          const found = list.find((e) => e.uid === entry.uidl);
+          if (found) await client.dele(found.num);
+        }
+      }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
+      for (const [id] of entries) {
+        delete index[id];
+        fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
+      }
+      savePop3Index(account.id, index);
+      return res.json({ ok: true, count: entries.length });
+    }
+    const uidSet = uids.map((u) => String(Number(u))).join(',');
+    await withImap(accountId, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        await client.messageDelete(uidSet, { uid: true });
+      } finally {
+        lock.release();
+      }
+    });
+    res.json({ ok: true, count: uids.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // フォルダ内の全メールをまとめて既読にする
 app.post('/api/mailboxes/mark-read', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
