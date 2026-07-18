@@ -395,6 +395,21 @@
     </div>
   </dialog>
 
+  <!-- ヘッダー表示ダイアログ -->
+  <dialog id="headers-dialog">
+    <h2>📋 メールヘッダー</h2>
+    <label class="headers-decode-row">
+      <input type="checkbox" id="headers-decode" checked>
+      エンコードされた日本語を読める形で表示(=?UTF-8?B?…?= を解読)
+    </label>
+    <pre id="headers-text"></pre>
+    <div class="dialog-actions">
+      <a id="headers-eml" href="#" download>📄 .eml で保存</a>
+      <button type="button" id="headers-copy">📋 コピー</button>
+      <button type="button" class="cancel">閉じる</button>
+    </div>
+  </dialog>
+
   <!-- メール移動ダイアログ -->
   <dialog id="move-dialog">
     <h2>📁 メールの移動</h2>

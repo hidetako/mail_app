@@ -1753,6 +1753,88 @@ async function parseFullMessage(account, uidParam, mailbox) {
   });
 }
 
+// メールの生データ(ソース)を取得
+async function fetchRawMessage(account, uidParam, mailbox) {
+  if (isPop3(account)) {
+    const emlPath = path.join(pop3Paths(account.id).dir, String(uidParam) + '.eml');
+    if (!fs.existsSync(emlPath)) {
+      const err = new Error('メールが見つかりません');
+      err.status = 404;
+      throw err;
+    }
+    return fs.readFileSync(emlPath);
+  }
+  return withImap(account.id, async (client) => {
+    const lock = await client.getMailboxLock(mailbox);
+    try {
+      const raw = await client.download(String(Number(uidParam)), undefined, { uid: true });
+      if (!raw?.content) {
+        const err = new Error('メールが見つかりません');
+        err.status = 404;
+        throw err;
+      }
+      const chunks = [];
+      for await (const c of raw.content) chunks.push(c);
+      return Buffer.concat(chunks);
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+// 生ヘッダーの表示(Thunderbird の「ソースを表示」のヘッダー部分)
+app.get('/api/messages/:uid/headers', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  try {
+    const account = getAccount(req.query.account);
+    let headerBuf;
+    if (isPop3(account)) {
+      headerBuf = await fetchRawMessage(account, req.params.uid, mailbox);
+    } else {
+      // IMAP はヘッダーだけ取得(本文をダウンロードしない)
+      headerBuf = await withImap(account.id, async (client) => {
+        const lock = await client.getMailboxLock(mailbox);
+        try {
+          const msg = await client.fetchOne(
+            String(Number(req.params.uid)),
+            { headers: true },
+            { uid: true }
+          );
+          if (!msg?.headers) {
+            const err = new Error('メールが見つかりません');
+            err.status = 404;
+            throw err;
+          }
+          return msg.headers;
+        } finally {
+          lock.release();
+        }
+      });
+    }
+    // ヘッダー部 = 最初の空行まで
+    const text = headerBuf.toString('utf8');
+    const end = text.search(/\r?\n\r?\n/);
+    res.json({ headers: (end === -1 ? text : text.slice(0, end)).trimEnd() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// メール全体を .eml としてダウンロード
+app.get('/api/messages/:uid/source', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  try {
+    const account = getAccount(req.query.account);
+    const raw = await fetchRawMessage(account, req.params.uid, mailbox);
+    const name = `message-${req.params.uid}.eml`;
+    res.set('Content-Type', 'message/rfc822');
+    res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    res.send(raw);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // 添付ファイルの取得(ダウンロード/プレビュー用)
 app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';

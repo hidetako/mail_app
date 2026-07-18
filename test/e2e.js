@@ -1975,6 +1975,47 @@ async function imapCheck(fn) {
     );
     assert(resetCols.corr === undefined, 'ダブルクリックで列幅が既定に戻る');
 
+    console.log('== 23. 生ヘッダーの表示 ==');
+    await page.click('#list-items tr:has-text("ご確認お願いします")');
+    await page.waitForSelector('#headers-btn', { timeout: 10000 });
+    await page.click('#headers-btn');
+    await page.waitForSelector('#headers-dialog[open]');
+    await page.waitForFunction(
+      () => (document.querySelector('#headers-text').textContent || '').includes('From:'),
+      { timeout: 10000 }
+    );
+    const decodedHeaders = await page.textContent('#headers-text');
+    assert(
+      decodedHeaders.includes('Subject:') &&
+        decodedHeaders.includes('To: testuser@example.com'),
+      '生ヘッダー(From/To/Subject)が表示される'
+    );
+    assert(
+      !/\n\r?\n[^:\n]+$/.test(decodedHeaders) && !decodedHeaders.includes('お世話になります'),
+      'ヘッダーのみ表示され本文は含まれない'
+    );
+    assert(
+      decodedHeaders.includes('ご確認お願いします') && decodedHeaders.includes('佐藤'),
+      'エンコードされた日本語の件名・差出人が解読されて読める'
+    );
+    await page.uncheck('#headers-decode');
+    const rawHeaders = await page.textContent('#headers-text');
+    assert(
+      rawHeaders.includes('=?UTF-8?B?') && !rawHeaders.includes('ご確認お願いします'),
+      'チェックを外すと生のエンコードのまま表示される'
+    );
+    await page.check('#headers-decode');
+    const emlHref = await page.$eval('#headers-eml', (a) => a.getAttribute('href'));
+    const emlResp = await fetch(`http://localhost:${APP_PORT}${emlHref}`);
+    const emlBody = await emlResp.text();
+    assert(
+      emlResp.status === 200 &&
+        (emlResp.headers.get('content-type') || '').includes('message/rfc822') &&
+        emlBody.includes('Subject:'),
+      'メール全体を .eml でダウンロードできる'
+    );
+    await page.click('#headers-dialog .cancel');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

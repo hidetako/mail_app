@@ -373,6 +373,26 @@ body[data-layout="threecol"] #resizer-split {
 /* 一覧の添付マーク */
 .att-clip { margin-right: 4px; font-size: 12px; }
 
+/* 生ヘッダー表示 */
+#headers-dialog { width: min(760px, 92vw); }
+#headers-text {
+  background: var(--bg-pane);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  max-height: 55vh;
+  overflow: auto;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, "MS Gothic", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+.headers-decode-row { font-size: 12px; color: var(--text-dim); }
+#headers-eml { margin-right: auto; font-size: 13px; align-self: center; }
+body.dark #headers-text { background: #1d1d23; }
+
 /* 統合トレイのアカウントチップ */
 .acc-chip {
   display: inline-block;

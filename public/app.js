@@ -1004,6 +1004,7 @@ async function openMessage(msgMeta, rowEl) {
             <button id="mark-reply-btn" class="${msgMeta.needsReply ? 'mark-on' : ''}">↩ 要返信</button>
             <button id="unread-btn">📩 未読にする</button>
             <button id="move-btn">📁 移動</button>
+            <button id="headers-btn" title="配送経路などの生ヘッダーを表示">📋 ヘッダー</button>
             <button id="delete-btn">🗑️ 削除</button>
           </div>
         </div>
@@ -1082,6 +1083,7 @@ async function openMessage(msgMeta, rowEl) {
     const accType = state.accounts.find((a) => a.id === accId)?.type || 'imap';
     if (accType === 'pop3') moveBtn.hidden = true; // POP3はサーバー側フォルダがない
     moveBtn.onclick = () => openMoveDialog(accId, mailbox, msg.uid);
+    $('#headers-btn').onclick = () => openHeadersDialog(accId, mailbox, msg.uid);
     $('#mark-star-btn').onclick = async () => {
       await toggleMark(msgMeta, rowEl, 'flagged');
       $('#mark-star-btn').classList.toggle('mark-on', msgMeta.flagged);
@@ -1114,6 +1116,71 @@ async function openMessage(msgMeta, rowEl) {
     view.innerHTML = `<div class="placeholder">⚠️ ${escapeHtml(err.message)}</div>`;
   }
 }
+
+// ---- 生ヘッダーの表示 ----
+
+// RFC 2047 のエンコード語 (=?charset?B/Q?...?=) を読める文字列に戻す
+function decodeMimeWords(text) {
+  return String(text)
+    .replace(/(\?=)[ \t\r\n]+(=\?)/g, '$1$2') // 連続するエンコード語の間の空白は除去
+    .replace(/=\?([^?]+)\?([bqBQ])\?([^?]*)\?=/g, (m, charset, enc, data) => {
+      try {
+        let bytes;
+        if (enc.toUpperCase() === 'B') {
+          bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+        } else {
+          const s = data.replace(/_/g, ' ');
+          const out = [];
+          for (let i = 0; i < s.length; i++) {
+            if (s[i] === '=' && /^[0-9a-f]{2}/i.test(s.slice(i + 1, i + 3))) {
+              out.push(parseInt(s.slice(i + 1, i + 3), 16));
+              i += 2;
+            } else {
+              out.push(s.charCodeAt(i));
+            }
+          }
+          bytes = Uint8Array.from(out);
+        }
+        return new TextDecoder(charset.split('*')[0]).decode(bytes);
+      } catch {
+        return m; // 未知の文字コードなどはそのまま表示
+      }
+    });
+}
+
+let headersRaw = ''; // 表示中メールの生ヘッダー
+
+function renderHeadersText() {
+  $('#headers-text').textContent = $('#headers-decode').checked
+    ? decodeMimeWords(headersRaw)
+    : headersRaw;
+}
+
+async function openHeadersDialog(accId, mailbox, uid) {
+  const dlg = $('#headers-dialog');
+  headersRaw = '';
+  $('#headers-text').textContent = '読み込み中…';
+  const q = `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
+  $('#headers-eml').href = `/api/messages/${uid}/source${q}`;
+  dlg.showModal();
+  try {
+    const r = await api(`/api/messages/${uid}/headers${q}`);
+    headersRaw = r.headers;
+    renderHeadersText();
+  } catch (err) {
+    $('#headers-text').textContent = `⚠️ ${err.message}`;
+  }
+}
+
+$('#headers-decode').onchange = () => renderHeadersText();
+$('#headers-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('#headers-text').textContent);
+    toast('ヘッダーをコピーしました');
+  } catch {
+    toast('⚠️ コピーできませんでした');
+  }
+};
 
 // ---- メールの移動 ----
 
