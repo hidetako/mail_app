@@ -871,6 +871,8 @@ function buildMessageRow(msg) {
       )}">${escapeHtml(msg.account.avatarText || msg.account.name.slice(0, 2))}</span>`
     : '';
   const msgKey = `${msgAccountId(msg)}:${msg.uid}`;
+  tr.dataset.key = msgKey;
+  tr._msg = msg;
   tr.innerHTML = `
     <td class="sel"><input type="checkbox" ${
       state.selectedMsgs.has(msgKey) ? 'checked' : ''
@@ -898,9 +900,43 @@ function buildMessageRow(msg) {
     e.stopPropagation();
     toggleMark(msg, tr, 'needsReply').catch((err) => toast(`⚠️ ${err.message}`));
   };
-  tr.onclick = () => openMessage(msg, tr);
+  tr.onclick = (e) => {
+    // Ctrl(⌘)+クリック: 開かずに選択をトグル
+    if (e.ctrlKey || e.metaKey) {
+      setRowSelected(tr, !state.selectedMsgs.has(msgKey));
+      selAnchorKey = msgKey;
+      updateMailBulkbar();
+      return;
+    }
+    // Shift+クリック: 直前にクリックした行からの範囲を選択
+    if (e.shiftKey) {
+      const rows = [...tr.closest('tbody').querySelectorAll('tr[data-key]')].filter(
+        (r) => !r.hidden
+      );
+      const ai = rows.findIndex((r) => r.dataset.key === selAnchorKey);
+      const bi = rows.indexOf(tr);
+      const [from, to] = ai === -1 ? [bi, bi] : [Math.min(ai, bi), Math.max(ai, bi)];
+      state.selectedMsgs.clear();
+      rows.forEach((r, i) => setRowSelected(r, i >= from && i <= to));
+      updateMailBulkbar();
+      return;
+    }
+    selAnchorKey = msgKey;
+    openMessage(msg, tr);
+  };
   tr.ondblclick = () => openMessageTab(msg); // ダブルクリックで別タブに開く
   return tr;
+}
+
+// Shift/Ctrl 選択用: 範囲選択の起点と、行の選択状態の反映
+let selAnchorKey = null;
+
+function setRowSelected(tr, on) {
+  const key = tr.dataset.key;
+  if (on) state.selectedMsgs.set(key, tr._msg);
+  else state.selectedMsgs.delete(key);
+  const cb = tr.querySelector('td.sel input');
+  if (cb) cb.checked = on;
 }
 
 function listQueryParams() {
@@ -1534,7 +1570,11 @@ function attachAutocomplete(input, box) {
 
   const pick = (c) => {
     const parts = input.value.split(',');
-    parts[parts.length - 1] = ` ${c.name} <${c.email}>`;
+    // グループを選んだらメンバー全員を展開して入れる
+    const text = c.group
+      ? ' ' + c.members.map((m) => `${m.name} <${m.email}>`).join(', ')
+      : ` ${c.name} <${c.email}>`;
+    parts[parts.length - 1] = text;
     input.value = parts.join(',').replace(/^\s+/, '');
     hide();
     input.focus();
@@ -1543,20 +1583,32 @@ function attachAutocomplete(input, box) {
   const show = () => {
     const token = input.value.split(',').pop().trim().toLowerCase();
     if (!token) return hide();
-    items = state.contacts
+    // グループ名にもマッチさせる(選ぶと全員に展開)
+    const groupItems = abookGroups()
+      .groups.filter((g) => g.toLowerCase().includes(token))
+      .map((g) => ({
+        group: g,
+        members: state.contacts.filter((c) => c.tags?.includes(g)),
+      }))
+      .filter((g) => g.members.length)
+      .slice(0, 3);
+    const contactItems = state.contacts
       .filter(
         (c) =>
           c.name.toLowerCase().includes(token) || c.email.toLowerCase().includes(token)
       )
       .slice(0, 8);
+    items = [...groupItems, ...contactItems];
     if (!items.length) return hide();
     box.innerHTML = '';
     items.forEach((c, i) => {
       const div = document.createElement('div');
       div.className = 'ac-item' + (i === index ? ' active' : '');
-      div.innerHTML = `${
-        c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''
-      }<strong>${escapeHtml(c.name)}</strong> <span class="dim">${escapeHtml(c.email)}</span>`;
+      div.innerHTML = c.group
+        ? `🏷️ <strong>${escapeHtml(c.group)}</strong> <span class="dim">グループ全員 (${c.members.length}人)</span>`
+        : `${
+            c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''
+          }<strong>${escapeHtml(c.name)}</strong> <span class="dim">${escapeHtml(c.email)}</span>`;
       div.onmousedown = (e) => {
         e.preventDefault(); // blurより先に選択を確定
         pick(c);
@@ -1580,8 +1632,9 @@ function attachAutocomplete(input, box) {
       hide();
     }
   });
-  input.addEventListener('input', () => {
-    if (!keyTyped) return hide(); // プログラムからの値設定では出さない
+  input.addEventListener('input', (e) => {
+    // キー入力・IME・貼り付けでは出す。プログラムからの値設定では出さない
+    if (!keyTyped && !(e.inputType || '').startsWith('insert')) return hide();
     keyTyped = false;
     index = -1;
     show();
@@ -1593,6 +1646,26 @@ function attachAutocomplete(input, box) {
 const toSuggest = attachAutocomplete($('#compose-to'), $('#to-suggest'));
 const ccSuggest = attachAutocomplete($('#compose-cc'), $('#cc-suggest'));
 const bccSuggest = attachAutocomplete($('#compose-bcc'), $('#bcc-suggest'));
+
+// 宛先欄に直接書かれたグループ名をメンバーのアドレスに展開する
+// (例: 「院内, bob@example.com」→ 院内メンバー全員 + bob)
+function expandGroupsInRecipients(text) {
+  const { groups } = abookGroups();
+  return String(text || '')
+    .split(',')
+    .map((part) => {
+      const token = part.trim();
+      if (!token) return '';
+      const g = groups.find((name) => name.toLowerCase() === token.toLowerCase());
+      if (!g) return token;
+      return state.contacts
+        .filter((c) => c.tags?.includes(g))
+        .map((c) => c.email)
+        .join(', ');
+    })
+    .filter(Boolean)
+    .join(', ');
+}
 
 function hideToSuggest() {
   toSuggest.hide();
@@ -1639,9 +1712,9 @@ $('#compose-form').onsubmit = async (e) => {
     saveUi();
     const payload = {
       account: $('#compose-from').value,
-      to: $('#compose-to').value.trim(),
-      cc: $('#compose-cc').value.trim(),
-      bcc: $('#compose-bcc').value.trim(),
+      to: expandGroupsInRecipients($('#compose-to').value.trim()),
+      cc: expandGroupsInRecipients($('#compose-cc').value.trim()),
+      bcc: expandGroupsInRecipients($('#compose-bcc').value.trim()),
       subject: $('#compose-subject').value.trim(),
       text: $('#compose-text').value,
       bccSelf,

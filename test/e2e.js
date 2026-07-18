@@ -2186,6 +2186,62 @@ async function imapCheck(fn) {
       `グループタブから新しいグループを作成できる (実際: ${newGroupLabel})`
     );
 
+    console.log('== 26. Shift/Ctrlクリックでの選択とグループ宛先 ==');
+    await page.click('.tab[data-view="mail"]');
+    await page.waitForSelector('#mail-view:not([hidden])');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    // Ctrl+クリック: メールを開かずに選択をトグル
+    await page.click('#list-items tr[data-uid] >> nth=0', { modifiers: ['Control'] });
+    await page.click('#list-items tr[data-uid] >> nth=2', { modifiers: ['Control'] });
+    await page.waitForSelector('#mail-bulkbar:not([hidden])');
+    let selCount = await page.textContent('#mail-bulk-count');
+    assert(selCount.startsWith('2 件'), `Ctrl+クリックで1件ずつ選択できる (実際: ${selCount})`);
+    await page.click('#list-items tr[data-uid] >> nth=2', { modifiers: ['Control'] });
+    selCount = await page.textContent('#mail-bulk-count');
+    assert(selCount.startsWith('1 件'), `Ctrl+クリックで選択を外せる (実際: ${selCount})`);
+
+    // Shift+クリック: 範囲選択(クリックした行が起点)
+    await page.click('#list-items tr[data-uid] >> nth=0');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.click('#list-items tr[data-uid] >> nth=3', { modifiers: ['Shift'] });
+    selCount = await page.textContent('#mail-bulk-count');
+    assert(selCount.startsWith('4 件'), `Shift+クリックで範囲選択できる (実際: ${selCount})`);
+    const midChecked = await page.$eval(
+      '#list-items tr[data-uid] >> nth=1',
+      (tr) => tr.querySelector('td.sel input').checked
+    );
+    assert(midChecked, '範囲内の行にチェックが入る');
+
+    // 宛先の補完候補にグループが出て、選ぶと全員に展開される
+    await page.click('#compose-btn');
+    await page.waitForSelector('#compose-dialog[open]');
+    await page.type('#compose-to', '院内');
+    await page.waitForSelector('#to-suggest .ac-item:has-text("グループ全員")', {
+      timeout: 5000,
+    });
+    await page.click('#to-suggest .ac-item:has-text("グループ全員")');
+    const groupToVal = await page.inputValue('#compose-to');
+    assert(
+      (groupToVal.match(/@/g) || []).length === 2,
+      `補完でグループを選ぶと全員に展開される (実際: ${groupToVal})`
+    );
+
+    // グループ名を直接書いて送信してもメンバーに展開される
+    const grpPre = smtpReceived.length;
+    await page.fill('#compose-to', '外部');
+    await page.fill('#compose-subject', 'グループ宛テスト');
+    await page.fill('#compose-text', 'グループ名を直接指定');
+    await page.click('#compose-form button.primary');
+    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(500);
+    assert(smtpReceived.length === grpPre + 1, 'グループ名だけの宛先でも送信できる');
+    assert(
+      smtpReceived[smtpReceived.length - 1].to.includes('hanako@example.jp'),
+      'グループ名がメンバーのアドレスに展開されて届く'
+    );
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

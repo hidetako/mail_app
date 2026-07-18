@@ -482,6 +482,7 @@ body.dark #headers-text { background: #1d1d23; }
 #message-table tbody tr {
   cursor: pointer;
   border-bottom: 1px solid var(--border-light);
+  user-select: none; /* Shift+クリックの範囲選択で文字列選択が走らないように */
 }
 /* ゼブラ(縞模様)。:hover / .selected は後で定義して上書きする */
 #message-table tbody tr:nth-child(even) { background: var(--zebra); }
