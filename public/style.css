@@ -589,7 +589,7 @@ dialog .row label.narrow { flex: 0 0 100px; }
   word-break: break-all;
 }
 #profiles-result .profile .summary { margin: 4px 0 6px; }
-#import-result { font-size: 13px; }
+#import-result { font-size: 13px; white-space: pre-line; }
 #import-result.ok { color: #1a7f37; }
 
 /* パスワード表示切り替え */

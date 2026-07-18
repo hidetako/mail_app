@@ -2296,9 +2296,21 @@ $('#import-files-btn').onclick = async () => {
       if (ext === 'sqlite') {
         body.books.push({ name: f.name, type: 'sqlite', data: await readFileBase64(f) });
       } else if (ext === 'ldif') {
-        body.books.push({ name: f.name, type: 'ldif', data: await readFileText(f) });
-      } else if (ext === 'csv') {
-        body.books.push({ name: f.name, type: 'csv', data: await readFileText(f) });
+        body.books.push({
+          name: f.name,
+          type: 'ldif',
+          data: await readFileBase64(f),
+          encoding: 'base64',
+        });
+      } else {
+        // .csv のほか、Thunderbird の「タブ区切り」(.tab/.txt) にも対応。
+        // 文字コード(UTF-8 / Shift_JIS)判定はサーバー側で行うため base64 のまま送る
+        body.books.push({
+          name: f.name,
+          type: 'csv',
+          data: await readFileBase64(f),
+          encoding: 'base64',
+        });
       }
     }
     const r = await api('/api/import/files', {
@@ -2314,9 +2326,10 @@ $('#import-files-btn').onclick = async () => {
 
 async function afterImport(r) {
   const resultEl = $('#import-result');
-  resultEl.className = 'ok';
+  resultEl.className = r.warnings?.length ? 'error' : 'ok';
   let text = `✅ アカウント ${r.accountsAdded} 件、連絡先 ${r.contactsAdded} 件をインポートしました。`;
   if (r.skippedPop3) text += ` (POP3 アカウント ${r.skippedPop3} 件は IMAP 非対応のためスキップ)`;
+  if (r.warnings?.length) text += `\n⚠️ ${r.warnings.join(' / ')}`;
   resultEl.textContent = text;
   await reloadConfig();
   await reloadContacts();

@@ -493,15 +493,30 @@ function parseLdif(text) {
   return contacts;
 }
 
-// Thunderbird の CSV エクスポート
-function parseCsvLine(line) {
-  const cells = [];
+// テキストファイルの文字コード判定つきデコード。
+// 日本語環境の CSV は UTF-8 のほか Shift_JIS(Excel 経由など)のことが多い。
+function decodeTextBuffer(buf) {
+  try {
+    // UTF-8 として不正なバイト列があれば例外 → Shift_JIS とみなす
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '');
+  } catch {}
+  try {
+    return new TextDecoder('shift_jis').decode(buf);
+  } catch {}
+  return buf.toString('utf8').replace(/^\uFEFF/, '');
+}
+
+// Thunderbird / Outlook / Excel の CSV エクスポート
+// 引用符内の改行・カンマ・"" エスケープに対応した行分割
+function parseCsvRecords(text, delim) {
+  const rows = [];
+  let row = [];
   let cur = '';
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
+      if (ch === '"' && text[i + 1] === '"') {
         cur += '"';
         i++;
       } else if (ch === '"') {
@@ -511,31 +526,59 @@ function parseCsvLine(line) {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
-      cells.push(cur);
+    } else if (ch === delim) {
+      row.push(cur);
       cur = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(cur);
+      cur = '';
+      if (row.some((c) => c.trim())) rows.push(row);
+      row = [];
     } else {
       cur += ch;
     }
   }
-  cells.push(cur);
-  return cells;
+  row.push(cur);
+  if (row.some((c) => c.trim())) rows.push(row);
+  return rows;
 }
 
 function parseCsv(text) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim());
-  if (lines.length < 2) return [];
-  const headers = parseCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
-  const emailCol = headers.findIndex((h) => /primary e-?mail|^e-?mail|メール/.test(h));
+  text = text.replace(/^\uFEFF/, '');
+  // 区切り文字の自動判定(Thunderbird は「タブ区切り」でも書き出せる)
+  const delim = [',', '\t', ';']
+    .map((d) => ({ d, cols: parseCsvRecords(text, d)[0]?.length || 0 }))
+    .sort((a, b) => b.cols - a.cols)[0].d;
+  const rows = parseCsvRecords(text, delim);
+  if (!rows.length) return [];
+
+  const headers = rows[0].map((h) => h.trim().toLowerCase());
+  let emailCol = headers.findIndex((h) => /primary e-?mail|^e-?mail|メール/.test(h));
   const nameCol = headers.findIndex((h) => /display name|表示名/.test(h));
   const firstCol = headers.findIndex((h) => /^first name$|^名$/.test(h));
   const lastCol = headers.findIndex((h) => /^last name$|^姓$/.test(h));
-  if (emailCol === -1) return [];
+
+  // 見出しから見つからないとき(想定外の言語・文字化けなど)は
+  // 「@ を含むセルが最も多い列」をメールアドレス列とみなす
+  let dataRows = rows.slice(1);
+  if (emailCol === -1) {
+    const counts = new Map();
+    for (const row of rows) {
+      row.forEach((cell, i) => {
+        if (cell.includes('@')) counts.set(i, (counts.get(i) || 0) + 1);
+      });
+    }
+    if (!counts.size) return [];
+    emailCol = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    // 見出し行自体がデータ(見出しなしCSV)の場合は取り込み対象に含める
+    if ((rows[0][emailCol] || '').includes('@')) dataRows = rows;
+  }
+
   const contacts = [];
-  for (const line of lines.slice(1)) {
-    const cells = parseCsvLine(line);
+  for (const cells of dataRows) {
     const email = (cells[emailCol] || '').trim();
-    if (!email) continue;
+    if (!email.includes('@')) continue;
     let name = nameCol !== -1 ? (cells[nameCol] || '').trim() : '';
     if (!name) {
       name = [
@@ -1252,8 +1295,9 @@ app.post('/api/import/thunderbird', async (req, res, next) => {
 });
 
 // アップロードされたファイルからインポート
-// body: { prefs?: string, books?: [{ name, type: 'sqlite'|'ldif'|'csv', data }] }
-// sqlite の data は base64、それ以外はテキスト
+// body: { prefs?: string, books?: [{ name, type: 'sqlite'|'ldif'|'csv', data, encoding? }] }
+// sqlite の data は base64。csv/ldif も encoding: 'base64' なら base64
+// (文字コード判定のため、テキストはバイナリのまま送るのが望ましい)
 app.post('/api/import/files', async (req, res, next) => {
   try {
     const { prefs, books } = req.body || {};
@@ -1265,23 +1309,32 @@ app.post('/api/import/files', async (req, res, next) => {
       skipped = parsed.skipped;
     }
     const parsedContacts = [];
+    const warnings = [];
     for (const book of books || []) {
+      const bookText = () =>
+        book.encoding === 'base64'
+          ? decodeTextBuffer(Buffer.from(book.data, 'base64'))
+          : String(book.data);
       try {
+        let found = [];
         if (book.type === 'sqlite') {
-          parsedContacts.push(
-            ...(await parseAbookSqlite(Buffer.from(book.data, 'base64')))
-          );
+          found = await parseAbookSqlite(Buffer.from(book.data, 'base64'));
         } else if (book.type === 'ldif') {
-          parsedContacts.push(...parseLdif(book.data));
+          found = parseLdif(bookText());
         } else if (book.type === 'csv') {
-          parsedContacts.push(...parseCsv(book.data));
+          found = parseCsv(bookText());
         }
+        if (!found.length) {
+          warnings.push(`「${book.name}」から連絡先を読み取れませんでした`);
+        }
+        parsedContacts.push(...found);
       } catch (err) {
         console.error(`アドレス帳の解析に失敗 (${book.name}): ${err.message}`);
+        warnings.push(`「${book.name}」の解析に失敗しました: ${err.message}`);
       }
     }
     const contactsAdded = importContacts(parsedContacts);
-    res.json({ ok: true, accountsAdded, contactsAdded, skippedPop3: skipped });
+    res.json({ ok: true, accountsAdded, contactsAdded, skippedPop3: skipped, warnings });
   } catch (err) {
     next(err);
   }

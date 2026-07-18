@@ -454,8 +454,9 @@
       <label>アカウント設定 (プロファイル内の <code>prefs.js</code>)
         <input type="file" id="file-prefs" accept=".js">
       </label>
-      <label>アドレス帳 (<code>abook.sqlite</code> / エクスポートした <code>.ldif</code> <code>.csv</code>)
-        <input type="file" id="file-abook" multiple accept=".sqlite,.ldif,.csv">
+      <label>アドレス帳 (<code>abook.sqlite</code> / エクスポートした <code>.ldif</code> <code>.csv</code> <code>.tab</code>。
+        文字コードは UTF-8 / Shift_JIS どちらでも可)
+        <input type="file" id="file-abook" multiple accept=".sqlite,.ldif,.csv,.tab,.txt">
       </label>
       <button id="import-files-btn" class="primary">ファイルからインポート</button>
     </section>

@@ -1864,6 +1864,76 @@ async function imapCheck(fn) {
     assert(true, '選択したメールを一括削除できる');
     await page.screenshot({ path: path.join(SHOT_DIR, '8-fullset.png') });
 
+    console.log('== 21. CSVインポートの堅牢化(Shift_JIS・BOM・タブ区切り・警告) ==');
+    // Shift_JIS の CSV(日本語ヘッダー+引用符内改行)を UI から取り込む
+    // ※ Node では Shift_JIS にエンコードできないため、事前生成したバイト列を使う
+    const SJIS_CSV_B64 =
+      'lrwskKkslVyOppa8LINqg2KDToNsgVuDgCyDgYFbg4uDQYNog4yDWCyVyoLMg4GBW4OLg0GDaIOMg1gsg4GDgg0K' +
+      'kb6YWSyOUpNjLI5Sk2Mgkb6YWSwsdGFyby55YW1hZGFAZXhhbXBsZS5qcCwsIoOKg26DcoOKicgNCpJTk5YiDQqJ' +
+      '1I5xLJNjkoYsk2OShiCJ1I5xLCxoYW5ha28udGFuYWthQGV4YW1wbGUuanAsLA0K';
+    await page.click('#import-btn');
+    await page.waitForSelector('#import-dialog[open]');
+    await page.setInputFiles('#file-abook', {
+      name: 'thunderbird-export.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(SJIS_CSV_B64, 'base64'),
+    });
+    await page.click('#import-files-btn');
+    await page.waitForFunction(
+      () => ($('#import-result')?.textContent || '').includes('インポートしました'),
+      { timeout: 10000 }
+    );
+    const sjisResult = await page.textContent('#import-result');
+    assert(
+      sjisResult.includes('連絡先 2 件'),
+      `Shift_JIS の CSV から連絡先を取り込める (実際: ${sjisResult.trim()})`
+    );
+    const importedContacts = await fetch(`http://localhost:${APP_PORT}/api/contacts`).then((r) =>
+      r.json()
+    );
+    const taro = importedContacts.find((c) => c.email === 'taro.yamada@example.jp');
+    assert(
+      taro && taro.name === '山田 太郎',
+      `Shift_JIS でも名前が文字化けしない (実際: ${taro?.name})`
+    );
+
+    // UTF-8 BOM 付き+タブ区切り(Thunderbird の「タブ区切り」エクスポート)
+    const tabData =
+      '\uFEFFFirst Name\tLast Name\tDisplay Name\tPrimary Email\n' +
+      'Jiro\tKato\t加藤 次郎\tjiro.kato@example.jp\n';
+    await page.setInputFiles('#file-abook', {
+      name: 'export.tab',
+      mimeType: 'text/plain',
+      buffer: Buffer.from(tabData, 'utf8'),
+    });
+    await page.click('#import-files-btn');
+    await page.waitForFunction(
+      () => ($('#import-result')?.textContent || '').includes('連絡先 1 件'),
+      { timeout: 10000 }
+    );
+    const tabContacts = await fetch(`http://localhost:${APP_PORT}/api/contacts`).then((r) =>
+      r.json()
+    );
+    const jiro = tabContacts.find((c) => c.email === 'jiro.kato@example.jp');
+    assert(
+      jiro && jiro.name === '加藤 次郎',
+      `BOM付き・タブ区切りのエクスポートも取り込める (実際: ${jiro?.name})`
+    );
+
+    // 読み取れないファイルは警告を表示(黙って0件にしない)
+    await page.setInputFiles('#file-abook', {
+      name: 'broken.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('メールアドレスが1つもないファイル'),
+    });
+    await page.click('#import-files-btn');
+    await page.waitForFunction(
+      () => ($('#import-result')?.textContent || '').includes('読み取れませんでした'),
+      { timeout: 10000 }
+    );
+    assert(true, '連絡先が読み取れないファイルは警告が表示される');
+    await page.click('#import-dialog .cancel');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
