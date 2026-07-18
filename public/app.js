@@ -52,8 +52,10 @@ function loadUi() {
     dark: false,
     zoom: 100,
     threading: false,
+    mailCols: {}, // 一覧の列幅 {subject, corr, date}(px)。未設定は自動
     ...ui,
   };
+  if (!state.ui.mailCols || typeof state.ui.mailCols !== 'object') state.ui.mailCols = {};
 }
 
 function applyTheme() {
@@ -77,6 +79,50 @@ function applyLayout() {
   } else {
     list.style.width = 'auto';
     list.style.height = ui.listH > 0 ? `${ui.listH}px` : '45%';
+  }
+}
+
+// 一覧の列幅。つまみは列の境界にあり、右隣の列(通信相手・日付)の幅を変える。
+// 件名列は幅指定せず、残りのスペースを自動で使う
+function applyMailCols() {
+  for (const grip of $$('#message-table .col-grip')) {
+    const target = grip.parentElement.nextElementSibling;
+    const w = state.ui.mailCols[grip.dataset.col];
+    target.style.width = w ? `${w}px` : '';
+  }
+}
+
+function initMailColResizers() {
+  for (const grip of $$('#message-table .col-grip')) {
+    const leftTh = grip.parentElement;
+    const target = leftTh.nextElementSibling; // 幅を変える列
+    const col = grip.dataset.col;
+    grip.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const move = (ev) => {
+        // 境界がマウスに追従するよう、右端固定で幅を逆算する
+        const rect = target.getBoundingClientRect();
+        const maxW = rect.right - leftTh.getBoundingClientRect().left - 80;
+        const w = Math.round(Math.min(maxW, Math.max(50, rect.right - ev.clientX)));
+        state.ui.mailCols[col] = w;
+        target.style.width = `${w}px`;
+      };
+      const up = () => {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        saveUi();
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+    grip.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      delete state.ui.mailCols[col];
+      saveUi();
+      applyMailCols();
+      toast('列幅を元に戻しました');
+    });
   }
 }
 
@@ -2415,6 +2461,8 @@ async function init() {
   applyLayout();
   applyTheme();
   initResizers();
+  initMailColResizers();
+  applyMailCols();
   initPasswordToggles();
   // PWA: サービスワーカー登録(https または localhost でのみ有効)
   if ('serviceWorker' in navigator) {

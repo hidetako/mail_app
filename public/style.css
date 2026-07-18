@@ -14,6 +14,7 @@
   --unread-dot: #1373d9;
   --hover: #ececee;
   --selected: #1373d9;
+  --zebra: #f4f4f7;
 }
 
 * { box-sizing: border-box; }
@@ -323,11 +324,33 @@ body[data-layout="threecol"] #resizer-split {
   font-size: 12px;
 }
 #list-pane { overflow: hidden; }
-#list-scroll { flex: 1; overflow-y: auto; }
+#list-scroll { flex: 1; overflow-y: auto; overflow-x: auto; }
 .col-dot { width: 26px; text-align: center; }
 .col-mark { width: 26px; text-align: center; }
 .col-corr { width: 26%; }
 .col-date { width: 90px; }
+
+/* 一覧の列幅をドラッグで調整するつまみ(ダブルクリックでリセット) */
+.col-grip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 3;
+  user-select: none;
+}
+.col-grip::after {
+  content: '';
+  position: absolute;
+  top: 20%;
+  bottom: 20%;
+  right: 0;
+  width: 1px;
+  background: var(--border);
+}
+.col-grip:hover::after { background: var(--accent); width: 2px; }
 
 /* 重要(★)/要返信(↩)マーク */
 #message-table td.mark {
@@ -365,6 +388,8 @@ body[data-layout="threecol"] #resizer-split {
   cursor: pointer;
   border-bottom: 1px solid var(--border-light);
 }
+/* ゼブラ(縞模様)。:hover / .selected は後で定義して上書きする */
+#message-table tbody tr:nth-child(even) { background: var(--zebra); }
 #message-table tbody tr:hover { background: var(--hover); }
 #message-table tbody tr.selected { background: var(--selected); color: #fff; }
 #message-table tbody tr.selected .dim { color: #ffffffcc; }
@@ -883,6 +908,7 @@ body.dark {
   --hover: #30303a;
   --accent-light: #1d3a5f;
   --selected: #1e63b4;
+  --zebra: #28282f;
   background: var(--bg-chrome);
   color: var(--text);
 }

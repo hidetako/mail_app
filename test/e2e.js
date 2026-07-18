@@ -1934,6 +1934,47 @@ async function imapCheck(fn) {
     assert(true, '連絡先が読み取れないファイルは警告が表示される');
     await page.click('#import-dialog .cancel');
 
+    console.log('== 22. 一覧のゼブラ表示と列幅の調整 ==');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const zebra = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('#list-items tr[data-uid]')];
+      if (rows.length < 2) return null;
+      return {
+        odd: getComputedStyle(rows[0]).backgroundColor,
+        even: getComputedStyle(rows[1]).backgroundColor,
+      };
+    });
+    assert(
+      zebra && zebra.odd !== zebra.even,
+      `一覧が1行おきの縞模様(ゼブラ)になる (実際: ${zebra?.odd} / ${zebra?.even})`
+    );
+
+    // 件名/通信相手の境界を右へ60pxドラッグ → 通信相手が狭くなり、保存される
+    const corrGrip = await page.$('#message-table .col-grip[data-col="corr"]');
+    const gripBox = await corrGrip.boundingBox();
+    const corrThBefore = await page.$eval('.col-corr', (th) => th.getBoundingClientRect().width);
+    await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + gripBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(gripBox.x + gripBox.width / 2 + 60, gripBox.y + gripBox.height / 2, {
+      steps: 4,
+    });
+    await page.mouse.up();
+    const corrThAfter = await page.$eval('.col-corr', (th) => th.getBoundingClientRect().width);
+    const savedCols = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).mailCols
+    );
+    assert(
+      Math.abs(corrThBefore - corrThAfter - 60) < 15 && savedCols.corr > 0,
+      `境界のドラッグで列幅を調整でき、保存される (前: ${Math.round(corrThBefore)}px → 後: ${Math.round(corrThAfter)}px, 保存値: ${savedCols.corr})`
+    );
+
+    // ダブルクリックで既定の幅に戻る
+    await page.dblclick('#message-table .col-grip[data-col="corr"]');
+    const resetCols = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).mailCols
+    );
+    assert(resetCols.corr === undefined, 'ダブルクリックで列幅が既定に戻る');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

@@ -79,8 +79,11 @@
               <th class="col-dot" title="未読">●</th>
               <th class="col-mark" title="重要">★</th>
               <th class="col-mark" title="要返信">↩</th>
-              <th class="col-subject">件名</th>
-              <th class="col-corr">通信相手</th>
+              <!-- つまみは右隣の列の幅を調整する(件名は残り幅を自動で使う) -->
+              <th class="col-subject">件名<span class="col-grip" data-col="corr"
+                    title="ドラッグで境界を移動 / ダブルクリックで戻す"></span></th>
+              <th class="col-corr">通信相手<span class="col-grip" data-col="date"
+                    title="ドラッグで境界を移動 / ダブルクリックで戻す"></span></th>
               <th class="col-date">日付</th>
             </tr>
           </thead>
