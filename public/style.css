@@ -395,6 +395,14 @@ body[data-layout="threecol"] #resizer-split {
 }
 .col-grip:hover::after { background: var(--accent); width: 2px; }
 
+/* 別ウィンドウ(メール表示・作成)モード: アプリのタブ・ツールバーなどは隠す */
+body.standalone #tabbar,
+body.standalone #toolbar,
+body.standalone #statusbar {
+  display: none;
+}
+body.standalone #tab-view { border-top: none; }
+
 /* 右クリックメニュー */
 #ctx-menu {
   position: fixed;

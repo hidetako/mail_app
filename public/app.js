@@ -35,6 +35,7 @@ const state = {
   foldersByAcc: {}, // アカウントごとのフォルダ一覧キャッシュ
   expandedAccs: new Set(), // フォルダツリーを開いているアカウント
   abookTab: 'contacts', // アドレス帳のタブ ('contacts' | 'groups')
+  standalone: null, // 別ウィンドウモード ('msg' | 'compose' | null)
   composeDraftId: null, // 編集中の下書きID
   forwardFrom: null, // 転送元 {account, mailbox, uid}
 };
@@ -384,32 +385,67 @@ async function loadTabContent(tab) {
           ${senderAvatarHtml(msg.from)}
           <div class="meta">
             <div class="from-name">${escapeHtml(prettyAddress(msg.from))}</div>
-            <div>宛先: ${escapeHtml(prettyAddress(msg.to))} — ${
-              msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''
-            }</div>
+            <div>宛先: ${escapeHtml(prettyAddress(msg.to))}${
+              msg.cc ? ` / CC: ${escapeHtml(prettyAddress(msg.cc))}` : ''
+            } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}</div>
           </div>
           <div class="mail-actions">
             <button class="tab-reply-btn">↩️ 返信</button>
+            <button class="tab-reply-all-btn">👥 全員に返信</button>
+            <button class="tab-forward-btn">↪️ 転送</button>
           </div>
         </div>
       </div>
       <div class="mail-body"></div>
       <div class="mail-attachments"></div>`;
+    if (state.standalone === 'msg') {
+      document.title = `${msg.subject || '(件名なし)'} - シンプル同期メール`;
+    }
     renderMailBody(box.querySelector('.mail-body'), msg);
     renderAttachments(box.querySelector('.mail-attachments'), msg, tab.accId, tab.mailbox);
+    const replyCtx = {
+      from: msg.from,
+      subject: msg.subject,
+      date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
+      text: msg.text,
+    };
     box.querySelector('.tab-reply-btn').onclick = () => {
-      switchView('mail');
       openCompose(
         {
           to: extractEmail(msg.from),
           subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
         },
+        replyCtx
+      );
+    };
+    box.querySelector('.tab-reply-all-btn').onclick = () => {
+      const ownEmail = (state.accounts.find((a) => a.id === tab.accId)?.email || '').toLowerCase();
+      const ccList = splitAddresses(`${msg.to || ''}, ${msg.cc || ''}`).filter(
+        (addr) =>
+          addr.toLowerCase() !== ownEmail &&
+          addr.toLowerCase() !== extractEmail(msg.from).toLowerCase()
+      );
+      openCompose(
         {
-          from: msg.from,
-          subject: msg.subject,
-          date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
-          text: msg.text,
-        }
+          to: extractEmail(msg.from),
+          cc: [...new Set(ccList)].join(', '),
+          subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
+        },
+        replyCtx
+      );
+    };
+    box.querySelector('.tab-forward-btn').onclick = () => {
+      const header =
+        `差出人: ${msg.from}\n` +
+        `日時: ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}\n` +
+        `件名: ${msg.subject}\n\n`;
+      openCompose(
+        {
+          to: '',
+          subject: /^fwd?:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`,
+        },
+        { ...replyCtx, text: header + (msg.text || ''), label: '転送元メッセージ' },
+        { forwardFrom: { account: tab.accId, mailbox: tab.mailbox, uid: tab.uid } }
       );
     };
   } catch (err) {
@@ -924,8 +960,20 @@ function buildMessageRow(msg) {
     selAnchorKey = msgKey;
     openMessage(msg, tr);
   };
-  tr.ondblclick = () => openMessageTab(msg); // ダブルクリックで別タブに開く
+  tr.ondblclick = () => openMessageWindow(msg); // ダブルクリックで別ウィンドウに開く
   return tr;
+}
+
+// メールを別ウィンドウで開く
+function openMessageWindow(msgMeta) {
+  const accId = msgAccountId(msgMeta);
+  const w = window.open(
+    `?standalone=msg&account=${encodeURIComponent(accId)}` +
+      `&mailbox=${encodeURIComponent(viewMailbox())}&uid=${msgMeta.uid}`,
+    '_blank',
+    'width=980,height=760'
+  );
+  if (!w) openMessageTab(msgMeta); // ポップアップがブロックされたらタブで開く
 }
 
 // Shift/Ctrl 選択用: 範囲選択の起点と、行の選択状態の反映
@@ -1141,7 +1189,8 @@ $('#mail-bulk-unread').onclick = () => {
 $('#mail-bulk-delete').onclick = async () => {
   const n = state.selectedMsgs.size;
   if (mailBulkBusy) return;
-  if (!confirm(`選択した ${n} 件のメールを削除しますか?`)) return;
+  if (!confirm(`選択した ${n} 件のメールを削除しますか?(通常はゴミ箱へ移動します)`)) return;
+  let mode = 'trash';
   const ok = await runMailBulk(`${n} 件を削除中…`, async () => {
     const mailbox = viewMailbox();
     await Promise.all(
@@ -1149,7 +1198,11 @@ $('#mail-bulk-delete').onclick = async () => {
         api('/api/messages/bulk-delete', {
           method: 'POST',
           body: JSON.stringify({ account: accId, mailbox, uids }),
-        }).catch((err) => toast(`⚠️ ${err.message}`))
+        })
+          .then((r) => {
+            if (r.mode === 'purge') mode = 'purge';
+          })
+          .catch((err) => toast(`⚠️ ${err.message}`))
       )
     );
     state.selectedMsgs.clear();
@@ -1157,7 +1210,7 @@ $('#mail-bulk-delete').onclick = async () => {
     await loadMessages();
     refreshBadges();
   });
-  if (ok) toast(`${n} 件削除しました`);
+  if (ok) toast(mode === 'trash' ? `${n} 件をゴミ箱に移動しました` : `${n} 件を完全に削除しました`);
 };
 
 // スクロールで過去のメールを追加読み込み(無限スクロール)
@@ -1227,6 +1280,7 @@ async function openMessage(msgMeta, rowEl) {
             } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}</div>
           </div>
           <div class="mail-actions">
+            <button id="popout-btn" title="別ウィンドウで開く">⧉</button>
             <button id="reply-btn">↩️ 返信</button>
             <button id="reply-all-btn">👥 全員に返信</button>
             <button id="forward-btn">↪️ 転送</button>
@@ -1256,6 +1310,7 @@ async function openMessage(msgMeta, rowEl) {
       };
     }
 
+    $('#popout-btn').onclick = () => openMessageWindow(msgMeta);
     $('#reply-btn').onclick = () => {
       openCompose(
         {
@@ -1332,14 +1387,14 @@ async function openMessage(msgMeta, rowEl) {
       toast('未読にしました(他のPCにも同期されます)');
     };
     $('#delete-btn').onclick = async () => {
-      if (!confirm('このメッセージを削除しますか?')) return;
-      await api(
+      if (!confirm('このメッセージを削除しますか?(通常はゴミ箱へ移動します)')) return;
+      const r = await api(
         `/api/messages/${msg.uid}?account=${encodeURIComponent(accId)}` +
           `&mailbox=${encodeURIComponent(mailbox)}`,
         { method: 'DELETE' }
       );
       clearPreview();
-      toast('削除しました');
+      toast(r.mode === 'trash' ? 'ゴミ箱に移動しました' : '完全に削除しました');
       loadMessages();
     };
   } catch (err) {
@@ -1527,12 +1582,56 @@ function openOutboxDialog() {
 // ---- 作成 ----
 
 let composeSignature = ''; // 現在本文に挿入されている署名
+let composeSent = false; // このダイアログで送信(または予約)が完了したか
+let composeInitial = ''; // 開いた時点の内容(閉じるときの下書き保存の判定用)
 
 function signatureOf(accountId) {
   return state.accounts.find((a) => a.id === accountId)?.signature || '';
 }
 
+// 作成画面の現在の内容(下書き保存・変更判定に使う)
+function composeSnapshot() {
+  return {
+    account: $('#compose-from').value,
+    to: $('#compose-to').value.trim(),
+    cc: $('#compose-cc').value.trim(),
+    bcc: $('#compose-bcc').value.trim(),
+    subject: $('#compose-subject').value.trim(),
+    text: $('#compose-text').value,
+    bccSelf: $('#compose-bcc-self').checked,
+  };
+}
+
+function composeChanged() {
+  const snap = composeSnapshot();
+  return JSON.stringify({ ...snap, account: '', bccSelf: false }) !== composeInitial;
+}
+
+// 新規作成・返信・転送はすべて「別ウィンドウ」で開く。
+// (このウィンドウ自体が作成/メッセージ用ウィンドウのときは、その場でダイアログを開く)
 function openCompose(prefill = {}, replyContext = null, opts = {}) {
+  // 表示中のアカウントを差出人として引き継ぐ(別ウィンドウでは選択状態が無いため)
+  if (!prefill.account && state.accountId) prefill = { ...prefill, account: state.accountId };
+  if (state.standalone) return openComposeDialog(prefill, replyContext, opts);
+  const key = `mailapp-handoff-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  try {
+    localStorage.setItem(key, JSON.stringify({ prefill, replyContext, opts }));
+  } catch {
+    return openComposeDialog(prefill, replyContext, opts);
+  }
+  const w = window.open(
+    `?standalone=compose&handoff=${encodeURIComponent(key)}`,
+    '_blank',
+    'width=880,height=780'
+  );
+  if (!w) {
+    // ポップアップがブロックされたらその場で開く
+    localStorage.removeItem(key);
+    openComposeDialog(prefill, replyContext, opts);
+  }
+}
+
+function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.replyContext = replyContext;
   state.composeDraftId = opts.draftId || null;
   state.forwardFrom = opts.forwardFrom || null;
@@ -1556,11 +1655,13 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   $('#compose-bcc').value = prefill.bcc || '';
   $('#compose-subject').value = prefill.subject || '';
 
-  // 差出人アカウントの署名を自動挿入(返信時は引用の前)
+  // 差出人アカウントの署名を自動挿入(返信時は引用の前)。下書きは保存時のまま復元
   const sig = signatureOf(select.value);
   composeSignature = sig;
   let text = prefill.text || '';
-  if (replyContext) {
+  if (opts.draftId) {
+    // 下書きの本文には署名も含まれているので手を加えない
+  } else if (replyContext) {
     text = `\n\n${sig ? sig + '\n\n' : ''}----- ${replyContext.label || '元のメッセージ'} -----\n${replyContext.text}`;
   } else if (sig) {
     text = `${text}\n\n${sig}`;
@@ -1588,8 +1689,47 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   $('#ai-compose-error').textContent = '';
   renderAiPanel();
   hideToSuggest();
+  composeSent = false;
+  composeInitial = JSON.stringify({ ...composeSnapshot(), account: '', bccSelf: false });
   $('#compose-dialog').showModal();
 }
+
+// 未送信の内容を下書きに保存(閉じたとき・ウィンドウを閉じたとき)
+async function saveComposeAsDraft() {
+  const draft = await api('/api/drafts', {
+    method: 'POST',
+    body: JSON.stringify({ id: state.composeDraftId || undefined, ...composeSnapshot() }),
+  });
+  state.composeDraftId = draft.id;
+  return draft;
+}
+
+// 作成ダイアログが閉じたとき: 送信していなければ自動で下書きに保存
+$('#compose-dialog').addEventListener('close', async () => {
+  if (!composeSent && composeChanged()) {
+    try {
+      await saveComposeAsDraft();
+      toast('下書きに保存しました');
+      refreshBadges();
+    } catch {}
+  }
+  if (state.standalone === 'compose') {
+    setTimeout(() => window.close(), composeSent ? 600 : 300); // トーストを見せてから閉じる
+  }
+});
+
+// 作成ウィンドウをそのまま閉じた場合も下書きに残す(sendBeaconで確実に送る)
+window.addEventListener('beforeunload', () => {
+  if (state.standalone !== 'compose') return;
+  if (composeSent || !$('#compose-dialog').open || !composeChanged()) return;
+  navigator.sendBeacon(
+    '/api/drafts',
+    new Blob(
+      [JSON.stringify({ id: state.composeDraftId || undefined, ...composeSnapshot() })],
+      { type: 'application/json' }
+    )
+  );
+});
 
 // ---- 宛先の補完(名前・アドレスの部分一致。To/CC/BCC共通) ----
 
@@ -1765,11 +1905,13 @@ $('#compose-form').onsubmit = async (e) => {
         method: 'POST',
         body: JSON.stringify({ ...payload, sendAt: when.toISOString() }),
       });
+      composeSent = true;
       $('#compose-dialog').close();
       toast(`${when.toLocaleString('ja-JP')} に送信を予約しました`);
       refreshBadges();
     } else {
       await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
+      composeSent = true;
       $('#compose-dialog').close();
       toast('送信しました');
     }
@@ -1784,23 +1926,12 @@ $('#compose-form').onsubmit = async (e) => {
   }
 };
 
-// 下書き保存
+// 下書き保存(手動)
 $('#compose-save-draft').onclick = async () => {
   try {
-    const draft = await api('/api/drafts', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: state.composeDraftId || undefined,
-        account: $('#compose-from').value,
-        to: $('#compose-to').value.trim(),
-        cc: $('#compose-cc').value.trim(),
-        bcc: $('#compose-bcc').value.trim(),
-        subject: $('#compose-subject').value.trim(),
-        text: $('#compose-text').value,
-        bccSelf: $('#compose-bcc-self').checked,
-      }),
-    });
-    state.composeDraftId = draft.id;
+    await saveComposeAsDraft();
+    // 閉じるときの自動保存が重複しないよう「変更なし」の状態にする
+    composeInitial = JSON.stringify({ ...composeSnapshot(), account: '', bccSelf: false });
     $('#compose-dialog').close();
     toast('下書きを保存しました');
     refreshBadges();
@@ -1830,10 +1961,8 @@ function openDraftsDialog() {
       openCompose(
         { account: d.account, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text },
         null,
-        { draftId: d.id }
+        { draftId: d.id } // draftId 付きは本文をそのまま復元(署名の自動挿入なし)
       );
-      // 下書きの本文をそのまま復元(署名の自動挿入を上書き)
-      $('#compose-text').value = d.text;
     };
     tr.querySelector('.draft-del').onclick = async () => {
       await api(`/api/drafts/${d.id}`, { method: 'DELETE' });
@@ -2925,6 +3054,9 @@ function showServerDown() {
 }
 
 async function init() {
+  const params = new URLSearchParams(location.search);
+  state.standalone = params.get('standalone'); // 'msg' | 'compose' | null
+  if (state.standalone) document.body.classList.add('standalone');
   loadUi();
   applyLayout();
   applyTheme();
@@ -2933,7 +3065,7 @@ async function init() {
   applyMailCols();
   initPasswordToggles();
   // PWA: サービスワーカー登録(https または localhost でのみ有効)
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && !state.standalone) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   // サーバーに到達できるか確認(PWA起動でサーバー未起動のケース)
@@ -2947,6 +3079,36 @@ async function init() {
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
   state.accounts = config.accounts;
+
+  // 別ウィンドウ(メール表示)モード
+  if (state.standalone === 'msg') {
+    $('#mail-view').hidden = true;
+    $('#abook-view').hidden = true;
+    $('#tab-view').hidden = false;
+    state.accountId = params.get('account');
+    await loadTabContent({
+      accId: params.get('account'),
+      mailbox: params.get('mailbox') || 'INBOX',
+      uid: params.get('uid'),
+    });
+    return;
+  }
+  // 別ウィンドウ(メール作成)モード
+  if (state.standalone === 'compose') {
+    $('#mail-view').hidden = true;
+    document.title = 'メッセージ作成 - シンプル同期メール';
+    let data = {};
+    const key = params.get('handoff');
+    if (key) {
+      try {
+        data = JSON.parse(localStorage.getItem(key)) || {};
+      } catch {}
+      localStorage.removeItem(key);
+    }
+    openComposeDialog(data.prefill || {}, data.replyContext || null, data.opts || {});
+    return;
+  }
+
   if (!config.configured) {
     renderFolderPane();
     // 初回: かんたん設定 or インポートを選んでもらう
@@ -2964,8 +3126,9 @@ async function init() {
 
 init();
 
-// 60秒ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
+// 3分ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
 setInterval(() => {
+  if (state.standalone) return; // 別ウィンドウでは自動更新しない
   if (document.querySelector('dialog[open]')) return;
   if (mailBulkBusy) return; // 一括操作中は自動更新で画面を上書きしない
   if (state.view === 'mail' && (state.accountId || state.unified)) loadMessages();
@@ -2974,4 +3137,4 @@ setInterval(() => {
   reloadAiConfig().then(() => {
     if (state.view === 'abook') renderContacts();
   });
-}, 60000);
+}, 180000);

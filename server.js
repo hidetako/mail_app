@@ -2018,15 +2018,10 @@ app.post('/api/messages/bulk-delete', async (req, res, next) => {
       return res.json({ ok: true, count: entries.length });
     }
     const uidSet = uids.map((u) => String(Number(u))).join(',');
-    await withImap(accountId, async (client) => {
-      const lock = await client.getMailboxLock(mailbox);
-      try {
-        await client.messageDelete(uidSet, { uid: true });
-      } finally {
-        lock.release();
-      }
-    });
-    res.json({ ok: true, count: uids.length });
+    const mode = await withImap(accountId, (client) =>
+      trashOrDelete(client, mailbox, uidSet)
+    );
+    res.json({ ok: true, count: uids.length, mode });
   } catch (err) {
     next(err);
   }
@@ -2153,7 +2148,38 @@ app.get('/api/unified', async (req, res, next) => {
   }
 });
 
-// メールの削除
+// ゴミ箱フォルダのパスを探す(接続ごとにキャッシュ)
+async function findTrashPath(client) {
+  if (client.__trashPath !== undefined) return client.__trashPath;
+  let trash = null;
+  try {
+    const boxes = await client.list();
+    trash =
+      boxes.find((b) => b.specialUse === '\\Trash')?.path ||
+      boxes.find((b) => /^(trash|deleted|ゴミ箱)$/i.test(b.name))?.path ||
+      null;
+  } catch {}
+  client.__trashPath = trash;
+  return trash;
+}
+
+// メールの削除: まずゴミ箱へ移動。ゴミ箱の中(またはゴミ箱が無いサーバー)では完全削除
+async function trashOrDelete(client, mailbox, uidSet) {
+  const trash = await findTrashPath(client);
+  const inTrash = trash && mailbox === trash;
+  const lock = await client.getMailboxLock(mailbox);
+  try {
+    if (trash && !inTrash) {
+      await client.messageMove(uidSet, trash, { uid: true });
+      return 'trash';
+    }
+    await client.messageDelete(uidSet, { uid: true });
+    return 'purge';
+  } finally {
+    lock.release();
+  }
+}
+
 app.delete('/api/messages/:uid', async (req, res, next) => {
   const mailbox = req.query.mailbox || 'INBOX';
   try {
@@ -2163,7 +2189,7 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
       const index = loadPop3Index(account.id);
       const entry = index[id];
       if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
-      // サーバー側からも削除(既に無ければローカルのみ削除)
+      // POP3 にはフォルダが無いため完全削除(既に無ければローカルのみ削除)
       await withPop3(account, async (client) => {
         const list = await client.uidl();
         const found = list.find((e) => e.uid === entry.uidl);
@@ -2172,18 +2198,13 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
       delete index[id];
       savePop3Index(account.id, index);
       fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
-      return res.json({ ok: true });
+      return res.json({ ok: true, mode: 'purge' });
     }
     const uid = String(Number(req.params.uid));
-    await withImap(req.query.account, async (client) => {
-      const lock = await client.getMailboxLock(mailbox);
-      try {
-        await client.messageDelete(uid, { uid: true });
-      } finally {
-        lock.release();
-      }
-    });
-    res.json({ ok: true });
+    const mode = await withImap(req.query.account, (client) =>
+      trashOrDelete(client, mailbox, uid)
+    );
+    res.json({ ok: true, mode });
   } catch (err) {
     next(err);
   }

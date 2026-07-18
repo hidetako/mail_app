@@ -382,6 +382,25 @@ async function imapCheck(fn) {
   page.on('dialog', (d) => d.accept()); // confirm() は常に OK
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  const context = page.context();
+
+  // 別ウィンドウ(作成・メッセージ表示)を開く操作を実行し、そのウィンドウを返す
+  async function popupFor(action) {
+    const [w] = await Promise.all([context.waitForEvent('page'), action()]);
+    w.on('dialog', (d) => d.accept());
+    w.on('pageerror', (e) => errors.push(e.message));
+    return w;
+  }
+  // 作成ウィンドウを開いてダイアログ表示まで待つ
+  async function composeWin(action) {
+    const w = await popupFor(action);
+    await w.waitForSelector('#compose-dialog[open]', { timeout: 15000 });
+    return w;
+  }
+  // 送信・閉じるなどでウィンドウ自体が閉じるまで待つ
+  async function closeWin(w, action) {
+    await Promise.all([w.waitForEvent('close'), action()]);
+  }
 
   try {
     console.log('== 1. 初回起動 → ようこそ画面 → かんたん設定の自動入力 ==');
@@ -485,16 +504,16 @@ async function imapCheck(fn) {
     const h1 = await frame.textContent('h1');
     assert(h1 === 'Digest', '「HTMLで表示」で sandbox iframe に描画される');
 
-    console.log('== 7. 返信 → SMTP 送信 → 送信済みへ保存 ==');
-    await page.click('#reply-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    const replyTo = await page.inputValue('#compose-to');
-    const replySubject = await page.inputValue('#compose-subject');
+    console.log('== 7. 返信(別ウィンドウ) → SMTP 送信 → 送信済みへ保存 ==');
+    const cw7 = await composeWin(() => page.click('#reply-btn'));
+    assert(true, '返信が別ウィンドウで開く');
+    const replyTo = await cw7.inputValue('#compose-to');
+    const replySubject = await cw7.inputValue('#compose-subject');
     assert(replyTo === 'newsletter@example.org', `返信の宛先が自動入力される (実際: ${replyTo})`);
     assert(replySubject.startsWith('Re:'), `件名に Re: が付く (実際: ${replySubject})`);
-    await page.fill('#compose-text', '返信本文です。\nよろしくお願いします。');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), { timeout: 10000 });
+    await cw7.fill('#compose-text', '返信本文です。\nよろしくお願いします。');
+    await closeWin(cw7, () => cw7.click('#compose-form button.primary'));
+    assert(true, '送信すると作成ウィンドウが自動で閉じる');
     await page.waitForTimeout(500);
     assert(smtpReceived.length === 1, 'SMTP サーバーがメールを受信する');
     assert(
@@ -544,23 +563,28 @@ async function imapCheck(fn) {
     await page.screenshot({ path: path.join(SHOT_DIR, '3-abook.png') });
 
     console.log('== 9. アドレス帳からメール作成(補完) ==');
-    await page.click('#contact-items tr >> nth=0 >> button[title="メールを作成"]');
-    await page.waitForSelector('#compose-dialog[open]');
-    const composeTo = await page.inputValue('#compose-to');
+    const cw9 = await composeWin(() =>
+      page.click('#contact-items tr >> nth=0 >> button[title="メールを作成"]')
+    );
+    const composeTo = await cw9.inputValue('#compose-to');
     assert(composeTo.includes('@'), `連絡先の ✉️ から宛先が入る (実際: ${composeTo})`);
     // 名前・アドレスの一部から補完
-    await page.fill('#compose-to', '');
-    await page.type('#compose-to', 'bob');
-    await page.waitForSelector('#to-suggest .ac-item', { timeout: 5000 });
-    const acText = await page.textContent('#to-suggest .ac-item');
+    await cw9.fill('#compose-to', '');
+    await cw9.type('#compose-to', 'bob');
+    await cw9.waitForSelector('#to-suggest .ac-item', { timeout: 5000 });
+    const acText = await cw9.textContent('#to-suggest .ac-item');
     assert(acText.includes('Bob Smith'), `部分一致で候補が出る (実際: ${acText.trim()})`);
-    await page.dispatchEvent('#to-suggest .ac-item', 'mousedown');
-    const pickedTo = await page.inputValue('#compose-to');
+    await cw9.dispatchEvent('#to-suggest .ac-item', 'mousedown');
+    const pickedTo = await cw9.inputValue('#compose-to');
     assert(
       pickedTo.includes('bob@example.com'),
       `候補を選ぶと宛先に入る (実際: ${pickedTo})`
     );
-    await page.click('#compose-dialog .cancel');
+    await closeWin(cw9, () => cw9.click('#compose-dialog .cancel'));
+    // 閉じたときの自動下書きはこの後のテストに影響しないよう消しておく
+    for (const d of await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) => r.json())) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
 
     console.log('== 10. 未読に戻す / 削除 ==');
     await page.click('.tab[data-view="mail"]');
@@ -630,23 +654,22 @@ async function imapCheck(fn) {
     // 返信 → パターン選択 → 生成
     await page.click('#list-items tr:has-text("ご確認お願いします")');
     await page.waitForSelector('#reply-btn');
-    await page.click('#reply-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    const chips = await page.$$('#ai-patterns .chip');
+    const cw11 = await composeWin(() => page.click('#reply-btn'));
+    const chips = await cw11.$$('#ai-patterns .chip');
     assert(chips.length === 3, `パターンチップが 3 件表示される (実際: ${chips.length})`);
-    const chipLabels = await page.$$eval('#ai-patterns .chip', (els) => els.map((e) => e.textContent));
+    const chipLabels = await cw11.$$eval('#ai-patterns .chip', (els) => els.map((e) => e.textContent));
     assert(chipLabels.includes('取引先用'), `編集したラベル名がチップに反映される (実際: ${chipLabels.join(', ')})`);
-    const genEnabled = await page.$eval('#ai-generate-btn', (b) => !b.disabled);
+    const genEnabled = await cw11.$eval('#ai-generate-btn', (b) => !b.disabled);
     assert(genEnabled, 'APIキー設定後は生成ボタンが有効');
 
-    await page.click('#ai-patterns .chip:has-text("取引先用")');
-    await page.fill('#ai-instructions', '来週の水曜に伺うと伝えてください');
-    await page.click('#ai-generate-btn');
-    await page.waitForFunction(
+    await cw11.click('#ai-patterns .chip:has-text("取引先用")');
+    await cw11.fill('#ai-instructions', '来週の水曜に伺うと伝えてください');
+    await cw11.click('#ai-generate-btn');
+    await cw11.waitForFunction(
       () => document.querySelector('#compose-text').value.includes('お世話になっております'),
       { timeout: 10000 }
     );
-    const bodyText = await page.inputValue('#compose-text');
+    const bodyText = await cw11.inputValue('#compose-text');
     assert(bodyText.includes(AI_DRAFT.slice(0, 20)), '生成された下書きが本文に入る');
     assert(bodyText.includes('----- 元のメッセージ -----'), '元メッセージの引用が下書きの後に残る');
 
@@ -669,11 +692,11 @@ async function imapCheck(fn) {
     );
 
     // パターンを切り替えて再生成
-    await page.click('#ai-patterns .chip:has-text("院内用")');
-    await page.fill('#ai-instructions', '');
-    await page.click('#ai-generate-btn');
+    await cw11.click('#ai-patterns .chip:has-text("院内用")');
+    await cw11.fill('#ai-instructions', '');
+    await cw11.click('#ai-generate-btn');
     // 生成完了(ボタンが元の表示に戻る)を待つ
-    await page.waitForFunction(
+    await cw11.waitForFunction(
       () => document.querySelector('#ai-generate-btn').textContent.includes('下書きを生成'),
       { timeout: 10000 }
     );
@@ -682,8 +705,12 @@ async function imapCheck(fn) {
       String(claudeRequests[1].body.system).includes('お疲れ様です'),
       '院内用パターンに切り替わった指示が使われる'
     );
-    await page.screenshot({ path: path.join(SHOT_DIR, '4-ai-compose.png') });
-    await page.click('#compose-dialog .cancel');
+    await cw11.screenshot({ path: path.join(SHOT_DIR, '4-ai-compose.png') });
+    await closeWin(cw11, () => cw11.click('#compose-dialog .cancel'));
+    // AI生成で本文が変わっているため下書きが自動保存される → 後続テストのため消す
+    for (const d of await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) => r.json())) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
 
     console.log('== 12. アドレス帳の整理(編集・グループ・一括操作) ==');
     await page.click('.tab[data-view="abook"]');
@@ -750,14 +777,15 @@ async function imapCheck(fn) {
 
     // グループ全員にメール作成
     await page.hover('#abook-side .box:has-text("院内")');
-    await page.click('#abook-side .box:has-text("院内") .group-mail');
-    await page.waitForSelector('#compose-dialog[open]');
-    const groupTo = await page.inputValue('#compose-to');
+    const cw12 = await composeWin(() =>
+      page.click('#abook-side .box:has-text("院内") .group-mail')
+    );
+    const groupTo = await cw12.inputValue('#compose-to');
     assert(
       groupTo.split(',').length === 3,
       `グループ全員が宛先に入る (実際: ${groupTo})`
     );
-    await page.click('#compose-dialog .cancel');
+    await closeWin(cw12, () => cw12.click('#compose-dialog .cancel'));
     await page.click('.tab[data-view="abook"]');
 
     // グループから外す(個別タブで全連絡先から選ぶ)
@@ -802,29 +830,27 @@ async function imapCheck(fn) {
 
     // 新規作成: 本文に署名が入る
     await page.click('.tab[data-view="mail"]');
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    let composeBody = await page.inputValue('#compose-text');
+    const cw13a = await composeWin(() => page.click('#compose-btn'));
+    let composeBody = await cw13a.inputValue('#compose-text');
     assert(composeBody.includes('〇〇病院 放射線科'), '新規作成で署名が自動挿入される');
-    await page.click('#compose-dialog .cancel');
+    await closeWin(cw13a, () => cw13a.click('#compose-dialog .cancel'));
 
     // 返信: 署名が引用の前に入る
     await page.click('#list-items tr:has-text("ご確認お願いします")');
     await page.waitForSelector('#reply-btn');
-    await page.click('#reply-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    composeBody = await page.inputValue('#compose-text');
+    const cw13b = await composeWin(() => page.click('#reply-btn'));
+    composeBody = await cw13b.inputValue('#compose-text');
     const sigPos = composeBody.indexOf('〇〇病院');
     const quotePos = composeBody.indexOf('----- 元のメッセージ -----');
     assert(sigPos !== -1 && quotePos !== -1 && sigPos < quotePos, '返信では署名が引用の前に入る');
 
     // AI生成: 下書き → 署名 → 引用 の順になる
-    await page.click('#ai-generate-btn');
-    await page.waitForFunction(
+    await cw13b.click('#ai-generate-btn');
+    await cw13b.waitForFunction(
       () => document.querySelector('#compose-text').value.includes('お世話になっております'),
       { timeout: 10000 }
     );
-    composeBody = await page.inputValue('#compose-text');
+    composeBody = await cw13b.inputValue('#compose-text');
     const draftPos = composeBody.indexOf('ご連絡いただいた件');
     const sigPos2 = composeBody.indexOf('〇〇病院');
     const quotePos2 = composeBody.indexOf('----- 元のメッセージ -----');
@@ -832,8 +858,11 @@ async function imapCheck(fn) {
       draftPos !== -1 && draftPos < sigPos2 && sigPos2 < quotePos2,
       'AI生成でも 下書き→署名→引用 の順になる'
     );
-    await page.screenshot({ path: path.join(SHOT_DIR, '5-signature.png') });
-    await page.click('#compose-dialog .cancel');
+    await cw13b.screenshot({ path: path.join(SHOT_DIR, '5-signature.png') });
+    await closeWin(cw13b, () => cw13b.click('#compose-dialog .cancel'));
+    for (const d of await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) => r.json())) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
 
     console.log('== 14. 設定の自動同期(2台目のPCとの共有) ==');
     const httpJson = async (port, p, opts = {}) => {
@@ -1049,17 +1078,13 @@ async function imapCheck(fn) {
 
     // 自分にBCC(デフォルトON)
     const sentBefore = smtpReceived.length;
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    const bccChecked = await page.$eval('#compose-bcc-self', (el) => el.checked);
+    const cw16 = await composeWin(() => page.click('#compose-btn'));
+    const bccChecked = await cw16.$eval('#compose-bcc-self', (el) => el.checked);
     assert(bccChecked, '「自分にBCC」がデフォルトでONになっている');
-    await page.fill('#compose-to', 'bob@example.com');
-    await page.fill('#compose-subject', 'BCC test');
-    await page.fill('#compose-text', 'BCC本文テスト');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    await cw16.fill('#compose-to', 'bob@example.com');
+    await cw16.fill('#compose-subject', 'BCC test');
+    await cw16.fill('#compose-text', 'BCC本文テスト');
+    await closeWin(cw16, () => cw16.click('#compose-form button.primary'));
     await page.waitForTimeout(500);
     const lastSent = smtpReceived[smtpReceived.length - 1];
     assert(smtpReceived.length === sentBefore + 1, 'メールが送信される');
@@ -1147,22 +1172,18 @@ async function imapCheck(fn) {
     assert(badgeText === '1', `アカウントに未読件数バッジが出る (実際: ${badgeText})`);
 
     // 添付ファイル送信
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    await page.fill('#compose-to', 'bob@example.com');
-    await page.fill('#compose-subject', '添付テスト');
-    await page.fill('#compose-text', '添付を送ります');
-    await page.setInputFiles('#compose-files', {
+    const cw17a = await composeWin(() => page.click('#compose-btn'));
+    await cw17a.fill('#compose-to', 'bob@example.com');
+    await cw17a.fill('#compose-subject', '添付テスト');
+    await cw17a.fill('#compose-text', '添付を送ります');
+    await cw17a.setInputFiles('#compose-files', {
       name: 'test-attachment.txt',
       mimeType: 'text/plain',
       buffer: Buffer.from('attachment content here'),
     });
-    const chipText = await page.textContent('#compose-file-list');
+    const chipText = await cw17a.textContent('#compose-file-list');
     assert(chipText.includes('test-attachment.txt'), '選択した添付ファイルが表示される');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    await closeWin(cw17a, () => cw17a.click('#compose-form button.primary'));
     await page.waitForTimeout(500);
     const attParsed = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
     assert(
@@ -1293,20 +1314,17 @@ async function imapCheck(fn) {
     assert(!singleZipBtn, '添付1件のときは一括ボタンを出さない');
 
     // 予約送信: 未来の予約 → 一覧に出る → キャンセル
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    await page.fill('#compose-to', 'future@example.com');
-    await page.fill('#compose-text', '予約送信テスト');
+    const cw17b = await composeWin(() => page.click('#compose-btn'));
+    await cw17b.fill('#compose-to', 'future@example.com');
+    await cw17b.fill('#compose-text', '予約送信テスト');
     const future = new Date(Date.now() + 3 * 60000);
     const pad = (n) => String(n).padStart(2, '0');
-    await page.fill(
+    await cw17b.fill(
       '#compose-sendat',
       `${future.getFullYear()}-${pad(future.getMonth() + 1)}-${pad(future.getDate())}T${pad(future.getHours())}:${pad(future.getMinutes())}`
     );
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    await closeWin(cw17b, () => cw17b.click('#compose-form button.primary'));
+    await page.evaluate(() => refreshBadges());
     await page.waitForSelector('#folder-pane .outbox-row', { timeout: 10000 });
     assert(true, '予約するとフォルダペインに「送信予約」が表示される');
     await page.click('#folder-pane .outbox-row');
@@ -1363,20 +1381,24 @@ async function imapCheck(fn) {
     const hasPhoto = await page.$('#preview-pane .avatar-img');
     assert(Boolean(hasPhoto), '写真のある差出人はアイコンが写真になる');
 
-    // ダブルクリックでメールを別タブに開く
-    await page.dblclick('#list-items tr:has-text("PDF report")');
-    await page.waitForSelector('#msg-tabs .msg-tab.active', { timeout: 5000 });
-    const tabView = await page.evaluate(() => document.body.dataset.view);
-    assert(tabView === 'msgtab', 'ダブルクリックでメールが別タブに開く');
-    await page.waitForSelector('#tab-content .mail-header', { timeout: 10000 });
-    const tabContent = await page.textContent('#tab-content');
-    assert(tabContent.includes('PDF report'), 'タブにメールの内容が表示される');
-    await page.click('.tab[data-view="mail"]'); // 一覧に戻ってもタブは残る
-    const tabStill = await page.$('#msg-tabs .msg-tab');
-    assert(Boolean(tabStill), '一覧に戻ってもタブは開いたまま残る');
-    await page.click('#msg-tabs .msg-tab .tab-close');
-    const tabGone = await page.$('#msg-tabs .msg-tab');
-    assert(!tabGone, '× でタブを閉じられる');
+    // ダブルクリックでメールを別ウィンドウに開く
+    const msgWin = await popupFor(() =>
+      page.dblclick('#list-items tr:has-text("PDF report")')
+    );
+    await msgWin.waitForSelector('#tab-content .mail-header', { timeout: 15000 });
+    const tabContent = await msgWin.textContent('#tab-content');
+    assert(tabContent.includes('PDF report'), 'ダブルクリックでメールが別ウィンドウに開く');
+    const winTitle = await msgWin.title();
+    assert(winTitle.includes('PDF report'), `ウィンドウのタイトルが件名になる (実際: ${winTitle})`);
+    const chromeHidden = await msgWin.$eval('#toolbar', (el) => getComputedStyle(el).display === 'none');
+    assert(chromeHidden, '別ウィンドウではツールバー等が隠れてメール表示に専念する');
+    // 別ウィンドウからの返信 → 同じウィンドウ内で作成ダイアログが開く
+    await msgWin.click('#tab-content .tab-reply-btn');
+    await msgWin.waitForSelector('#compose-dialog[open]', { timeout: 10000 });
+    const msgWinReplyTo = await msgWin.inputValue('#compose-to');
+    assert(msgWinReplyTo.includes('@'), `別ウィンドウから返信できる (宛先: ${msgWinReplyTo})`);
+    await msgWin.click('#compose-dialog .cancel');
+    await msgWin.close();
     await page.screenshot({ path: path.join(SHOT_DIR, '7-final.png') });
 
     console.log('== 18. 要返信ビュー・スレッド・テーマ・PWA・ログイン・グループ編集 ==');
@@ -1594,16 +1616,12 @@ async function imapCheck(fn) {
 
     // CC付き送信: エンベロープにCC宛先が含まれ、ヘッダーにも出る
     const ccPre = smtpReceived.length;
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    await page.fill('#compose-to', 'bob@example.com');
-    await page.fill('#compose-cc', 'hanako@example.jp');
-    await page.fill('#compose-subject', 'CC test');
-    await page.fill('#compose-text', 'CCのテストです');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    const cw20a = await composeWin(() => page.click('#compose-btn'));
+    await cw20a.fill('#compose-to', 'bob@example.com');
+    await cw20a.fill('#compose-cc', 'hanako@example.jp');
+    await cw20a.fill('#compose-subject', 'CC test');
+    await cw20a.fill('#compose-text', 'CCのテストです');
+    await closeWin(cw20a, () => cw20a.click('#compose-form button.primary'));
     await page.waitForTimeout(500);
     assert(smtpReceived.length === ccPre + 1, 'CC付きメールが送信される');
     const ccMail = smtpReceived[smtpReceived.length - 1];
@@ -1634,10 +1652,9 @@ async function imapCheck(fn) {
     const metaText = await page.textContent('#preview-pane .meta');
     assert(metaText.includes('CC:') && metaText.includes('watcher@example.co.jp'),
       'プレビューにCCが表示される');
-    await page.click('#reply-all-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    const raTo = await page.inputValue('#compose-to');
-    const raCc = await page.inputValue('#compose-cc');
+    const cw20b = await composeWin(() => page.click('#reply-all-btn'));
+    const raTo = await cw20b.inputValue('#compose-to');
+    const raCc = await cw20b.inputValue('#compose-cc');
     assert(raTo === 'leader@example.co.jp', `全員に返信: 宛先は元の差出人 (実際: ${raTo})`);
     assert(
       raCc.includes('member@example.co.jp') &&
@@ -1645,7 +1662,7 @@ async function imapCheck(fn) {
         !raCc.includes('testuser@example.com'),
       `全員に返信: CCに自分以外の全員が入る (実際: ${raCc})`
     );
-    await page.click('#compose-dialog .cancel');
+    await closeWin(cw20b, () => cw20b.click('#compose-dialog .cancel'));
 
     // 転送: 元メールの添付ファイルごと転送される
     await imapCheck(async (client) => {
@@ -1675,21 +1692,17 @@ async function imapCheck(fn) {
     await page.waitForSelector('#list-items tr:has-text("Forward source")', { timeout: 10000 });
     await page.click('#list-items tr:has-text("Forward source")');
     await page.waitForSelector('#forward-btn', { timeout: 10000 });
-    await page.click('#forward-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    const fwdSubject = await page.inputValue('#compose-subject');
+    const cw20c = await composeWin(() => page.click('#forward-btn'));
+    const fwdSubject = await cw20c.inputValue('#compose-subject');
     assert(fwdSubject === 'Fwd: Forward source', `転送: 件名にFwd:が付く (実際: ${fwdSubject})`);
-    const fwdBody = await page.inputValue('#compose-text');
+    const fwdBody = await cw20c.inputValue('#compose-text');
     assert(
       fwdBody.includes('転送元メッセージ') && fwdBody.includes('Please forward this.'),
       '転送: 本文に元メッセージが引用される'
     );
     const fwdPre = smtpReceived.length;
-    await page.fill('#compose-to', 'fwd-dest@example.com');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 15000,
-    });
+    await cw20c.fill('#compose-to', 'fwd-dest@example.com');
+    await closeWin(cw20c, () => cw20c.click('#compose-form button.primary'));
     await page.waitForTimeout(800);
     assert(smtpReceived.length === fwdPre + 1, '転送メールが送信される');
     const fwdParsed = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
@@ -1700,18 +1713,16 @@ async function imapCheck(fn) {
       '転送: 元メールの添付ファイルが一緒に送られる'
     );
 
-    // 下書き: 保存 → フォルダペインに出る → 開いて復元 → 送信すると消える
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    await page.fill('#compose-to', 'draft-dest@example.com');
-    await page.fill('#compose-subject', '書きかけのメール');
-    await page.fill('#compose-text', 'ここまで書いた。続きは後で。');
-    await page.click('#compose-save-draft');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    // 下書き: ウィンドウを閉じるだけで自動保存 → 開いて復元 → 送信すると消える
+    const cw20d = await composeWin(() => page.click('#compose-btn'));
+    await cw20d.fill('#compose-to', 'draft-dest@example.com');
+    await cw20d.fill('#compose-subject', '書きかけのメール');
+    await cw20d.fill('#compose-text', 'ここまで書いた。続きは後で。');
+    // 「閉じる」ボタンで閉じる = 送信していないので自動で下書きに保存される
+    await closeWin(cw20d, () => cw20d.click('#compose-dialog .cancel'));
+    await page.evaluate(() => refreshBadges());
     await page.waitForSelector('#folder-pane .drafts-row', { timeout: 10000 });
-    assert(true, '下書き保存でフォルダペインに「下書き」が表示される');
+    assert(true, '送信せずに閉じると自動で下書きに保存され、フォルダペインに「下書き」が出る');
     await page.click('#folder-pane .drafts-row');
     await page.waitForSelector('#drafts-dialog[open]');
     const draftRow = await page.textContent('#drafts-items');
@@ -1719,19 +1730,15 @@ async function imapCheck(fn) {
       draftRow.includes('draft-dest@example.com') && draftRow.includes('書きかけのメール'),
       '下書き一覧に宛先と件名が表示される'
     );
-    await page.click('#drafts-items .draft-open');
-    await page.waitForSelector('#compose-dialog[open]');
-    const draftTo = await page.inputValue('#compose-to');
-    const draftBody = await page.inputValue('#compose-text');
+    const cw20e = await composeWin(() => page.click('#drafts-items .draft-open'));
+    const draftTo = await cw20e.inputValue('#compose-to');
+    const draftBody = await cw20e.inputValue('#compose-text');
     assert(
       draftTo === 'draft-dest@example.com' && draftBody === 'ここまで書いた。続きは後で。',
       '下書きを開くと書きかけの内容が復元される'
     );
-    await page.fill('#compose-text', 'ここまで書いた。続きは後で。\n\n続きを書いて完成。');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    await cw20e.fill('#compose-text', 'ここまで書いた。続きは後で。\n\n続きを書いて完成。');
+    await closeWin(cw20e, () => cw20e.click('#compose-form button.primary'));
     await page.waitForTimeout(500);
     const draftsAfterSend = await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) =>
       r.json()
@@ -2213,14 +2220,13 @@ async function imapCheck(fn) {
     assert(midChecked, '範囲内の行にチェックが入る');
 
     // 宛先の補完候補にグループが出て、選ぶと全員に展開される
-    await page.click('#compose-btn');
-    await page.waitForSelector('#compose-dialog[open]');
-    await page.type('#compose-to', '院内');
-    await page.waitForSelector('#to-suggest .ac-item:has-text("グループ全員")', {
+    const cw26 = await composeWin(() => page.click('#compose-btn'));
+    await cw26.type('#compose-to', '院内');
+    await cw26.waitForSelector('#to-suggest .ac-item:has-text("グループ全員")', {
       timeout: 5000,
     });
-    await page.click('#to-suggest .ac-item:has-text("グループ全員")');
-    const groupToVal = await page.inputValue('#compose-to');
+    await cw26.click('#to-suggest .ac-item:has-text("グループ全員")');
+    const groupToVal = await cw26.inputValue('#compose-to');
     assert(
       (groupToVal.match(/@/g) || []).length === 2,
       `補完でグループを選ぶと全員に展開される (実際: ${groupToVal})`
@@ -2228,13 +2234,10 @@ async function imapCheck(fn) {
 
     // グループ名を直接書いて送信してもメンバーに展開される
     const grpPre = smtpReceived.length;
-    await page.fill('#compose-to', '外部');
-    await page.fill('#compose-subject', 'グループ宛テスト');
-    await page.fill('#compose-text', 'グループ名を直接指定');
-    await page.click('#compose-form button.primary');
-    await page.waitForFunction(() => !document.querySelector('#compose-dialog[open]'), {
-      timeout: 10000,
-    });
+    await cw26.fill('#compose-to', '外部');
+    await cw26.fill('#compose-subject', 'グループ宛テスト');
+    await cw26.fill('#compose-text', 'グループ名を直接指定');
+    await closeWin(cw26, () => cw26.click('#compose-form button.primary'));
     await page.waitForTimeout(500);
     assert(smtpReceived.length === grpPre + 1, 'グループ名だけの宛先でも送信できる');
     assert(
