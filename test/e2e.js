@@ -2300,6 +2300,38 @@ async function imapCheck(fn) {
       { timeout: 10000 }
     );
 
+    console.log('== 28. プレビューのヘッダーが狭いペインでも崩れない ==');
+    // 縦3列(狭いプレビュー)でメールを開き、差出人名が潰れず・ボタンがはみ出さないこと
+    const layoutNow = await page.evaluate(() => document.body.dataset.layout);
+    if (layoutNow !== 'threecol') await page.click('#layout-btn');
+    await page.click('#list-items tr[data-uid] >> nth=0');
+    await page.waitForSelector('#preview-pane .mail-actions', { timeout: 10000 });
+    const headerMetrics = await page.evaluate(() => {
+      const pane = document.querySelector('#preview-pane');
+      const meta = document.querySelector('#preview-pane .meta');
+      const name = document.querySelector('#preview-pane .from-name');
+      return {
+        paneW: pane.clientWidth,
+        scrollW: pane.scrollWidth,
+        metaW: meta.getBoundingClientRect().width,
+        nameH: name.getBoundingClientRect().height,
+      };
+    });
+    assert(
+      headerMetrics.metaW >= 150,
+      `差出人・宛先の欄が潰れない (幅: ${Math.round(headerMetrics.metaW)}px)`
+    );
+    assert(
+      headerMetrics.nameH < 45,
+      `差出人名が縦書きにならない (高さ: ${Math.round(headerMetrics.nameH)}px)`
+    );
+    assert(
+      headerMetrics.scrollW <= headerMetrics.paneW + 2,
+      `操作ボタンが折り返され横にはみ出さない (${headerMetrics.scrollW} <= ${headerMetrics.paneW})`
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, '9-mail-header-narrow.png') });
+    if (layoutNow !== 'threecol') await page.click('#layout-btn'); // 元に戻す
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

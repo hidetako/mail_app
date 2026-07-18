@@ -549,6 +549,7 @@ td .dim { color: var(--text-dim); }
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap; /* ペインが狭いときは操作ボタンを下の行に回す(差出人名を潰さない) */
 }
 .mail-header .avatar {
   width: 34px;
@@ -562,10 +563,27 @@ td .dim { color: var(--text-dim); }
   font-weight: bold;
   flex-shrink: 0;
 }
-.mail-header .meta { font-size: 12px; color: var(--text-dim); line-height: 1.6; min-width: 0; }
+.mail-header .meta {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.6;
+  min-width: 0;
+  flex: 1 1 220px; /* 差出人・宛先には最低限の幅を確保する */
+}
 .mail-header .meta .from-name { font-size: 13px; color: var(--text); font-weight: 600; }
-.mail-header .mail-actions { margin-left: auto; display: flex; gap: 4px; flex-shrink: 0; }
-.mail-header .mail-actions button { border: 1px solid var(--border); background: #fff; }
+.mail-header .mail-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap; /* ボタンが多くても横にはみ出さず折り返す */
+  justify-content: flex-end;
+}
+.mail-header .mail-actions button {
+  border: 1px solid var(--border);
+  background: #fff;
+  white-space: nowrap;
+}
+#add-contact-btn { white-space: nowrap; }
 .mail-header .mail-actions button:hover { background: var(--hover); }
 .mail-body {
   padding: 16px 18px;
