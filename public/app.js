@@ -1032,6 +1032,41 @@ function openMessageWindow(msgMeta) {
   if (!w) openMessageTab(msgMeta); // ポップアップがブロックされたらタブで開く
 }
 
+// ---- キーボードでメールを移動(↓=次のメール、↑=前のメール) ----
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  if (state.standalone || state.view !== 'mail') return;
+  if (document.querySelector('dialog[open]')) return;
+  const t = e.target;
+  if (
+    t &&
+    (t.tagName === 'INPUT' ||
+      t.tagName === 'TEXTAREA' ||
+      t.tagName === 'SELECT' ||
+      t.isContentEditable)
+  ) {
+    return; // 検索欄などの入力中はカーソルキーを奪わない
+  }
+  const rows = [...document.querySelectorAll('#list-items tr[data-uid]')].filter(
+    (r) => !r.hidden
+  );
+  if (!rows.length) return;
+  e.preventDefault();
+  const cur = rows.findIndex((r) => r.classList.contains('selected'));
+  const next =
+    cur === -1
+      ? e.key === 'ArrowDown'
+        ? 0
+        : rows.length - 1
+      : Math.min(rows.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)));
+  if (next === cur) return;
+  const tr = rows[next];
+  tr.scrollIntoView({ block: 'nearest' });
+  selAnchorKey = tr.dataset.key; // Shift+クリックの範囲選択の起点も追従させる
+  openMessage(tr._msg, tr);
+});
+
 // Shift/Ctrl 選択用: 範囲選択の起点と、行の選択状態の反映
 let selAnchorKey = null;
 

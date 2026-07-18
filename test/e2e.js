@@ -2487,6 +2487,53 @@ async function imapCheck(fn) {
       `ログイン(アカウント登録)直後にアドレス帳が自動で降りてくる (実際: ${contactsAfter.length} 件)`
     );
 
+    console.log('== 31. ↑↓キーで前後のメールをプレビュー ==');
+    await page.click('.tab[data-view="mail"]');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const rowSubjects = await page.$$eval('#list-items tr[data-uid]', (els) =>
+      els.map((el) => el.children[4].textContent.trim())
+    );
+    await page.click('#list-items tr[data-uid] >> nth=0');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(
+      (subj) => {
+        const h = document.querySelector('#preview-pane .mail-header h2');
+        const sel = document.querySelectorAll('#list-items tr[data-uid]')[1];
+        return h && sel?.classList.contains('selected') && subj.includes(h.textContent.trim());
+      },
+      rowSubjects[1],
+      { timeout: 10000 }
+    );
+    assert(true, '↓キーで次のメールが選択されプレビューされる');
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelectorAll('#list-items tr[data-uid]')[2]
+          ?.classList.contains('selected'),
+      { timeout: 10000 }
+    );
+    await page.keyboard.press('ArrowUp');
+    await page.waitForFunction(
+      (subj) => {
+        const h = document.querySelector('#preview-pane .mail-header h2');
+        const sel = document.querySelectorAll('#list-items tr[data-uid]')[1];
+        return h && sel?.classList.contains('selected') && subj.includes(h.textContent.trim());
+      },
+      rowSubjects[1],
+      { timeout: 10000 }
+    );
+    assert(true, '↑キーで前のメールに戻れる');
+    // 検索欄の入力中はカーソルキーを奪わない
+    await page.click('#mail-search');
+    await page.keyboard.press('ArrowDown');
+    await page.waitForTimeout(300);
+    const stillSecond = await page.$$eval('#list-items tr[data-uid]', (els) =>
+      els.findIndex((el) => el.classList.contains('selected'))
+    );
+    assert(stillSecond === 1, '検索欄にフォーカス中は↓キーで選択が動かない');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
