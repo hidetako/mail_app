@@ -2332,6 +2332,83 @@ async function imapCheck(fn) {
     await page.screenshot({ path: path.join(SHOT_DIR, '9-mail-header-narrow.png') });
     if (layoutNow !== 'threecol') await page.click('#layout-btn'); // 元に戻す
 
+    console.log('== 29. 本文内のリンクを開ける ==');
+    const linkUrl = `http://localhost:${APP_PORT}/manifest.json`;
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: linky@example.com',
+        'To: testuser@example.com',
+        'Subject: Link test text',
+        `Date: ${new Date().toUTCString()}`,
+        'Content-Type: text/plain; charset=utf-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from(
+          `資料はこちら: ${linkUrl} をご覧ください。\n連絡先: partner@example.co.jp まで。`,
+          'utf8'
+        ).toString('base64'),
+      ].join('\r\n');
+      await client.append('INBOX', raw, ['\\Seen']);
+      const htmlRaw = [
+        'From: linky2@example.com',
+        'To: testuser@example.com',
+        'Subject: Link test html',
+        `Date: ${new Date().toUTCString()}`,
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        `<html><body><p>詳細は <a href="${linkUrl}">こちらのページ</a> へ。</p></body></html>`,
+      ].join('\r\n');
+      await client.append('INBOX', htmlRaw, ['\\Seen']);
+    });
+    await page.click('#refresh-btn');
+
+    // テキストメール: URL がリンクになり、新しいタブで開く
+    await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Link test text")');
+    await page.waitForSelector('#preview-pane .mail-body a', { timeout: 10000 });
+    const textLinks = await page.$$eval('#preview-pane .mail-body a', (els) =>
+      els.map((a) => a.textContent)
+    );
+    assert(
+      textLinks.some((t) => t.includes('manifest.json')) &&
+        textLinks.some((t) => t.includes('partner@example.co.jp')),
+      `テキスト本文の URL・メールアドレスがリンクになる (実際: ${textLinks.length} 個)`
+    );
+    const urlTab = await popupFor(() =>
+      page.click(`#preview-pane .mail-body a:has-text("manifest.json")`)
+    );
+    await urlTab.waitForLoadState('domcontentloaded');
+    assert(urlTab.url().includes('manifest.json'), 'URLリンクをクリックすると新しいタブで開く');
+    await urlTab.close();
+
+    // メールアドレスのリンク → このアプリの作成ウィンドウが開く
+    const mailtoWin = await composeWin(() =>
+      page.click('#preview-pane .mail-body a:has-text("partner@example.co.jp")')
+    );
+    const mailtoTo = await mailtoWin.inputValue('#compose-to');
+    assert(
+      mailtoTo === 'partner@example.co.jp',
+      `メールアドレスをクリックすると作成画面が開く (宛先: ${mailtoTo})`
+    );
+    await closeWin(mailtoWin, () => mailtoWin.click('#compose-dialog .cancel'));
+
+    // HTMLメール: サンドボックス内のリンクも新しいタブで開く
+    await page.click('#list-items tr:has-text("Link test html")');
+    const htmlShowBtn = await page
+      .waitForSelector('#preview-pane .show-html-btn', { timeout: 5000 })
+      .catch(() => null);
+    if (htmlShowBtn) await htmlShowBtn.click();
+    await page.waitForSelector('#preview-pane iframe', { timeout: 10000 });
+    const linkFrame = await (await page.$('#preview-pane iframe')).contentFrame();
+    await linkFrame.waitForSelector('a', { timeout: 5000 });
+    const htmlTab = await popupFor(() => linkFrame.click('a'));
+    await htmlTab.waitForLoadState('domcontentloaded');
+    assert(
+      htmlTab.url().includes('manifest.json'),
+      'HTMLメール内のリンクも新しいタブで開く(サンドボックスは維持)'
+    );
+    await htmlTab.close();
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

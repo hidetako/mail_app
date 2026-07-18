@@ -770,6 +770,53 @@ function senderAvatarHtml(fromText) {
   return `<span class="avatar">${escapeHtml(initial)}</span>`;
 }
 
+// ---- 本文内リンク ----
+
+// URL とメールアドレスにマッチ(split の捕捉グループとして使う)
+const LINK_RE = /(https?:\/\/[^\s<>"']+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})/g;
+
+// リンクを開く(mailto はこのアプリの作成画面で開く)
+function openLink(href) {
+  if (/^mailto:/i.test(href)) {
+    const to = decodeURIComponent(href.slice(7).split('?')[0]);
+    openCompose({ to });
+    return;
+  }
+  if (/^https?:/i.test(href)) window.open(href, '_blank', 'noopener');
+}
+
+// テキスト本文の URL・メールアドレスをクリックできるリンクにする
+// (innerHTML は使わず DOM を組み立てる = 本文の HTML が実行されることはない)
+function linkifyInto(container, text) {
+  container.innerHTML = '';
+  for (const part of String(text || '').split(LINK_RE)) {
+    if (!part) continue;
+    if (/^https?:\/\//i.test(part)) {
+      // 末尾の句読点や閉じ括弧はリンクに含めない
+      const tail = (part.match(/[),.。、」』】>]+$/) || [''])[0];
+      const url = tail ? part.slice(0, -tail.length) : part;
+      const a = document.createElement('a');
+      a.href = url;
+      a.textContent = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      container.appendChild(a);
+      if (tail) container.appendChild(document.createTextNode(tail));
+    } else if (/^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$/.test(part)) {
+      const a = document.createElement('a');
+      a.href = `mailto:${part}`;
+      a.textContent = part;
+      a.onclick = (e) => {
+        e.preventDefault();
+        openCompose({ to: part });
+      };
+      container.appendChild(a);
+    } else {
+      container.appendChild(document.createTextNode(part));
+    }
+  }
+}
+
 // 本文表示。HTMLメールは確認してから表示(「常にHTMLで表示」も選べる)
 function renderMailBody(container, msg) {
   const showHtml = () => {
@@ -797,6 +844,13 @@ function renderMailBody(container, msg) {
         for (const img of iframe.contentDocument.querySelectorAll('img')) {
           img.addEventListener('load', fit);
         }
+        // 本文内のリンクは新しいタブで開く(サンドボックス内では開けないため親側で開く)
+        iframe.contentDocument.addEventListener('click', (e) => {
+          const a = e.target.closest && e.target.closest('a[href]');
+          if (!a) return;
+          e.preventDefault();
+          openLink(a.getAttribute('href') || '');
+        });
       } catch {}
       setTimeout(fit, 300);
       setTimeout(fit, 1500);
@@ -804,7 +858,7 @@ function renderMailBody(container, msg) {
     container.appendChild(iframe);
   };
   if (!msg.html) {
-    container.textContent = msg.text;
+    linkifyInto(container, msg.text); // URL・メールアドレスをリンク化
     return;
   }
   if (state.ui.alwaysHtml) {
@@ -818,8 +872,10 @@ function renderMailBody(container, msg) {
       <label><input type="checkbox" class="always-html"> 今後は常にHTMLで表示</label>
     </div>
     <div class="text-fallback"></div>`;
-  container.querySelector('.text-fallback').textContent =
-    msg.text || '(テキスト版はありません。「HTMLで表示」を押してください)';
+  linkifyInto(
+    container.querySelector('.text-fallback'),
+    msg.text || '(テキスト版はありません。「HTMLで表示」を押してください)'
+  );
   container.querySelector('.show-html-btn').onclick = () => {
     if (container.querySelector('.always-html').checked) {
       state.ui.alwaysHtml = true;

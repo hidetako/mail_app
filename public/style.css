@@ -592,6 +592,8 @@ td .dim { color: var(--text-dim); }
   line-height: 1.8;
   word-break: break-word;
 }
+.mail-body a { color: var(--accent); }
+body.dark .mail-body a { color: #6ea8ff; }
 .mail-body iframe {
   width: 100%;
   min-height: 200px; /* 実際の高さは中身に合わせて JS が調整する */
