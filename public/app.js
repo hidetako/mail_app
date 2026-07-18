@@ -2734,6 +2734,8 @@ function openGroupDialog(groupName) {
   for (const c of state.contacts) {
     const row = document.createElement('label');
     row.className = 'group-member-row';
+    row.dataset.name = c.name.toLowerCase();
+    row.dataset.email = c.email.toLowerCase();
     row.innerHTML = `
       <input type="checkbox" data-contact-id="${c.id}" ${
         groupName && c.tags?.includes(groupName) ? 'checked' : ''
@@ -2743,9 +2745,26 @@ function openGroupDialog(groupName) {
       <span class="dim">${escapeHtml(c.email)}</span>`;
     list.appendChild(row);
   }
+  $('#group-member-search').value = '';
+  filterGroupMemberRows();
   $('#group-error').textContent = '';
   $('#group-dialog').showModal();
 }
+
+// メンバー一覧の絞り込み(名前・アドレスの先頭一致。チェック済みは常に表示)
+function filterGroupMemberRows() {
+  const q = $('#group-member-search').value.trim().toLowerCase();
+  for (const row of $$('#group-members .group-member-row')) {
+    const checked = row.querySelector('input').checked;
+    row.hidden =
+      Boolean(q) &&
+      !checked &&
+      !row.dataset.name.startsWith(q) &&
+      !row.dataset.email.startsWith(q);
+  }
+}
+
+$('#group-member-search').oninput = () => filterGroupMemberRows();
 
 $('#group-form').onsubmit = async (e) => {
   e.preventDefault();

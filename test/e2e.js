@@ -2193,6 +2193,40 @@ async function imapCheck(fn) {
       `グループタブから新しいグループを作成できる (実際: ${newGroupLabel})`
     );
 
+    // グループ編集のメンバー一覧を名前・アドレスの先頭一致で絞り込める
+    await page.click('#group-addbar-edit');
+    await page.waitForSelector('#group-dialog[open]');
+    const memberVisible = () =>
+      page.$$eval('#group-members .group-member-row:not([hidden])', (els) =>
+        els.map((el) => el.textContent.trim())
+      );
+    const allRows = await memberVisible();
+    await page.type('#group-member-search', '鈴');
+    let visible = await memberVisible();
+    assert(
+      visible.some((t) => t.includes('鈴木 一郎')) &&
+        visible.every((t) => t.includes('鈴木') || t.includes('佐藤 花子')),
+      `名前の先頭一致で絞り込める (表示: ${visible.length} 件)`
+    );
+    await page.fill('#group-member-search', '');
+    await page.type('#group-member-search', 'taro');
+    visible = await memberVisible();
+    assert(
+      visible.some((t) => t.includes('taro.yamada@example.jp')),
+      `メールアドレスの先頭一致でも絞り込める (表示: ${visible.length} 件)`
+    );
+    await page.fill('#group-member-search', '');
+    await page.type('#group-member-search', 'example'); // 途中一致にはヒットしない
+    visible = await memberVisible();
+    assert(
+      visible.every((t) => t.includes('佐藤 花子')),
+      `先頭一致のみ(途中一致は出ない)。チェック済みメンバーは常に表示 (表示: ${visible.length} 件)`
+    );
+    await page.fill('#group-member-search', '');
+    visible = await memberVisible();
+    assert(visible.length === allRows.length, '検索を消すと全員に戻る');
+    await page.click('#group-dialog .cancel');
+
     console.log('== 26. Shift/Ctrlクリックでの選択とグループ宛先 ==');
     await page.click('.tab[data-view="mail"]');
     await page.waitForSelector('#mail-view:not([hidden])');

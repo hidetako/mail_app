@@ -1012,7 +1012,15 @@ tr.overdue.unread td:nth-child(5) { font-weight: 700; }
   margin: 0 !important;
 }
 .group-member-row:hover { background: var(--hover); }
+.group-member-row[hidden] { display: none !important; } /* 絞り込みで隠す */
 .group-member-row input { width: auto !important; margin: 0 !important; }
+#group-member-search {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 6px;
+}
 #abook-side .box .group-edit {
   padding: 1px 4px;
   font-size: 12px;
