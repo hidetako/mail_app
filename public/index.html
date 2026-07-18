@@ -101,8 +101,23 @@
 
   <!-- アドレス帳ビュー -->
   <main id="abook-view" hidden>
-    <aside id="abook-side"></aside>
+    <aside id="abook-side">
+      <div id="abook-tabs">
+        <button id="abook-tab-contacts" class="abook-tab active">👤 個別</button>
+        <button id="abook-tab-groups" class="abook-tab">🏷️ グループ</button>
+      </div>
+      <div id="abook-side-boxes"></div>
+    </aside>
     <section id="abook-main">
+      <div id="group-addbar" hidden>
+        <span id="group-addbar-label"></span>
+        <input type="text" id="group-add-input" list="group-add-list"
+               placeholder="名前かアドレスを入力して追加">
+        <datalist id="group-add-list"></datalist>
+        <button id="group-add-btn">➕ グループに追加</button>
+        <button id="group-addbar-mail">✉️ 全員にメール</button>
+        <button id="group-addbar-edit">✏️ グループを編集</button>
+      </div>
       <div id="abook-bulkbar" hidden>
         <span id="bulk-count"></span>
         <input type="text" id="bulk-tag" placeholder="グループ名(例: 院内)">
@@ -485,6 +500,9 @@
       <button type="button" class="cancel">閉じる</button>
     </div>
   </dialog>
+
+  <!-- 右クリックメニュー -->
+  <div id="ctx-menu" hidden></div>
 
   <script src="app.js"></script>
 </body>

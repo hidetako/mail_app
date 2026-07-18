@@ -215,16 +215,54 @@ function getAccount(accountId) {
   return account;
 }
 
-// リクエストごとに接続を張り、必ず閉じる
-async function withImap(accountId, fn) {
-  const account = getAccount(accountId);
-  const client = createImapClient(account);
-  await client.connect();
-  try {
-    return await fn(client, account);
-  } finally {
-    await client.logout().catch(() => {});
+// アカウントごとに接続を使い回す(毎回の TLS+ログインを省いて高速化)。
+// 切断されたら次のリクエストで自動的に張り直す
+const imapPool = new Map(); // accountId → { client, pass }
+
+async function pooledImapClient(account) {
+  const entry = imapPool.get(account.id);
+  if (entry && entry.pass === account.pass && entry.client.usable) {
+    return entry.client;
   }
+  if (entry) {
+    imapPool.delete(account.id);
+    entry.client.logout().catch(() => {});
+  }
+  const client = createImapClient(account);
+  client.on('error', () => {}); // 切断時の未処理例外でプロセスが落ちないように
+  client.on('close', () => {
+    if (imapPool.get(account.id)?.client === client) imapPool.delete(account.id);
+  });
+  await client.connect();
+  // 使い回し接続では同じフォルダの再SELECTが省かれ、他の端末が追加したメールに
+  // 気づけないことがある。ロック取得のたびに NOOP を送って最新状態を反映させる
+  const origGetLock = client.getMailboxLock.bind(client);
+  client.getMailboxLock = async (path, opts) => {
+    const lock = await origGetLock(path, opts);
+    try {
+      await client.noop();
+    } catch {}
+    return lock;
+  };
+  imapPool.set(account.id, { client, pass: account.pass });
+  return client;
+}
+
+async function withImapAccount(account, fn) {
+  try {
+    const client = await pooledImapClient(account);
+    return await fn(client, account);
+  } catch (err) {
+    // アプリ由来のエラー(404など)はそのまま。接続切れの可能性だけ張り直して1回再試行
+    if (err.status) throw err;
+    imapPool.delete(account.id);
+    const client = await pooledImapClient(account);
+    return await fn(client, account);
+  }
+}
+
+async function withImap(accountId, fn) {
+  return withImapAccount(getAccount(accountId), fn);
 }
 
 // ---- POP3 対応 ----
@@ -905,13 +943,7 @@ function getSyncAccount() {
 async function withSyncImap(fn) {
   const account = getSyncAccount();
   if (!account) return null;
-  const client = createImapClient(account);
-  await client.connect();
-  try {
-    return await fn(client, account);
-  } finally {
-    await client.logout().catch(() => {});
-  }
+  return withImapAccount(account, fn); // 接続プールを共用
 }
 
 async function fetchRemoteSyncDoc(client) {
@@ -1918,6 +1950,40 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
   }
 });
 
+// フォルダ内の全メールをまとめて既読にする
+app.post('/api/mailboxes/mark-read', async (req, res, next) => {
+  const mailbox = req.query.mailbox || 'INBOX';
+  try {
+    const account = getAccount(req.query.account);
+    if (isPop3(account)) {
+      const index = loadPop3Index(account.id);
+      let n = 0;
+      for (const entry of Object.values(index)) {
+        if (!entry.seen) {
+          entry.seen = true;
+          n++;
+        }
+      }
+      savePop3Index(account.id, index);
+      return res.json({ ok: true, marked: n });
+    }
+    const marked = await withImap(req.query.account, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        const unseen = await client.search({ seen: false });
+        if (!unseen?.length) return 0;
+        await client.messageFlagsAdd(unseen, ['\\Seen']);
+        return unseen.length;
+      } finally {
+        lock.release();
+      }
+    });
+    res.json({ ok: true, marked });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示
 async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false) {
   if (isPop3(account)) {
@@ -1939,9 +2005,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
       hasAttachment: Boolean(m.hasAttachment),
     }));
   }
-  const client = createImapClient(account);
-  await client.connect();
-  try {
+  return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
       const messages = [];
@@ -1964,9 +2028,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
     } finally {
       lock.release();
     }
-  } finally {
-    await client.logout().catch(() => {});
-  }
+  });
 }
 
 app.get('/api/unified', async (req, res, next) => {
@@ -2352,9 +2414,7 @@ app.get('/api/needs-reply', async (req, res, next) => {
                 hasAttachment: Boolean(m.hasAttachment),
               }));
           } else {
-            const client = createImapClient(a);
-            await client.connect();
-            try {
+            await withImapAccount(a, async (client) => {
               const lock = await client.getMailboxLock('INBOX');
               try {
                 let uids = [];
@@ -2384,9 +2444,7 @@ app.get('/api/needs-reply', async (req, res, next) => {
               } finally {
                 lock.release();
               }
-            } finally {
-              await client.logout().catch(() => {});
-            }
+            });
           }
           return messages.map((m) => ({
             ...m,
@@ -2423,14 +2481,10 @@ app.get('/api/unread-counts', async (req, res) => {
           if (isPop3(a)) {
             out[a.id] = Object.values(loadPop3Index(a.id)).filter((m) => !m.seen).length;
           } else {
-            const client = createImapClient(a);
-            await client.connect();
-            try {
+            out[a.id] = await withImapAccount(a, async (client) => {
               const st = await client.status('INBOX', { unseen: true });
-              out[a.id] = st.unseen ?? 0;
-            } finally {
-              await client.logout().catch(() => {});
-            }
+              return st.unseen ?? 0;
+            });
           }
         } catch {
           out[a.id] = null;

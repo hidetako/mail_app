@@ -726,7 +726,8 @@ async function imapCheck(fn) {
     assert(bulkCount.includes('2'), `選択件数が表示される (実際: ${bulkCount})`);
     await page.fill('#bulk-tag', '院内');
     await page.click('#bulk-tag-add');
-    // 反映後(院内=3件)まで待つ(編集済みの田中1件+一括追加2件)
+    // グループタブに切り替えて反映(院内=3件)を確認(編集済みの田中1件+一括追加2件)
+    await page.click('#abook-tab-groups');
     await page.waitForFunction(
       () => {
         const box = [...document.querySelectorAll('#abook-side .box')].find((b) =>
@@ -759,11 +760,13 @@ async function imapCheck(fn) {
     await page.click('#compose-dialog .cancel');
     await page.click('.tab[data-view="abook"]');
 
-    // グループから外す
-    await page.click('#abook-side .box:has-text("すべての連絡先")');
+    // グループから外す(個別タブで全連絡先から選ぶ)
+    await page.click('#abook-tab-contacts');
+    await page.waitForSelector('#abook-side .box:has-text("すべての連絡先")');
     await page.check('#contact-items tr:has-text("田中 太郎") input[type="checkbox"]');
     await page.fill('#bulk-tag', '院内');
     await page.click('#bulk-tag-remove');
+    await page.click('#abook-tab-groups');
     await page.waitForFunction(
       () => {
         const box = [...document.querySelectorAll('#abook-side .box')].find((b) =>
@@ -775,7 +778,9 @@ async function imapCheck(fn) {
     );
     assert(true, 'グループから外すと件数が減る (院内: 2件)');
 
-    // 一括削除
+    // 一括削除(個別タブ)
+    await page.click('#abook-tab-contacts');
+    await page.waitForSelector('#contact-items tr:has-text("Bob Smith")');
     await page.check('#contact-items tr:has-text("Bob Smith") input[type="checkbox"]');
     await page.click('#bulk-delete');
     await page.waitForFunction(
@@ -1466,6 +1471,8 @@ async function imapCheck(fn) {
     // グループのメンバー編集
     await page.click('.tab[data-view="abook"]');
     await page.waitForSelector('#abook-view:not([hidden])');
+    await page.click('#abook-tab-groups');
+    await page.waitForSelector('#abook-side .box:has-text("院内")');
     await page.hover('#abook-side .box:has-text("院内")');
     await page.click('#abook-side .box:has-text("院内") .group-edit');
     await page.waitForSelector('#group-dialog[open]');
@@ -2015,6 +2022,169 @@ async function imapCheck(fn) {
       'メール全体を .eml でダウンロードできる'
     );
     await page.click('#headers-dialog .cancel');
+
+    console.log('== 24. フォルダツリー保持・右クリック一括既読・HTMLメールの高さ ==');
+    // アカウントを切り替えても前のアカウントのツリーは開いたまま
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#folder-pane .folder:has-text("送信済み")', { timeout: 10000 });
+    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    // GMOテストの受信トレイが開く(=フォルダ行が2アカウント分になる)まで待つ
+    await page.waitForFunction(
+      () =>
+        [...document.querySelectorAll('#folder-pane .folder')].filter((f) =>
+          f.textContent.includes('受信トレイ')
+        ).length >= 2,
+      { timeout: 10000 }
+    );
+    const taroFoldersStillOpen = await page.$('#folder-pane .folder:has-text("送信済み")');
+    assert(
+      Boolean(taroFoldersStillOpen),
+      '別のアカウントを開いても前のアカウントのフォルダツリーは開いたまま'
+    );
+    // ▸/▾ で選択を変えずに開閉できる
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎") .twisty');
+    await page.waitForFunction(
+      () => !document.querySelector('#folder-pane .folder') ||
+        ![...document.querySelectorAll('#folder-pane .folder')].some((f) =>
+          f.textContent.includes('送信済み')
+        ),
+      { timeout: 5000 }
+    );
+    assert(true, '▾ をクリックするとツリーを折りたためる');
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎") .twisty');
+    await page.waitForSelector('#folder-pane .folder:has-text("送信済み")', { timeout: 5000 });
+    assert(true, '▸ をクリックするとツリーが再び開く(選択は変わらない)');
+
+    // フォルダ右クリック → まとめて既読
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: unread1@example.com',
+        'To: testuser@example.com',
+        'Subject: Unread one',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'unread body',
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+      await client.append(
+        'INBOX',
+        raw.replace('Unread one', 'Unread two').replace('unread1', 'unread2')
+      );
+    });
+    await page.click('#folder-pane .folder:has-text("受信トレイ") >> nth=0', {
+      button: 'right',
+    });
+    await page.waitForSelector('#ctx-menu:not([hidden])');
+    const ctxLabel = await page.textContent('#ctx-menu .ctx-item');
+    assert(ctxLabel.includes('すべて既読'), '右クリックで一括既読メニューが出る');
+    await page.click('#ctx-menu .ctx-item');
+    await page.waitForFunction(
+      () => document.querySelector('#toast')?.textContent.includes('既読'),
+      { timeout: 15000 }
+    );
+    const unseenLeft = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        return await client.search({ seen: false });
+      } finally {
+        lock.release();
+      }
+    });
+    assert(
+      (unseenLeft || []).length === 0,
+      `右クリック→一括既読でサーバー上も全て既読になる (残: ${(unseenLeft || []).length})`
+    );
+
+    // HTMLメールが長くても最後まで表示される(iframe が中身の高さに追従)
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: tallmail@example.com',
+        'To: testuser@example.com',
+        'Subject: Tall HTML',
+        `Date: ${new Date().toUTCString()}`,
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        '<html><body><div style="height:3000px;background:#eef">tall</div><p id="bottom">最後の行</p></body></html>',
+      ].join('\r\n');
+      await client.append('INBOX', raw, ['\\Seen']);
+    });
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr:has-text("Tall HTML")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Tall HTML")');
+    const showBtn = await page
+      .waitForSelector('#preview-pane .show-html-btn', { timeout: 5000 })
+      .catch(() => null);
+    if (showBtn) await showBtn.click();
+    await page.waitForSelector('#preview-pane iframe', { timeout: 10000 });
+    await page.waitForFunction(
+      () => (document.querySelector('#preview-pane iframe')?.offsetHeight || 0) > 2500,
+      { timeout: 10000 }
+    );
+    assert(true, '長いHTMLメールでも途中で切れず全体が表示される');
+
+    console.log('== 25. アドレス帳のタブ(個別/グループ)とグループ管理 ==');
+    await page.click('.tab[data-view="abook"]');
+    await page.waitForSelector('#abook-view:not([hidden])');
+    await page.click('#abook-tab-contacts');
+    await page.waitForSelector('#abook-side .box:has-text("すべての連絡先")');
+    const groupBoxInContacts = await page.$('#abook-side-boxes .box:has-text("院内")');
+    assert(!groupBoxInContacts, '「個別」タブにはグループが並ばない(全連絡先の一覧)');
+
+    await page.click('#abook-tab-groups');
+    await page.waitForSelector('#abook-side .box:has-text("院内")');
+    await page.click('#abook-side .box:has-text("院内")');
+    await page.waitForFunction(
+      () => !document.querySelector('#group-addbar').hidden,
+      { timeout: 5000 }
+    );
+    const addbarLabel = await page.textContent('#group-addbar-label');
+    assert(
+      addbarLabel.includes('院内'),
+      `グループタブで選択中のグループが表示される (実際: ${addbarLabel})`
+    );
+
+    // メンバーの追加(入力 → ➕)
+    const inGroupBefore = await page.$$eval(
+      '#contact-items tr[data-contact-id]',
+      (els) => els.length
+    );
+    await page.fill('#group-add-input', 'taro.yamada@example.jp');
+    await page.click('#group-add-btn');
+    await page.waitForSelector('#contact-items tr:has-text("山田 太郎")', { timeout: 5000 });
+    const inGroupAfter = await page.$$eval(
+      '#contact-items tr[data-contact-id]',
+      (els) => els.length
+    );
+    assert(
+      inGroupAfter === inGroupBefore + 1,
+      `グループにメンバーを追加できる (${inGroupBefore} → ${inGroupAfter}人)`
+    );
+
+    // メンバーの削除(行の ➖)
+    await page.click('#contact-items tr:has-text("山田 太郎") .group-remove');
+    await page.waitForFunction(
+      () =>
+        ![...document.querySelectorAll('#contact-items tr')].some((tr) =>
+          tr.textContent.includes('山田 太郎')
+        ),
+      { timeout: 5000 }
+    );
+    assert(true, '行の ➖ でグループから外せる(連絡先は残る)');
+
+    // 新しいグループの作成
+    await page.click('#abook-side-boxes .box.new-group');
+    await page.waitForSelector('#group-dialog[open]');
+    const delHidden = await page.$eval('#group-delete-btn', (el) => el.hidden);
+    assert(delHidden, '新規作成では「解散」ボタンが出ない');
+    await page.fill('#group-name', '外部');
+    await page.check('#group-members .group-member-row:has-text("佐藤 花子") input');
+    await page.click('#group-form button.primary');
+    await page.waitForSelector('#abook-side .box:has-text("外部")', { timeout: 5000 });
+    const newGroupLabel = await page.textContent('#group-addbar-label');
+    assert(
+      newGroupLabel.includes('外部') && newGroupLabel.includes('1'),
+      `グループタブから新しいグループを作成できる (実際: ${newGroupLabel})`
+    );
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {

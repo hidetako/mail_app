@@ -198,6 +198,49 @@ main[hidden] { display: none; }
   color: var(--accent-dark);
   font-weight: 600;
 }
+/* アドレス帳のタブ(個別/グループ) */
+#abook-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.abook-tab {
+  flex: 1;
+  padding: 6px 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-chrome);
+  border-radius: 6px;
+  color: var(--text-dim);
+}
+.abook-tab.active {
+  background: var(--accent-light);
+  border-color: var(--accent);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+#abook-side .box.new-group { color: var(--accent-dark); }
+
+/* グループタブのメンバー追加バー */
+#group-addbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-pane);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+#group-addbar[hidden] { display: none; }
+#group-addbar-label { font-weight: 600; }
+#group-add-input {
+  flex: 1;
+  max-width: 340px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+#group-addbar button { border: 1px solid var(--border); background: #fff; }
+
 #abook-side .box {
   display: flex;
   align-items: center;
@@ -352,6 +395,38 @@ body[data-layout="threecol"] #resizer-split {
 }
 .col-grip:hover::after { background: var(--accent); width: 2px; }
 
+/* 右クリックメニュー */
+#ctx-menu {
+  position: fixed;
+  z-index: 200;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  padding: 4px;
+  min-width: 220px;
+}
+#ctx-menu[hidden] { display: none; }
+.ctx-item {
+  padding: 8px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.ctx-item:hover { background: var(--accent-light); }
+body.dark #ctx-menu { background: #2c2c34; }
+
+/* フォルダツリーの開閉つまみ(▸/▾) */
+.account-row .twisty {
+  width: 14px;
+  flex-shrink: 0;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 11px;
+  border-radius: 4px;
+}
+.account-row .twisty:hover { background: var(--hover); color: var(--text); }
+
 /* 重要(★)/要返信(↩)マーク */
 #message-table td.mark {
   text-align: center;
@@ -492,7 +567,7 @@ td .dim { color: var(--text-dim); }
 }
 .mail-body iframe {
   width: 100%;
-  min-height: 480px;
+  min-height: 200px; /* 実際の高さは中身に合わせて JS が調整する */
   border: none;
   background: #fff;
 }

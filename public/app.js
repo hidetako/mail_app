@@ -32,6 +32,9 @@ const state = {
   loadedMessages: [], // 読み込み済みメッセージ(スレッド表示用に保持)
   selectedMsgs: new Map(), // 一括操作用の選択メール (key → msg)
   drafts: [], // 下書き
+  foldersByAcc: {}, // アカウントごとのフォルダ一覧キャッシュ
+  expandedAccs: new Set(), // フォルダツリーを開いているアカウント
+  abookTab: 'contacts', // アドレス帳のタブ ('contacts' | 'groups')
   composeDraftId: null, // 編集中の下書きID
   forwardFrom: null, // 転送元 {account, mailbox, uid}
 };
@@ -436,6 +439,40 @@ function unreadBadge(n) {
   return n > 0 ? `<span class="badge">${n > 99 ? '99+' : n}</span>` : '';
 }
 
+// ---- 右クリックメニュー ----
+
+function showCtxMenu(x, y, items) {
+  const menu = $('#ctx-menu');
+  menu.innerHTML = '';
+  for (const it of items) {
+    const div = document.createElement('div');
+    div.className = 'ctx-item';
+    div.textContent = it.label;
+    div.onclick = (e) => {
+      e.stopPropagation();
+      hideCtxMenu();
+      it.action();
+    };
+    menu.appendChild(div);
+  }
+  menu.hidden = false;
+  // 画面からはみ出さないように位置を調整
+  menu.style.left = '0px';
+  menu.style.top = '0px';
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, innerHeight - rect.height - 8))}px`;
+}
+
+function hideCtxMenu() {
+  $('#ctx-menu').hidden = true;
+}
+
+document.addEventListener('click', hideCtxMenu);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') hideCtxMenu();
+});
+
 function renderFolderPane() {
   const pane = $('#folder-pane');
   pane.innerHTML = '';
@@ -450,6 +487,19 @@ function renderFolderPane() {
     uni.className = 'account-row unified-row' + (state.unified ? ' active-unified' : '');
     uni.innerHTML = `<span class="avatar avatar-unified">📥</span><span class="label">すべての受信トレイ</span>${unreadBadge(totalUnread)}`;
     uni.onclick = () => selectUnified();
+    uni.oncontextmenu = (e) => {
+      e.preventDefault();
+      showCtxMenu(e.clientX, e.clientY, [
+        {
+          label: '✅ 全アカウントの受信トレイを既読にする',
+          action: async () => {
+            for (const a of state.accounts.filter((x) => x.hasPass)) {
+              await markFolderRead(a.id, 'INBOX', a.name || a.email);
+            }
+          },
+        },
+      ]);
+    };
     pane.appendChild(uni);
   }
 
@@ -482,22 +532,63 @@ function renderFolderPane() {
   }
 
   for (const acc of state.accounts) {
+    const expanded = state.expandedAccs.has(acc.id) && state.foldersByAcc[acc.id];
     const row = document.createElement('div');
     row.className = 'account-row';
     row.innerHTML = `
+      <span class="twisty" title="フォルダを開く/閉じる">${
+        acc.hasPass ? (expanded ? '▾' : '▸') : ''
+      }</span>
       ${avatarHtml(acc)}
       <span class="label" title="${escapeHtml(acc.email)}">${escapeHtml(acc.name || acc.email)}</span>
       ${unreadBadge(state.unreadCounts[acc.id])}
       ${acc.hasPass ? '' : '<span class="warn" title="パスワード未設定">🔑</span>'}`;
     row.onclick = () => selectAccount(acc.id);
+    // ▸/▾ で選択を変えずにツリーだけ開閉(他のアカウントのツリーは閉じない)
+    row.querySelector('.twisty').onclick = async (e) => {
+      e.stopPropagation();
+      if (!acc.hasPass) return;
+      if (state.expandedAccs.has(acc.id)) {
+        state.expandedAccs.delete(acc.id);
+        renderFolderPane();
+        return;
+      }
+      state.expandedAccs.add(acc.id);
+      if (!state.foldersByAcc[acc.id]) {
+        try {
+          state.foldersByAcc[acc.id] = await api(
+            `/api/mailboxes?account=${encodeURIComponent(acc.id)}`
+          );
+        } catch (err) {
+          state.expandedAccs.delete(acc.id);
+          toast(`⚠️ ${err.message}`);
+        }
+      }
+      renderFolderPane();
+    };
+    row.oncontextmenu = (e) => {
+      if (!acc.hasPass) return;
+      e.preventDefault();
+      showCtxMenu(e.clientX, e.clientY, [
+        {
+          label: '✅ 受信トレイをすべて既読にする',
+          action: () => markFolderRead(acc.id, 'INBOX', acc.name || acc.email),
+        },
+      ]);
+    };
     pane.appendChild(row);
 
-    if (acc.id === state.accountId && !state.unified) {
-      for (const box of state.folders) {
+    if (expanded) {
+      for (const box of state.foldersByAcc[acc.id]) {
         const depth = box.delimiter ? box.path.split(box.delimiter).length - 1 : 0;
+        const active =
+          acc.id === state.accountId &&
+          !state.unified &&
+          !state.special &&
+          box.path === state.mailbox;
         const div = document.createElement('div');
-        div.className = 'folder' + (box.path === state.mailbox ? ' active' : '');
-        div.style.paddingLeft = `${22 + depth * 14}px`;
+        div.className = 'folder' + (active ? ' active' : '');
+        div.style.paddingLeft = `${34 + depth * 14}px`;
         const icon = FOLDER_ICONS[box.path === 'INBOX' ? 'INBOX' : box.specialUse] || '📁';
         const name =
           box.path === 'INBOX'
@@ -505,10 +596,46 @@ function renderFolderPane() {
             : FOLDER_NAMES[box.specialUse] || box.name;
         div.innerHTML = `${icon} ${escapeHtml(name)}`;
         div.title = box.path;
-        div.onclick = () => selectMailbox(box);
+        div.onclick = () => selectMailbox(box, acc.id);
+        div.oncontextmenu = (e) => {
+          e.preventDefault();
+          showCtxMenu(e.clientX, e.clientY, [
+            {
+              label: '✅ このフォルダをすべて既読にする',
+              action: () => markFolderRead(acc.id, box.path, name),
+            },
+          ]);
+        };
         pane.appendChild(div);
       }
     }
+  }
+}
+
+// フォルダ内の全メールをまとめて既読にする(右クリックメニューから)
+async function markFolderRead(accId, mailbox, label) {
+  try {
+    const r = await api(
+      `/api/mailboxes/mark-read?account=${encodeURIComponent(accId)}` +
+        `&mailbox=${encodeURIComponent(mailbox)}`,
+      { method: 'POST' }
+    );
+    toast(
+      r.marked
+        ? `「${label}」の ${r.marked} 件を既読にしました`
+        : `「${label}」に未読はありません`
+    );
+    await refreshBadges();
+    // 表示中のフォルダなら一覧を更新
+    if (
+      state.unified ||
+      state.special ||
+      (state.accountId === accId && viewMailbox() === mailbox)
+    ) {
+      loadMessages();
+    }
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
   }
 }
 
@@ -552,6 +679,8 @@ async function selectAccount(accountId) {
   setStatus(`${acc.email} に接続中…`);
   try {
     state.folders = await api(`/api/mailboxes?account=${encodeURIComponent(accountId)}`);
+    state.foldersByAcc[accountId] = state.folders;
+    state.expandedAccs.add(accountId); // 開いたツリーは他のアカウントに移っても閉じない
     renderFolderPane();
     await loadMessages();
   } catch (err) {
@@ -560,7 +689,13 @@ async function selectAccount(accountId) {
   }
 }
 
-function selectMailbox(box) {
+function selectMailbox(box, accId = null) {
+  if (accId && accId !== state.accountId) {
+    // 別のアカウントのフォルダをクリック → そのアカウントに切り替えて開く
+    state.accountId = accId;
+    state.folders = state.foldersByAcc[accId] || [];
+  }
+  state.unified = false;
   state.mailbox = box.path;
   state.special = null;
   state.mailboxSpecialUse = box.specialUse;
@@ -604,8 +739,32 @@ function renderMailBody(container, msg) {
   const showHtml = () => {
     container.innerHTML = '';
     const iframe = document.createElement('iframe');
-    iframe.setAttribute('sandbox', ''); // スクリプト無効
+    // allow-same-origin は高さの自動調整(中身の計測)のために必要。
+    // allow-scripts は付けないのでスクリプトは実行されない
+    iframe.setAttribute('sandbox', 'allow-same-origin');
     iframe.srcdoc = msg.html;
+    // 中身の高さに合わせて iframe を伸ばす(画像の読み込みでも再計測)
+    const fit = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return;
+        const h = Math.max(
+          doc.documentElement?.scrollHeight || 0,
+          doc.body?.scrollHeight || 0
+        );
+        if (h > 0) iframe.style.height = `${Math.min(h + 24, 50000)}px`;
+      } catch {}
+    };
+    iframe.onload = () => {
+      fit();
+      try {
+        for (const img of iframe.contentDocument.querySelectorAll('img')) {
+          img.addEventListener('load', fit);
+        }
+      } catch {}
+      setTimeout(fit, 300);
+      setTimeout(fit, 1500);
+    };
     container.appendChild(iframe);
   };
   if (!msg.html) {
@@ -1972,17 +2131,24 @@ async function reloadContacts() {
   if (state.view === 'abook') renderContacts();
 }
 
-// グループ(サイドバー)
-function renderAbookSidebar() {
-  const side = $('#abook-side');
-  side.innerHTML = '';
+// アドレス帳のグループ名一覧
+function abookGroups() {
   const counts = {};
-  let untagged = 0;
   for (const c of state.contacts) {
-    if (!c.tags?.length) untagged++;
     for (const t of c.tags || []) counts[t] = (counts[t] || 0) + 1;
   }
-  const groups = Object.keys(counts).sort((a, b) => a.localeCompare(b, 'ja'));
+  return { counts, groups: Object.keys(counts).sort((a, b) => a.localeCompare(b, 'ja')) };
+}
+
+// サイドバー(「個別」タブ: 全連絡先/未分類、「グループ」タブ: グループ一覧+新規作成)
+function renderAbookSidebar() {
+  $('#abook-tab-contacts').classList.toggle('active', state.abookTab === 'contacts');
+  $('#abook-tab-groups').classList.toggle('active', state.abookTab === 'groups');
+  const side = $('#abook-side-boxes');
+  side.innerHTML = '';
+  const { counts, groups } = abookGroups();
+  let untagged = 0;
+  for (const c of state.contacts) if (!c.tags?.length) untagged++;
 
   const addBox = (label, value, count, mailable) => {
     const div = document.createElement('div');
@@ -2012,10 +2178,41 @@ function renderAbookSidebar() {
     side.appendChild(div);
   };
 
-  addBox('📇 すべての連絡先', null, state.contacts.length, false);
-  for (const g of groups) addBox(`🏷️ ${g}`, g, counts[g], true);
-  if (untagged > 0 && groups.length) addBox('未分類', '__none', untagged, false);
+  if (state.abookTab === 'contacts') {
+    addBox('📇 すべての連絡先', null, state.contacts.length, false);
+    if (untagged > 0 && groups.length) addBox('未分類', '__none', untagged, false);
+  } else {
+    for (const g of groups) addBox(`🏷️ ${g}`, g, counts[g], true);
+    if (!groups.length) {
+      const p = document.createElement('p');
+      p.className = 'hint';
+      p.textContent = 'グループはまだありません。';
+      side.appendChild(p);
+    }
+    const add = document.createElement('div');
+    add.className = 'box new-group';
+    add.innerHTML = `<span class="label">➕ 新しいグループ</span>`;
+    add.onclick = () => openGroupDialog(null);
+    side.appendChild(add);
+  }
 }
+
+// アドレス帳のタブ切り替え
+function switchAbookTab(tab) {
+  state.abookTab = tab;
+  state.selectedContacts.clear();
+  if (tab === 'contacts') {
+    state.abookGroup = null;
+  } else {
+    const { groups } = abookGroups();
+    // グループタブでは最初のグループを自動選択
+    state.abookGroup = groups.includes(state.abookGroup) ? state.abookGroup : groups[0] || null;
+  }
+  renderContacts();
+}
+
+$('#abook-tab-contacts').onclick = () => switchAbookTab('contacts');
+$('#abook-tab-groups').onclick = () => switchAbookTab('groups');
 
 function contactMatchesFilter(c) {
   const q = $('#contact-search').value.trim().toLowerCase();
@@ -2029,16 +2226,28 @@ function contactMatchesFilter(c) {
 
 function renderContacts() {
   renderAbookSidebar();
+  renderGroupAddbar();
   const tbody = $('#contact-items');
   tbody.innerHTML = '';
   state.selectedContacts = new Set(
     [...state.selectedContacts].filter((id) => state.contacts.some((c) => c.id === id))
   );
-  const filtered = state.contacts.filter(contactMatchesFilter);
+  const inGroupView =
+    state.abookTab === 'groups' && state.abookGroup && state.abookGroup !== '__none';
+  const filtered =
+    state.abookTab === 'groups' && !state.abookGroup
+      ? []
+      : state.contacts.filter(contactMatchesFilter);
   state.filteredContacts = filtered;
   if (!filtered.length) {
     tbody.innerHTML =
-      '<tr><td colspan="5" class="dim">連絡先がありません。「インポート」から Thunderbird のアドレス帳を取り込めます。</td></tr>';
+      state.abookTab === 'groups'
+        ? `<tr><td colspan="5" class="dim">${
+            state.abookGroup
+              ? 'このグループにはまだメンバーがいません。上の欄から追加できます。'
+              : '左でグループを選ぶか、「➕ 新しいグループ」で作成してください。'
+          }</td></tr>`
+        : '<tr><td colspan="5" class="dim">連絡先がありません。「インポート」から Thunderbird のアドレス帳を取り込めます。</td></tr>';
   }
   for (const c of filtered) {
     const tr = document.createElement('tr');
@@ -2057,7 +2266,12 @@ function renderContacts() {
       <td class="tags">${tagChips}</td>
       <td class="actions">
         <button title="メールを作成">✉️</button>
-        <button title="削除">🗑️</button>
+        ${
+          inGroupView
+            ? '<button class="group-remove" title="このグループから外す(連絡先は残ります)">➖</button>'
+            : ''
+        }
+        <button class="contact-del" title="削除">🗑️</button>
       </td>`;
     const checkbox = tr.querySelector('input[type="checkbox"]');
     checkbox.onchange = () => {
@@ -2065,12 +2279,25 @@ function renderContacts() {
       else state.selectedContacts.delete(c.id);
       updateBulkbar();
     };
-    const [mailBtn, delBtn] = tr.querySelectorAll('.actions button');
+    const mailBtn = tr.querySelector('.actions button');
+    const delBtn = tr.querySelector('.actions .contact-del');
     mailBtn.onclick = (e) => {
       e.stopPropagation();
       switchView('mail');
       openCompose({ to: c.email });
     };
+    const removeBtn = tr.querySelector('.actions .group-remove');
+    if (removeBtn) {
+      removeBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await api('/api/contacts/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'tag-remove', ids: [c.id], tag: state.abookGroup }),
+        });
+        await reloadContacts();
+        toast(`「${c.name}」をグループから外しました`);
+      };
+    }
     delBtn.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(`「${c.name}」を削除しますか?`)) return;
@@ -2090,6 +2317,66 @@ function renderContacts() {
     state.abookGroup === '__none' ? '未分類' : state.abookGroup || 'すべて';
   setStatus(`アドレス帳 (${groupLabel}): ${filtered.length} 件`);
 }
+
+// グループタブ上部のバー(メンバー追加・一斉メール・グループ編集)
+function renderGroupAddbar() {
+  const bar = $('#group-addbar');
+  const show =
+    state.abookTab === 'groups' && state.abookGroup && state.abookGroup !== '__none';
+  bar.hidden = !show;
+  if (!show) return;
+  const members = state.contacts.filter((c) => c.tags?.includes(state.abookGroup));
+  $('#group-addbar-label').textContent = `🏷️ ${state.abookGroup} (${members.length}人)`;
+  // 追加候補 = まだメンバーでない連絡先
+  const list = $('#group-add-list');
+  list.innerHTML = '';
+  for (const c of state.contacts) {
+    if (c.tags?.includes(state.abookGroup)) continue;
+    const opt = document.createElement('option');
+    opt.value = `${c.name} <${c.email}>`;
+    list.appendChild(opt);
+  }
+  $('#group-add-input').value = '';
+}
+
+async function groupAddMember() {
+  const raw = $('#group-add-input').value.trim();
+  if (!raw) return toast('追加する連絡先を入力してください');
+  const email = extractEmail(raw).toLowerCase();
+  const q = raw.toLowerCase();
+  // 「名前 <メール>」形式 → メール一致、そうでなければ名前/メールの部分一致で特定
+  let target = state.contacts.find((c) => c.email.toLowerCase() === email);
+  if (!target) {
+    const hits = state.contacts.filter(
+      (c) => c.name.toLowerCase().includes(q) || c.email.toLowerCase().includes(q)
+    );
+    if (hits.length === 1) target = hits[0];
+    else if (hits.length > 1) return toast('候補が複数あります。リストから選んでください');
+  }
+  if (!target) return toast('連絡先が見つかりません');
+  if (target.tags?.includes(state.abookGroup)) return toast('すでにメンバーです');
+  await api('/api/contacts/bulk', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'tag-add', ids: [target.id], tag: state.abookGroup }),
+  });
+  await reloadContacts();
+  toast(`「${target.name}」を「${state.abookGroup}」に追加しました`);
+}
+
+$('#group-add-btn').onclick = () => groupAddMember().catch((e) => toast(`⚠️ ${e.message}`));
+$('#group-add-input').onkeydown = (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    groupAddMember().catch((err) => toast(`⚠️ ${err.message}`));
+  }
+};
+$('#group-addbar-mail').onclick = () => {
+  const members = state.contacts.filter((c) => c.tags?.includes(state.abookGroup));
+  if (!members.length) return toast('メンバーがいません');
+  switchView('mail');
+  openCompose({ to: members.map((c) => c.email).join(', ') });
+};
+$('#group-addbar-edit').onclick = () => openGroupDialog(state.abookGroup);
 
 // 一括操作バー
 function updateBulkbar() {
@@ -2145,8 +2432,10 @@ $('#contact-search').oninput = () => renderContacts();
 let editingGroupName = null;
 
 function openGroupDialog(groupName) {
+  // groupName が null なら新しいグループの作成
   editingGroupName = groupName;
-  $('#group-name').value = groupName;
+  $('#group-name').value = groupName || '';
+  $('#group-delete-btn').hidden = !groupName;
   const list = $('#group-members');
   list.innerHTML = '';
   for (const c of state.contacts) {
@@ -2154,7 +2443,7 @@ function openGroupDialog(groupName) {
     row.className = 'group-member-row';
     row.innerHTML = `
       <input type="checkbox" data-contact-id="${c.id}" ${
-        c.tags?.includes(groupName) ? 'checked' : ''
+        groupName && c.tags?.includes(groupName) ? 'checked' : ''
       }>
       ${c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''}
       <span>${escapeHtml(c.name)}</span>
@@ -2209,8 +2498,12 @@ $('#group-form').onsubmit = async (e) => {
       }
     }
     $('#group-dialog').close();
+    // グループタブで見ていたグループの改名・新規作成に選択を追随させる
+    if (state.abookTab === 'groups' && (state.abookGroup === editingGroupName || !editingGroupName)) {
+      state.abookGroup = newName;
+    }
     await reloadContacts();
-    toast('グループを更新しました');
+    toast(editingGroupName ? 'グループを更新しました' : `グループ「${newName}」を作成しました`);
   } catch (err) {
     errEl.textContent = err.message;
   }
