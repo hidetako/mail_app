@@ -179,7 +179,10 @@ function startSmtp(received) {
     disabledCommands: ['STARTTLS'],
     allowInsecureAuth: true,
     onAuth(auth, session, cb) {
-      if (auth.username === USER && auth.password === PASS) {
+      if (
+        (auth.username === USER && auth.password === PASS) ||
+        (auth.username === POP_USER && auth.password === POP_PASS)
+      ) {
         return cb(null, { user: auth.username });
       }
       cb(new Error('auth failed'));
@@ -999,7 +1002,7 @@ async function imapCheck(fn) {
     await page.click('#folder-pane .account-row:has-text("GMOテスト")');
     await page.waitForSelector('#list-items tr:has-text("Invoice for July")', { timeout: 15000 });
     const popFolders = await page.textContent('#folder-pane');
-    assert(popFolders.includes('受信トレイ'), 'POP3アカウントは受信トレイのみ表示');
+    assert(popFolders.includes('受信トレイ'), 'POP3アカウントの受信トレイが表示される');
     const popRows = await page.$$('#list-items tr[data-uid]');
     assert(popRows.length === 2, `POP3のメールが受信できる (実際: ${popRows.length} 件)`);
 
@@ -2049,18 +2052,21 @@ async function imapCheck(fn) {
       Boolean(taroFoldersStillOpen),
       '別のアカウントを開いても前のアカウントのフォルダツリーは開いたまま'
     );
-    // ▸/▾ で選択を変えずに開閉できる
+    // ▸/▾ で選択を変えずに開閉できる(太郎のツリーの分だけフォルダ数が減る)
+    const foldersBothOpen = await page.$$eval('#folder-pane .folder', (els) => els.length);
     await page.click('#folder-pane .account-row:has-text("テスト 太郎") .twisty');
     await page.waitForFunction(
-      () => !document.querySelector('#folder-pane .folder') ||
-        ![...document.querySelectorAll('#folder-pane .folder')].some((f) =>
-          f.textContent.includes('送信済み')
-        ),
+      (n) => document.querySelectorAll('#folder-pane .folder').length < n,
+      foldersBothOpen,
       { timeout: 5000 }
     );
     assert(true, '▾ をクリックするとツリーを折りたためる');
     await page.click('#folder-pane .account-row:has-text("テスト 太郎") .twisty');
-    await page.waitForSelector('#folder-pane .folder:has-text("送信済み")', { timeout: 5000 });
+    await page.waitForFunction(
+      (n) => document.querySelectorAll('#folder-pane .folder').length === n,
+      foldersBothOpen,
+      { timeout: 5000 }
+    );
     assert(true, '▸ をクリックするとツリーが再び開く(選択は変わらない)');
 
     // フォルダ右クリック → まとめて既読
@@ -2533,6 +2539,93 @@ async function imapCheck(fn) {
       els.findIndex((el) => el.classList.contains('selected'))
     );
     assert(stillSecond === 1, '検索欄にフォーカス中は↓キーで選択が動かない');
+
+    console.log('== 32. POP3アカウントにも送信済み・ゴミ箱(ローカル管理) ==');
+    const cfgFinal = await fetch(`http://localhost:${APP_PORT}/api/config`).then((r) => r.json());
+    const gmoAcc = cfgFinal.accounts.find((a) => a.email === POP_USER);
+    const gmoBoxes = await fetch(
+      `http://localhost:${APP_PORT}/api/mailboxes?account=${gmoAcc.id}`
+    ).then((r) => r.json());
+    assert(
+      gmoBoxes.some((b) => b.specialUse === '\\Sent') &&
+        gmoBoxes.some((b) => b.specialUse === '\\Trash'),
+      `POP3アカウントにも送信済み・ゴミ箱フォルダが出る (実際: ${gmoBoxes.map((b) => b.name).join('/')})`
+    );
+
+    // 太郎のツリーを畳んで GMO のフォルダだけにする(同名フォルダの混同を避ける)
+    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 15000 });
+    if (await page.$('#folder-pane .folder:has-text("すべてのメール")')) {
+      // (万一他のツリーが開いていても畳む)
+    }
+    await page.waitForTimeout(500); // フォルダペインの再描画が落ち着くのを待つ
+    const taroExpanded = await page.$eval(
+      '#folder-pane .account-row:has-text("テスト 太郎") .twisty',
+      (el) => el.textContent.includes('▾')
+    );
+    if (taroExpanded) {
+      await page.click('#folder-pane .account-row:has-text("テスト 太郎") .twisty');
+    }
+    await page.waitForFunction(
+      () =>
+        [...document.querySelectorAll('#folder-pane .folder')].filter((f) =>
+          f.textContent.includes('送信済み')
+        ).length === 1,
+      { timeout: 5000 }
+    );
+
+    // POP3 アカウントから送信 → ローカルの「送信済み」に入る
+    const cw32 = await composeWin(() => page.click('#compose-btn'));
+    await cw32.selectOption('#compose-from', gmoAcc.id);
+    await cw32.fill('#compose-to', 'bob@example.com');
+    await cw32.fill('#compose-subject', 'POP3送信テスト');
+    await cw32.fill('#compose-text', 'POP3からの送信本文です');
+    await closeWin(cw32, () => cw32.click('#compose-form button.primary'));
+    await page.click('#folder-pane .folder:has-text("送信済み")');
+    await page.waitForSelector('#list-items tr:has-text("POP3送信テスト")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("POP3送信テスト")');
+    await page.waitForSelector('#preview-pane .mail-body', { timeout: 10000 });
+    const popSentBody = await page.textContent('#preview-pane .mail-body');
+    assert(
+      popSentBody.includes('POP3からの送信本文です'),
+      'POP3の送信メールがローカルの「送信済み」に残り、開ける'
+    );
+
+    // POP3 の削除はまずローカルのゴミ箱へ → ゴミ箱内で完全削除
+    await page.click('#folder-pane .folder:has-text("受信トレイ") >> nth=0');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const popRowText = await page.textContent('#list-items tr[data-uid] >> nth=0');
+    await page.click('#list-items tr[data-uid] >> nth=0');
+    await page.waitForSelector('#delete-btn', { timeout: 10000 });
+    await page.click('#delete-btn');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 0,
+      { timeout: 10000 }
+    );
+    await page.click('#folder-pane .folder:has-text("ゴミ箱")');
+    // ゴミ箱には §15 で削除した分も含めて溜まっている
+    await page.waitForSelector('#list-items tr:has-text("Server maintenance")', {
+      timeout: 10000,
+    });
+    assert(true, `POP3の削除はローカルのゴミ箱へ移動する (${popRowText.trim().slice(0, 30)}…)`);
+    // ゴミ箱を全選択して一括削除 = 完全削除
+    await page.check('#mail-sel-all');
+    await page.waitForSelector('#mail-bulkbar:not([hidden])');
+    await page.click('#mail-bulk-delete');
+    await page.waitForFunction(
+      () => document.querySelector('#mail-bulkbar').hidden,
+      null,
+      { timeout: 15000 }
+    );
+    const trashLeft = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    assert(trashLeft === 0, `ゴミ箱の中で削除すると完全に消える (残: ${trashLeft})`);
+    const purgedIndex = JSON.parse(
+      fs.readFileSync(path.join(tmp, 'data', 'pop3', gmoAcc.id, 'index.json'), 'utf8')
+    );
+    assert(
+      Object.values(purgedIndex).every((m) => (m.folder || 'INBOX') !== 'Trash'),
+      'ローカルの保存領域からも消えている'
+    );
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {

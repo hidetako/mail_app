@@ -313,11 +313,33 @@ function savePop3Index(accountId, index) {
   fs.writeFileSync(indexPath, JSON.stringify(index));
 }
 
+// index.json の読み書きを直列化する(並行リクエストの「読んで書き戻す」が
+// 交錯すると、片方の変更がもう片方の古い内容で上書きされてしまうため)
+const pop3IndexQueues = new Map();
+
+function withPop3Index(accountId, fn) {
+  const prev = pop3IndexQueues.get(accountId) || Promise.resolve();
+  const next = prev.then(async () => {
+    const index = loadPop3Index(accountId);
+    const result = await fn(index);
+    savePop3Index(accountId, index);
+    return result;
+  });
+  pop3IndexQueues.set(accountId, next.catch(() => {}));
+  return next;
+}
+
 // サーバーから新着を取り込む(既存はスキップ)。失敗時は呼び出し側でキャッシュにフォールバック
 async function pop3Refresh(account) {
   const { dir } = pop3Paths(account.id);
   fs.mkdirSync(dir, { recursive: true });
-  const index = loadPop3Index(account.id);
+  return withPop3Index(account.id, async (index) => {
+    await pop3RefreshInto(account, dir, index);
+    return index;
+  });
+}
+
+async function pop3RefreshInto(account, dir, index) {
   await withPop3(account, async (client) => {
     const list = await client.uidl();
     const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-100); // 初回は新しい100件まで
@@ -347,8 +369,6 @@ async function pop3Refresh(account) {
       m.hasAttachment = false;
     }
   }
-  savePop3Index(account.id, index);
-  return index;
 }
 
 function addressToText(addr) {
@@ -1488,10 +1508,10 @@ const SPECIAL_ORDER = ['INBOX', '\\Drafts', '\\Sent', '\\Archive', '\\Junk', '\\
 
 app.get('/api/mailboxes', async (req, res, next) => {
   try {
-    // POP3 はフォルダの概念がないため受信トレイのみ
+    // POP3 はサーバーにフォルダが無いため、ローカル管理のフォルダを返す
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
-      return res.json([{ path: 'INBOX', name: '受信トレイ', delimiter: '/', specialUse: null }]);
+      return res.json(POP3_FOLDERS);
     }
     const boxes = await withImap(req.query.account, async (client) => {
       const list = await client.list();
@@ -1584,9 +1604,22 @@ function imapMsgToJson(msg) {
 
 const LIST_FETCH_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true };
 
+// POP3 のフォルダはローカル管理: 受信トレイのほか、送信済み・ゴミ箱を持つ
+const POP3_FOLDERS = [
+  { path: 'INBOX', name: '受信トレイ', delimiter: '/', specialUse: null },
+  { path: 'Sent', name: '送信済み', delimiter: '/', specialUse: '\\Sent' },
+  { path: 'Trash', name: 'ゴミ箱', delimiter: '/', specialUse: '\\Trash' },
+];
+
+function pop3Folder(entry) {
+  return entry.folder || 'INBOX';
+}
+
 // POP3のローカル取り込み分を検索・フィルタ
-function filterPop3Entries(account, index, q, unseenOnly) {
-  let entries = Object.entries(index).map(([id, m]) => ({ uid: id, ...m }));
+function filterPop3Entries(account, index, q, unseenOnly, folder = 'INBOX') {
+  let entries = Object.entries(index)
+    .map(([id, m]) => ({ uid: id, ...m }))
+    .filter((m) => pop3Folder(m) === folder);
   if (unseenOnly) entries = entries.filter((m) => !m.seen);
   if (q) {
     const lower = q.toLowerCase();
@@ -1624,15 +1657,19 @@ app.get('/api/messages', async (req, res, next) => {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
       let index;
-      try {
-        index = await pop3Refresh(account);
-      } catch (err) {
-        // サーバーに到達できなければ取り込み済みのメールで対応(2段構え)
-        index = loadPop3Index(account.id);
-        if (!Object.keys(index).length) throw err;
-        console.log(`POP3受信に失敗(キャッシュで表示): ${err.message}`);
+      if (mailbox === 'INBOX') {
+        try {
+          index = await pop3Refresh(account);
+        } catch (err) {
+          // サーバーに到達できなければ取り込み済みのメールで対応(2段構え)
+          index = loadPop3Index(account.id);
+          if (!Object.keys(index).length) throw err;
+          console.log(`POP3受信に失敗(キャッシュで表示): ${err.message}`);
+        }
+      } else {
+        index = loadPop3Index(account.id); // 送信済み・ゴミ箱はローカルのみ
       }
-      const entries = filterPop3Entries(account, index, q, unseenOnly);
+      const entries = filterPop3Entries(account, index, q, unseenOnly, mailbox);
       const total = entries.length;
       const messages = entries.slice((page - 1) * pageSize, page * pageSize).map((m) => ({
         uid: m.uid,
@@ -1643,7 +1680,6 @@ app.get('/api/messages', async (req, res, next) => {
         seen: m.seen,
         flagged: Boolean(m.flagged),
         needsReply: Boolean(m.needsReply),
-      hasAttachment: Boolean(m.hasAttachment),
         hasAttachment: Boolean(m.hasAttachment),
       }));
       return res.json({ total, page, pageSize, messages });
@@ -1702,15 +1738,14 @@ app.get('/api/messages/:uid', async (req, res, next) => {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
       const id = String(req.params.uid);
-      const index = loadPop3Index(account.id);
-      const entry = index[id];
       const emlPath = path.join(pop3Paths(account.id).dir, id + '.eml');
-      if (!entry || !fs.existsSync(emlPath)) {
+      if (!loadPop3Index(account.id)[id] || !fs.existsSync(emlPath)) {
         return res.status(404).json({ error: 'メールが見つかりません' });
       }
       const parsed = await simpleParser(fs.readFileSync(emlPath));
-      entry.seen = true;
-      savePop3Index(account.id, index);
+      await withPop3Index(account.id, (index) => {
+        if (index[id]) index[id].seen = true; // 開いたら既読(直列化して更新)
+      });
       return res.json({
         uid: id,
         subject: parsed.subject || '(件名なし)',
@@ -1927,13 +1962,15 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
-      const index = loadPop3Index(account.id);
-      const entry = index[String(req.params.uid)];
-      if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
-      for (const key of Object.keys(FLAG_NAMES)) {
-        if (body[key] !== undefined) entry[key] = Boolean(body[key]);
-      }
-      savePop3Index(account.id, index);
+      const found = await withPop3Index(account.id, (index) => {
+        const entry = index[String(req.params.uid)];
+        if (!entry) return false;
+        for (const key of Object.keys(FLAG_NAMES)) {
+          if (body[key] !== undefined) entry[key] = Boolean(body[key]);
+        }
+        return true;
+      });
+      if (!found) return res.status(404).json({ error: 'メールが見つかりません' });
       return res.json({ ok: true });
     }
     const uid = String(Number(req.params.uid));
@@ -1967,15 +2004,15 @@ app.post('/api/messages/bulk-flags', async (req, res, next) => {
   try {
     const account = getAccount(accountId);
     if (isPop3(account)) {
-      const index = loadPop3Index(account.id);
-      for (const id of uids) {
-        const entry = index[String(id)];
-        if (!entry) continue;
-        for (const key of Object.keys(FLAG_NAMES)) {
-          if (flags[key] !== undefined) entry[key] = Boolean(flags[key]);
+      await withPop3Index(account.id, (index) => {
+        for (const id of uids) {
+          const entry = index[String(id)];
+          if (!entry) continue;
+          for (const key of Object.keys(FLAG_NAMES)) {
+            if (flags[key] !== undefined) entry[key] = Boolean(flags[key]);
+          }
         }
-      }
-      savePop3Index(account.id, index);
+      });
       return res.json({ ok: true, count: uids.length });
     }
     const uidSet = uids.map((u) => String(Number(u))).join(',');
@@ -2006,24 +2043,36 @@ app.post('/api/messages/bulk-delete', async (req, res, next) => {
   try {
     const account = getAccount(accountId);
     if (isPop3(account)) {
-      const index = loadPop3Index(account.id);
+      const snapshot = loadPop3Index(account.id);
       const entries = uids
-        .map((id) => [String(id), index[String(id)]])
+        .map((id) => [String(id), snapshot[String(id)]])
         .filter(([, e]) => e);
+      const toTrash = entries.filter(([, e]) => pop3Folder(e) !== 'Trash');
+      const toPurge = entries.filter(([, e]) => pop3Folder(e) === 'Trash');
       // サーバー側の削除は1つの POP3 セッションでまとめて行う
-      await withPop3(account, async (client) => {
-        const list = await client.uidl();
-        for (const [, entry] of entries) {
-          const found = list.find((e) => e.uid === entry.uidl);
-          if (found) await client.dele(found.num);
-        }
-      }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
-      for (const [id] of entries) {
-        delete index[id];
-        fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
+      if (toTrash.length) {
+        await withPop3(account, async (client) => {
+          const list = await client.uidl();
+          for (const [, entry] of toTrash) {
+            const found = list.find((e) => e.uid === entry.uidl);
+            if (found) await client.dele(found.num);
+          }
+        }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
       }
-      savePop3Index(account.id, index);
-      return res.json({ ok: true, count: entries.length });
+      await withPop3Index(account.id, (index) => {
+        for (const [id] of toTrash) {
+          if (index[id]) index[id].folder = 'Trash'; // ローカルのゴミ箱へ
+        }
+        for (const [id] of toPurge) {
+          delete index[id];
+          fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
+        }
+      });
+      return res.json({
+        ok: true,
+        count: entries.length,
+        mode: toPurge.length && !toTrash.length ? 'purge' : 'trash',
+      });
     }
     const uidSet = uids.map((u) => String(Number(u))).join(',');
     const mode = await withImap(accountId, (client) =>
@@ -2041,15 +2090,16 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
-      const index = loadPop3Index(account.id);
-      let n = 0;
-      for (const entry of Object.values(index)) {
-        if (!entry.seen) {
-          entry.seen = true;
-          n++;
+      const n = await withPop3Index(account.id, (index) => {
+        let marked = 0;
+        for (const entry of Object.values(index)) {
+          if (!entry.seen && pop3Folder(entry) === mailbox) {
+            entry.seen = true;
+            marked++;
+          }
         }
-      }
-      savePop3Index(account.id, index);
+        return marked;
+      });
       return res.json({ ok: true, marked: n });
     }
     const marked = await withImap(req.query.account, async (client) => {
@@ -2194,17 +2244,24 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
       const id = String(req.params.uid);
-      const index = loadPop3Index(account.id);
-      const entry = index[id];
+      const entry = loadPop3Index(account.id)[id];
       if (!entry) return res.status(404).json({ error: 'メールが見つかりません' });
-      // POP3 にはフォルダが無いため完全削除(既に無ければローカルのみ削除)
-      await withPop3(account, async (client) => {
-        const list = await client.uidl();
-        const found = list.find((e) => e.uid === entry.uidl);
-        if (found) await client.dele(found.num);
-      }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
-      delete index[id];
-      savePop3Index(account.id, index);
+      if (pop3Folder(entry) !== 'Trash') {
+        // まずローカルのゴミ箱へ。サーバー側からは削除(再取り込みを防ぐ)
+        await withPop3(account, async (client) => {
+          const list = await client.uidl();
+          const found = list.find((e) => e.uid === entry.uidl);
+          if (found) await client.dele(found.num);
+        }).catch((err) => console.log(`POP3サーバー側の削除に失敗: ${err.message}`));
+        await withPop3Index(account.id, (index) => {
+          if (index[id]) index[id].folder = 'Trash';
+        });
+        return res.json({ ok: true, mode: 'trash' });
+      }
+      // ゴミ箱内での削除は完全削除
+      await withPop3Index(account.id, (index) => {
+        delete index[id];
+      });
       fs.rmSync(path.join(pop3Paths(account.id).dir, id + '.eml'), { force: true });
       return res.json({ ok: true, mode: 'purge' });
     }
@@ -2247,25 +2304,44 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
     })),
   });
 
-  // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い。POP3はフォルダが無いためスキップ)
+  // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い。
+  // POP3 はサーバーにフォルダが無いため、ローカルの「送信済み」に保存)
   try {
-    if (!isPop3(account)) {
+    const raw = [
+      `From: ${account.email || account.user}`,
+      `To: ${to}`,
+      ...(cc ? [`Cc: ${cc}`] : []),
+      `Subject: ${subject || ''}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: ${info.messageId}`,
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      text,
+    ].join('\r\n');
+    if (isPop3(account)) {
+      const { dir } = pop3Paths(account.id);
+      fs.mkdirSync(dir, { recursive: true });
+      const id = 'sent-' + crypto.randomUUID().replace(/-/g, '');
+      fs.writeFileSync(path.join(dir, id + '.eml'), raw);
+      await withPop3Index(account.id, (index) => {
+        index[id] = {
+          uidl: null,
+          folder: 'Sent',
+          seen: true,
+          subject: subject || '(件名なし)',
+          from: account.email || account.user,
+          to,
+          date: new Date().toISOString(),
+          hasAttachment: (attachments || []).length > 0,
+        };
+      });
+    } else {
       await withImap(account.id, async (client) => {
         const list = await client.list();
         const sent =
           list.find((b) => b.specialUse === '\\Sent') ||
           list.find((b) => /sent/i.test(b.path));
         if (sent) {
-          const raw = [
-            `From: ${account.email || account.user}`,
-            `To: ${to}`,
-            `Subject: ${subject || ''}`,
-            `Date: ${new Date().toUTCString()}`,
-            `Message-ID: ${info.messageId}`,
-            'Content-Type: text/plain; charset=utf-8',
-            '',
-            text,
-          ].join('\r\n');
           await client.append(sent.path, raw, ['\\Seen']);
         }
       });
@@ -2590,7 +2666,9 @@ app.get('/api/unread-counts', async (req, res) => {
       .map(async (a) => {
         try {
           if (isPop3(a)) {
-            out[a.id] = Object.values(loadPop3Index(a.id)).filter((m) => !m.seen).length;
+            out[a.id] = Object.values(loadPop3Index(a.id)).filter(
+              (m) => !m.seen && pop3Folder(m) === 'INBOX'
+            ).length;
           } else {
             out[a.id] = await withImapAccount(a, async (client) => {
               const st = await client.status('INBOX', { unseen: true });
