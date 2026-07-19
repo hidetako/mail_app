@@ -1122,16 +1122,38 @@ async function pushToClient(client, account) {
         !localDefs.some((l) => accountSyncKey(l) === key)
       );
     });
+    // セクションごとに「新しい方」を残して書き戻す。
+    // 丸ごと置き換えると、まだ最新を取り込んでいないPCの保存で
+    // サーバー上の署名・アドレス帳・AI設定が古い内容に戻ってしまう
+    const localStamps = getSyncStamps(config);
+    const remoteStamps = remoteDoc?.stamps || {};
+    const remoteNewer = (sec) => (remoteStamps[sec] || 0) > (localStamps[sec] || 0);
     const doc = {
       type: 'simple-sync-mail-settings',
       version: 1,
-      stamps: getSyncStamps(config),
+      stamps: {
+        accounts: Math.max(localStamps.accounts || 0, remoteStamps.accounts || 0),
+        contacts: remoteNewer('contacts') ? remoteStamps.contacts : localStamps.contacts || 0,
+        ai: remoteNewer('ai') ? remoteStamps.ai : localStamps.ai || 0,
+        signatures: remoteNewer('signatures')
+          ? remoteStamps.signatures
+          : localStamps.signatures || 0,
+      },
       accounts: [...localDefs, ...remoteOnlyDefs],
-      contacts: loadContacts(),
-      aiPatterns: config.ai?.patterns || [],
-      signatures: Object.fromEntries(
-        config.accounts.map((a) => [a.email || a.user, a.signature || ''])
-      ),
+      contacts:
+        remoteNewer('contacts') && Array.isArray(remoteDoc?.contacts)
+          ? remoteDoc.contacts
+          : loadContacts(),
+      aiPatterns:
+        remoteNewer('ai') && Array.isArray(remoteDoc?.aiPatterns) && remoteDoc.aiPatterns.length
+          ? remoteDoc.aiPatterns
+          : config.ai?.patterns || [],
+      signatures:
+        remoteNewer('signatures') && remoteDoc?.signatures
+          ? remoteDoc.signatures
+          : Object.fromEntries(
+              config.accounts.map((a) => [a.email || a.user, a.signature || ''])
+            ),
     };
     // 多バイト安全のため base64 で格納
     const body = Buffer.from(JSON.stringify(doc), 'utf8')

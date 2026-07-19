@@ -380,6 +380,8 @@ async function imapCheck(fn) {
   let appProcD = null;
   let appProcE = null;
   let appProcF = null;
+  let appProcG = null;
+  let appProcH = null;
   let imapServer2 = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
@@ -2710,6 +2712,73 @@ async function imapCheck(fn) {
       '他のアカウント定義も別サーバー経由で降りてくる'
     );
 
+    console.log('== 34. 署名を持たないPCの保存でサーバーの署名が消えない ==');
+    // サーバー上のドキュメントを最新にしておく(署名・アドレス帳入り)
+    await fetch(`http://localhost:${APP_PORT}/api/sync/now`, { method: 'POST' });
+    // PC-G: 署名なしの新PC。取り込み前に保存(push)だけが走る状況を作る
+    const dataDirG = path.join(tmp, 'dataG');
+    fs.mkdirSync(dataDirG, { recursive: true });
+    appProcG = await startApp({
+      PORT: '3992',
+      DATA_DIR: dataDirG,
+      HOME: dataDirG,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1', // 自動pullなし。ただしアカウント保存時のpushは走る
+    });
+    await fetch('http://localhost:3992/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 3500)); // markSyncの遅延push(2秒)を待つ
+
+    // PC-H: さらに新しいPC。サーバーのドキュメントから署名・アドレス帳が取れるか
+    const dataDirH = path.join(tmp, 'dataH');
+    fs.mkdirSync(dataDirH, { recursive: true });
+    appProcH = await startApp({
+      PORT: '3991',
+      DATA_DIR: dataDirH,
+      HOME: dataDirH,
+      NO_BROWSER: '1',
+      SYNC_INTERVAL_MS: '600000',
+    });
+    await fetch('http://localhost:3991/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    let sigH = '';
+    let contactsH = [];
+    for (let i = 0; i < 30; i++) {
+      const cfgH = await fetch('http://localhost:3991/api/config').then((r) => r.json());
+      sigH = cfgH.accounts.find((a) => a.email === USER)?.signature || '';
+      contactsH = await fetch('http://localhost:3991/api/contacts').then((r) => r.json());
+      if (sigH && contactsH.length) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(
+      sigH.includes('〇〇病院'),
+      `署名なしPCの保存後でも、署名が新PCに同期される (実際: ${JSON.stringify(sigH.slice(0, 20))})`
+    );
+    assert(
+      contactsH.length > 0,
+      `アドレス帳もサーバー上で保持される (実際: ${contactsH.length} 件)`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
@@ -2727,6 +2796,8 @@ async function imapCheck(fn) {
     if (appProcD) appProcD.kill();
     if (appProcE) appProcE.kill();
     if (appProcF) appProcF.kill();
+    if (appProcG) appProcG.kill();
+    if (appProcH) appProcH.kill();
     if (imapServer2) imapServer2.close();
     imapServer.close();
     smtpServer.close();
