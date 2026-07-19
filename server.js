@@ -1030,6 +1030,7 @@ async function pullFromClient(client) {
         const key = accountSyncKey(r);
         if (!key || tombs.has(key) || !r.imap?.host || !r.smtp?.host) continue;
         const local = config.accounts.find((a) => accountSyncKey(a) === key);
+        if (local && r.type === undefined) continue; // 古い形式のデータで受信方式(POP3等)を上書きしない
         if (!local) {
           config.accounts.push({
             id: crypto.randomUUID(),
@@ -1207,11 +1208,14 @@ app.post('/api/sync/now', async (req, res) => {
 
 // ---- API: 設定・アカウント ----
 
+const APP_VERSION = require('./package.json').version;
+
 app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
+    version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)
   });
 });
 

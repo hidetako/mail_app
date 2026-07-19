@@ -2710,6 +2710,10 @@ async function imapCheck(fn) {
       '他のアカウント定義も別サーバー経由で降りてくる'
     );
 
+    // バージョン表示(更新の反映確認用)
+    const verText = await page.textContent('#app-version');
+    assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

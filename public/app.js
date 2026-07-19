@@ -3211,6 +3211,7 @@ async function init() {
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
   state.accounts = config.accounts;
+  if (config.version) $('#app-version').textContent = `v${config.version}`;
 
   // 別ウィンドウ(メール表示)モード
   if (state.standalone === 'msg') {

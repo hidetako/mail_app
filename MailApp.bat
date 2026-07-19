@@ -16,6 +16,14 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem Auto-update to the latest version on every launch (skipped if git is missing)
+where git >nul 2>nul
+if not errorlevel 1 if exist .git (
+  echo Checking for updates...
+  git pull --ff-only
+  if exist node_modules call npm install --no-fund --no-audit >nul 2>nul
+)
+
 if not exist node_modules (
   echo First run: installing dependencies. This takes a minute...
   call npm install --no-fund --no-audit
