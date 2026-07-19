@@ -954,16 +954,14 @@ function scheduleSyncPush() {
   }, 2000);
 }
 
-function getSyncAccount() {
-  // 設定同期はフォルダを使うため IMAP アカウントのみ対象
+// 設定同期はフォルダを使うため IMAP アカウントのみ対象。
+// 「最初の1つ」だけに頼ると、PCごとにパスワードを入れたアカウントが違うとき
+// お互い別のサーバーを見てしまい永遠に同期しない。そのため
+// パスワード設定済みの全IMAPアカウントに保存し、全てから取り込む
+// (どれか1つでも共通のアカウントがあれば同期が成立する)
+function getSyncAccounts() {
   const config = loadConfig();
-  return config.accounts.find((a) => a.pass && !isPop3(a)) || null;
-}
-
-async function withSyncImap(fn) {
-  const account = getSyncAccount();
-  if (!account) return null;
-  return withImapAccount(account, fn); // 接続プールを共用
+  return config.accounts.filter((a) => a.pass && !isPop3(a));
 }
 
 async function fetchRemoteSyncDoc(client) {
@@ -994,9 +992,27 @@ async function fetchRemoteSyncDoc(client) {
   }
 }
 
-// サーバー → このPC(新しいセクションだけ取り込む)
+// サーバー → このPC(全アカウントのサーバーから取り込み、新しいセクションだけ適用)
 async function syncPull() {
-  return withSyncImap(async (client) => {
+  const result = { changed: false, via: [], errors: [] };
+  const accounts = getSyncAccounts();
+  for (const account of accounts) {
+    try {
+      const changed = await withImapAccount(account, (client) => pullFromClient(client));
+      result.via.push(account.email || account.user);
+      if (changed) result.changed = true;
+    } catch (e) {
+      result.errors.push(`${account.email || account.user}: ${e.message}`);
+    }
+  }
+  if (accounts.length && !result.via.length) {
+    throw new Error(result.errors.join(' / '));
+  }
+  return result;
+}
+
+async function pullFromClient(client) {
+  {
     const { doc } = await fetchRemoteSyncDoc(client);
     if (!doc || doc.type !== 'simple-sync-mail-settings') return false;
     const config = loadConfig();
@@ -1070,12 +1086,25 @@ async function syncPull() {
       console.log('設定同期: サーバーから最新の設定を取り込みました');
     }
     return changed;
-  });
+  }
 }
 
-// このPC → サーバー
+// このPC → サーバー(全アカウントのサーバーへ保存)
 async function syncPush() {
-  return withSyncImap(async (client, account) => {
+  let pushed = false;
+  for (const account of getSyncAccounts()) {
+    try {
+      await withImapAccount(account, (client) => pushToClient(client, account));
+      pushed = true;
+    } catch (e) {
+      console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${e.message}`);
+    }
+  }
+  return pushed;
+}
+
+async function pushToClient(client, account) {
+  {
     await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
     const { doc: remoteDoc, uids: oldUids } = await fetchRemoteSyncDoc(client);
     const config = loadConfig();
@@ -1128,7 +1157,7 @@ async function syncPush() {
       }
     }
     return true;
-  });
+  }
 }
 
 // 同期機能より前に作られたデータにタイムスタンプを付けてサーバーへ載せる
@@ -1163,9 +1192,14 @@ function bootstrapSyncStamps() {
 // 手動同期(受信→送信)
 app.post('/api/sync/now', async (req, res) => {
   try {
-    const pulled = await syncPull();
+    const r = await syncPull();
     await syncPush();
-    res.json({ ok: true, pulled: Boolean(pulled) });
+    res.json({
+      ok: true,
+      pulled: Boolean(r?.changed),
+      via: r?.via || [], // どのアカウントのサーバー経由で同期したか(診断用)
+      errors: r?.errors || [],
+    });
   } catch (err) {
     res.status(502).json({ error: `設定同期に失敗しました: ${err.message}` });
   }

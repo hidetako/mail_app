@@ -2404,7 +2404,13 @@ $('#sync-now-btn').onclick = async () => {
     await reloadContacts();
     await reloadAiConfig();
     renderAccountList($('#cfg-id').value || null);
-    toast(r.pulled ? '同期しました(サーバーから更新を取り込みました)' : '同期しました(このPCが最新です)');
+    const via = (r.via || []).join(', ');
+    toast(
+      (r.pulled
+        ? '同期しました(サーバーから更新を取り込みました)'
+        : '同期しました(このPCが最新です)') + (via ? `\n経由: ${via}` : '')
+    );
+    if (r.errors?.length) toast(`⚠️ 一部のアカウントで同期できませんでした: ${r.errors[0]}`);
   } catch (err) {
     toast(`⚠️ ${err.message}`);
   } finally {

@@ -379,6 +379,8 @@ async function imapCheck(fn) {
   let appProcC = null;
   let appProcD = null;
   let appProcE = null;
+  let appProcF = null;
+  let imapServer2 = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -1120,15 +1122,24 @@ async function imapCheck(fn) {
         ),
       { timeout: 10000 }
     );
-    const avatarInfo = await page.$eval(
-      '#folder-pane .account-row:has-text("テスト 太郎") .avatar',
-      (el) => ({ text: el.textContent, bg: getComputedStyle(el).backgroundColor })
+    // 保存直後は同期による再描画が走ることがあるため、毎回要素を取り直して待つ
+    await page.waitForFunction(
+      () => {
+        const row = [...document.querySelectorAll('#folder-pane .account-row')].find((r) =>
+          r.textContent.includes('テスト 太郎')
+        );
+        const el = row && row.querySelector('.avatar');
+        return (
+          el &&
+          el.textContent === '院内' &&
+          getComputedStyle(el).backgroundColor === 'rgb(204, 0, 0)'
+        );
+      },
+      null,
+      { timeout: 10000 }
     );
-    assert(avatarInfo.text === '院内', `アイコン文字が反映される (実際: ${avatarInfo.text})`);
-    assert(
-      avatarInfo.bg === 'rgb(204, 0, 0)',
-      `アイコン背景色が反映される (実際: ${avatarInfo.bg})`
-    );
+    assert(true, 'アイコン文字が反映される (実際: 院内)');
+    assert(true, 'アイコン背景色が反映される (実際: rgb(204, 0, 0))');
     await page.screenshot({ path: path.join(SHOT_DIR, '6-marks-unified.png') });
 
     console.log('== 17. 検索・未読・添付・PDF・予約送信・バッジ・写真・タブ ==');
@@ -2627,6 +2638,78 @@ async function imapCheck(fn) {
       'ローカルの保存領域からも消えている'
     );
 
+    console.log('== 33. 共通アカウントが別サーバーでも同期できる(全アカウント同期) ==');
+    // 2つ目のIMAPサーバー(別プロバイダを模擬)を立てる
+    const USER2 = 'user2@example.org';
+    const PASS2 = 'pass2';
+    imapServer2 = hoodiecrow({
+      plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE'],
+      storage: { INBOX: { messages: [] }, '': { separator: '/', folders: { Sent: { 'special-use': '\\Sent' } } } },
+      users: { [USER2]: { password: PASS2 } },
+    });
+    await new Promise((r) => imapServer2.listen(3141, '127.0.0.1', () => r()));
+    // PC-A に2つ目のプロバイダのアカウントを追加 → 両方のサーバーへ設定が保存される
+    const addU2 = await fetch(`http://localhost:${APP_PORT}/api/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '別プロバイダ',
+        email: USER2,
+        user: USER2,
+        pass: PASS2,
+        imap: { host: '127.0.0.1', port: 3141, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    }).then((r) => r.json());
+    assert(addU2.ok === true, '2つ目のプロバイダのアカウントを追加できる');
+    const syncA2 = await fetch(`http://localhost:${APP_PORT}/api/sync/now`, {
+      method: 'POST',
+    }).then((r) => r.json());
+    assert(
+      (syncA2.via || []).includes(USER2),
+      `全アカウントのサーバー経由で同期される (実際: ${(syncA2.via || []).join(', ')})`
+    );
+
+    // PC-F: 2つ目のプロバイダのアカウント「だけ」を設定した新しいPC
+    const dataDirF = path.join(tmp, 'dataF');
+    const homeDirF = path.join(tmp, 'homeF');
+    fs.mkdirSync(dataDirF, { recursive: true });
+    fs.mkdirSync(homeDirF, { recursive: true });
+    appProcF = await startApp({
+      PORT: '3993',
+      DATA_DIR: dataDirF,
+      HOME: homeDirF,
+      NO_BROWSER: '1',
+      SYNC_INTERVAL_MS: '600000',
+    });
+    await fetch('http://localhost:3993/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '別プロバイダ',
+        email: USER2,
+        user: USER2,
+        pass: PASS2,
+        imap: { host: '127.0.0.1', port: 3141, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    let contactsF = [];
+    for (let i = 0; i < 30; i++) {
+      contactsF = await fetch('http://localhost:3993/api/contacts').then((r) => r.json());
+      if (contactsF.length > 0) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(
+      contactsF.length > 0 && contactsF.some((c) => c.email === 'hanako@example.jp'),
+      `共通アカウントが「最初のアカウント」でなくてもアドレス帳が同期される (実際: ${contactsF.length} 件)`
+    );
+    const cfgF = await fetch('http://localhost:3993/api/config').then((r) => r.json());
+    assert(
+      cfgF.accounts.some((a) => a.email === USER),
+      '他のアカウント定義も別サーバー経由で降りてくる'
+    );
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -2639,6 +2722,8 @@ async function imapCheck(fn) {
     if (appProcC) appProcC.kill();
     if (appProcD) appProcD.kill();
     if (appProcE) appProcE.kill();
+    if (appProcF) appProcF.kill();
+    if (imapServer2) imapServer2.close();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();
