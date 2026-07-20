@@ -1828,6 +1828,23 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   }
 }
 
+// 既知のアドレスなら「登録名 <アドレス>」の形で表示する
+function formatRecipient(part) {
+  const token = part.trim();
+  if (!token || token.includes('<')) return token; // すでに名前付きならそのまま
+  const email = extractEmail(token).toLowerCase();
+  const c = state.contacts.find((x) => x.email.toLowerCase() === email);
+  return c ? `${c.name} <${c.email}>` : token;
+}
+
+function formatRecipientList(text) {
+  return String(text || '')
+    .split(',')
+    .map(formatRecipient)
+    .filter(Boolean)
+    .join(', ');
+}
+
 function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.replyContext = replyContext;
   state.composeDraftId = opts.draftId || null;
@@ -1847,9 +1864,10 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
     return;
   }
   if (prefill.account) select.value = prefill.account; // 下書きの差出人を復元
-  $('#compose-to').value = prefill.to || '';
-  $('#compose-cc').value = prefill.cc || '';
-  $('#compose-bcc').value = prefill.bcc || '';
+  // 宛先・CC・BCC はアドレス帳に登録があれば「登録名 <アドレス>」で表示
+  $('#compose-to').value = formatRecipientList(prefill.to);
+  $('#compose-cc').value = formatRecipientList(prefill.cc);
+  $('#compose-bcc').value = formatRecipientList(prefill.bcc);
   $('#compose-subject').value = prefill.subject || '';
 
   // 差出人アカウントの署名を自動挿入(返信時は引用の前)。下書きは保存時のまま復元

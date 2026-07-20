@@ -2953,6 +2953,27 @@ async function imapCheck(fn) {
     );
     assert(true, '統合トレイでもスクロールで続きが読み込まれる');
 
+    console.log('== 37. 返信時、既知のアドレスは登録名で表示される ==');
+    await fetch(`http://localhost:${APP_PORT}/api/contacts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'リンク 太郎', email: 'linky@example.com' }),
+    });
+    await page.evaluate(() => reloadContacts());
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.fill('#mail-search', 'Link test text');
+    await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Link test text")');
+    await page.waitForSelector('#reply-btn', { timeout: 10000 });
+    const cw37 = await composeWin(() => page.click('#reply-btn'));
+    const namedTo = await cw37.inputValue('#compose-to');
+    assert(
+      namedTo === 'リンク 太郎 <linky@example.com>',
+      `返信の宛先が登録名付きで表示される (実際: ${namedTo})`
+    );
+    await closeWin(cw37, () => cw37.click('#compose-dialog .cancel'));
+    await page.fill('#mail-search', '');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
