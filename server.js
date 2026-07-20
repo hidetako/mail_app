@@ -2635,80 +2635,132 @@ async function processOutbox() {
   if (changed) saveOutbox(remaining);
 }
 
-// ---- 要返信ビュー(全アカウント横断) ----
+// ---- スマートビュー(全アカウント横断: 要返信・重要・未読・送信済み) ----
 
+const SMART_KINDS = ['needsReply', 'flagged', 'unread', 'sent'];
+
+async function smartMessagesFor(account, kind) {
+  if (isPop3(account)) {
+    const index = loadPop3Index(account.id);
+    const folder = kind === 'sent' ? 'Sent' : 'INBOX';
+    return filterPop3Entries(account, index, '', false, folder)
+      .filter((m) => {
+        if (kind === 'needsReply') return m.needsReply;
+        if (kind === 'flagged') return m.flagged;
+        if (kind === 'unread') return !m.seen;
+        return true; // sent はフォルダ全件(新しい順に後で50件へ絞る)
+      })
+      .slice(0, 50)
+      .map((m) => ({
+        uid: m.uid,
+        mailbox: folder,
+        subject: m.subject,
+        from: m.from,
+        to: m.to,
+        date: m.date,
+        seen: Boolean(m.seen),
+        flagged: Boolean(m.flagged),
+        needsReply: Boolean(m.needsReply),
+        hasAttachment: Boolean(m.hasAttachment),
+      }));
+  }
+  return withImapAccount(account, async (client) => {
+    // 対象フォルダ: sent は送信済みフォルダ、それ以外は受信トレイ
+    let mailbox = 'INBOX';
+    if (kind === 'sent') {
+      const list = await client.list();
+      const sent =
+        list.find((b) => b.specialUse === '\\Sent') || list.find((b) => /sent/i.test(b.path));
+      if (!sent) return [];
+      mailbox = sent.path;
+    }
+    const lock = await client.getMailboxLock(mailbox);
+    try {
+      const messages = [];
+      if (kind === 'sent') {
+        const total = client.mailbox.exists;
+        if (!total) return [];
+        const start = Math.max(1, total - 50 + 1);
+        for await (const m of client.fetch(`${start}:${total}`, LIST_FETCH_FIELDS)) {
+          messages.push({ ...imapMsgToJson(m), mailbox });
+        }
+        return messages;
+      }
+      let uids = [];
+      if (kind === 'needsReply') {
+        try {
+          uids = await client.search({ keyword: 'NeedsReply' }, { uid: true });
+        } catch {}
+        if (!uids.length) {
+          // KEYWORD検索非対応サーバー向けフォールバック: 最新200件のフラグを見る
+          const total = client.mailbox.exists;
+          if (total) {
+            const start = Math.max(1, total - 200 + 1);
+            for await (const m of client.fetch(`${start}:${total}`, { uid: true, flags: true })) {
+              if (m.flags.has('NeedsReply') || m.flags.has('$NeedsReply')) uids.push(m.uid);
+            }
+          }
+        }
+      } else if (kind === 'flagged') {
+        uids = (await client.search({ flagged: true }, { uid: true })) || [];
+      } else if (kind === 'unread') {
+        uids = (await client.search({ seen: false }, { uid: true })) || [];
+      }
+      uids = uids.slice(-100);
+      if (uids.length) {
+        for await (const m of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
+          messages.push({ ...imapMsgToJson(m), mailbox });
+        }
+      }
+      return messages;
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+async function smartList(kind) {
+  const config = loadConfig();
+  const targets = config.accounts.filter((a) => a.pass);
+  const results = await Promise.all(
+    targets.map(async (a) => {
+      try {
+        const messages = await smartMessagesFor(a, kind);
+        return messages.map((m) => ({
+          ...m,
+          account: {
+            id: a.id,
+            name: a.name || a.email || a.user,
+            type: a.type || 'imap',
+            avatarColor: a.avatarColor || '',
+            avatarText: a.avatarText || '',
+          },
+        }));
+      } catch {
+        return [];
+      }
+    })
+  );
+  return results.flat().sort((a, b) => new Date(b.date) - new Date(a.date));
+}
+
+app.get('/api/smart/:kind', async (req, res, next) => {
+  const kind = req.params.kind;
+  if (!SMART_KINDS.includes(kind)) {
+    return res.status(404).json({ error: '不明なビューです' });
+  }
+  try {
+    const all = await smartList(kind);
+    res.json({ total: all.length, page: 1, pageSize: all.length || 1, messages: all });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 旧エンドポイント互換(要返信ビュー)
 app.get('/api/needs-reply', async (req, res, next) => {
   try {
-    const config = loadConfig();
-    const targets = config.accounts.filter((a) => a.pass);
-    const results = await Promise.all(
-      targets.map(async (a) => {
-        try {
-          let messages = [];
-          if (isPop3(a)) {
-            const index = loadPop3Index(a.id);
-            messages = filterPop3Entries(a, index, '', false)
-              .filter((m) => m.needsReply)
-              .map((m) => ({
-                uid: m.uid,
-                subject: m.subject,
-                from: m.from,
-                to: m.to,
-                date: m.date,
-                seen: Boolean(m.seen),
-                flagged: Boolean(m.flagged),
-                needsReply: true,
-                hasAttachment: Boolean(m.hasAttachment),
-              }));
-          } else {
-            await withImapAccount(a, async (client) => {
-              const lock = await client.getMailboxLock('INBOX');
-              try {
-                let uids = [];
-                try {
-                  uids = await client.search({ keyword: 'NeedsReply' }, { uid: true });
-                } catch {}
-                if (!uids.length) {
-                  // KEYWORD検索非対応サーバー向けフォールバック: 最新200件のフラグを見る
-                  const total = client.mailbox.exists;
-                  if (total) {
-                    const start = Math.max(1, total - 200 + 1);
-                    for await (const m of client.fetch(`${start}:${total}`, {
-                      uid: true,
-                      flags: true,
-                    })) {
-                      if (m.flags.has('NeedsReply') || m.flags.has('$NeedsReply')) {
-                        uids.push(m.uid);
-                      }
-                    }
-                  }
-                }
-                if (uids.length) {
-                  for await (const m of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
-                    messages.push(imapMsgToJson(m));
-                  }
-                }
-              } finally {
-                lock.release();
-              }
-            });
-          }
-          return messages.map((m) => ({
-            ...m,
-            account: {
-              id: a.id,
-              name: a.name || a.email || a.user,
-              type: a.type || 'imap',
-              avatarColor: a.avatarColor || '',
-              avatarText: a.avatarText || '',
-            },
-          }));
-        } catch {
-          return [];
-        }
-      })
-    );
-    const all = results.flat().sort((a, b) => new Date(b.date) - new Date(a.date));
+    const all = await smartList('needsReply');
     res.json({ total: all.length, page: 1, pageSize: all.length || 1, messages: all });
   } catch (err) {
     next(err);

@@ -2779,6 +2779,91 @@ async function imapCheck(fn) {
       `アドレス帳もサーバー上で保持される (実際: ${contactsH.length} 件)`
     );
 
+    console.log('== 35. 統合ビューのカスタマイズ(要返信・重要・未読・送信済み) ==');
+    await page.click('.tab[data-view="mail"]');
+    await page.waitForSelector('#mail-view:not([hidden])');
+    // 既定では要返信のみ
+    let smartRows = await page.$$eval('#folder-pane .smart-row', (els) =>
+      els.map((el) => el.textContent.trim())
+    );
+    assert(
+      smartRows.length === 1 && smartRows[0].includes('要返信'),
+      `既定の統合ビューは要返信のみ (実際: ${smartRows.join(' / ')})`
+    );
+    // ⚙ から重要・未読・送信済みを追加
+    await page.hover('#folder-pane .unified-row');
+    await page.click('#folder-pane .unified-row .smart-cfg');
+    await page.waitForSelector('#smartviews-dialog[open]');
+    await page.check('#smartviews-list input[data-view="flagged"]');
+    await page.check('#smartviews-list input[data-view="unread"]');
+    await page.check('#smartviews-list input[data-view="sent"]');
+    await page.click('#smartviews-dialog .cancel');
+    smartRows = await page.$$eval('#folder-pane .smart-row', (els) =>
+      els.map((el) => el.textContent.trim())
+    );
+    assert(smartRows.length === 4, `⚙で統合ビューを追加できる (実際: ${smartRows.join(' / ')})`);
+    const savedSmart = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).smartViews
+    );
+    assert(savedSmart.flagged && savedSmart.sent, '表示設定がこの端末に保存される');
+
+    // 重要ビュー: ★を付けたメールが全アカウント横断で出る
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Link test text") .mark-star');
+    await page.waitForSelector('#list-items tr:has-text("Link test text") .mark-star.on', {
+      timeout: 5000,
+    });
+    await page.click('#folder-pane .smart-row:has-text("重要")');
+    await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 15000 });
+    assert(true, '重要ビューに★付きメールが表示される');
+
+    // 未読ビュー
+    await imapCheck(async (client) => {
+      const raw = [
+        'From: smartunread@example.com',
+        'To: testuser@example.com',
+        'Subject: Smart unread test',
+        `Date: ${new Date().toUTCString()}`,
+        '',
+        'unread for smart view',
+      ].join('\r\n');
+      await client.append('INBOX', raw);
+    });
+    await page.click('#folder-pane .smart-row:has-text("未読")');
+    await page.waitForSelector('#list-items tr:has-text("Smart unread test")', {
+      timeout: 15000,
+    });
+    assert(true, '未読ビューに未読メールが表示される');
+
+    // 送信済みビュー: 全アカウントの送信済みが並び、開ける
+    await page.click('#folder-pane .smart-row:has-text("送信済み")');
+    await page.waitForSelector('#list-items tr:has-text("CC test")', { timeout: 15000 });
+    const sentViewText = await page.textContent('#list-items');
+    assert(
+      sentViewText.includes('POP3送信テスト'),
+      'POP3アカウントの送信済みもまとめて表示される'
+    );
+    await page.click('#list-items tr:has-text("CC test")');
+    await page.waitForSelector('#preview-pane .mail-body', { timeout: 10000 });
+    const sentBody = await page.textContent('#preview-pane .mail-body');
+    assert(sentBody.includes('CCのテスト'), '送信済みビューからメールを開ける(フォルダを自動判別)');
+
+    // ⚙で要返信を外せる
+    await page.hover('#folder-pane .unified-row');
+    await page.click('#folder-pane .unified-row .smart-cfg');
+    await page.waitForSelector('#smartviews-dialog[open]');
+    await page.uncheck('#smartviews-list input[data-view="needsReply"]');
+    await page.click('#smartviews-dialog .cancel');
+    const noNr = await page.$('#folder-pane .needsreply-row');
+    assert(!noNr, '⚙で統合ビューを非表示にもできる');
+    // 後続のためデフォルトに戻す
+    await page.hover('#folder-pane .unified-row');
+    await page.click('#folder-pane .unified-row .smart-cfg');
+    await page.waitForSelector('#smartviews-dialog[open]');
+    await page.check('#smartviews-list input[data-view="needsReply"]');
+    await page.click('#smartviews-dialog .cancel');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

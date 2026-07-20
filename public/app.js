@@ -57,10 +57,22 @@ function loadUi() {
     zoom: 100,
     threading: false,
     mailCols: {}, // 一覧の列幅 {subject, corr, date}(px)。未設定は自動
+    smartViews: { needsReply: true }, // 表示する統合ビュー(全アカウント横断)
     ...ui,
   };
   if (!state.ui.mailCols || typeof state.ui.mailCols !== 'object') state.ui.mailCols = {};
+  if (!state.ui.smartViews || typeof state.ui.smartViews !== 'object') {
+    state.ui.smartViews = { needsReply: true };
+  }
 }
+
+// 全アカウント横断のスマートビュー(⚙で表示を選べる)
+const SMART_VIEWS = [
+  { key: 'needsReply', icon: '↩', label: '要返信' },
+  { key: 'flagged', icon: '⭐', label: '重要' },
+  { key: 'unread', icon: '●', label: '未読' },
+  { key: 'sent', icon: '📤', label: '送信済み(全アカウント)' },
+];
 
 function applyTheme() {
   document.body.classList.toggle('dark', Boolean(state.ui.dark));
@@ -521,8 +533,11 @@ function renderFolderPane() {
     );
     const uni = document.createElement('div');
     uni.className = 'account-row unified-row' + (state.unified ? ' active-unified' : '');
-    uni.innerHTML = `<span class="avatar avatar-unified">📥</span><span class="label">すべての受信トレイ</span>${unreadBadge(totalUnread)}`;
-    uni.onclick = () => selectUnified();
+    uni.innerHTML = `<span class="avatar avatar-unified">📥</span><span class="label">すべての受信トレイ</span>${unreadBadge(totalUnread)}<span class="smart-cfg" title="表示する統合ビューを選ぶ">⚙</span>`;
+    uni.onclick = (e) => {
+      if (e.target.classList.contains('smart-cfg')) return openSmartViewsDialog();
+      selectUnified();
+    };
     uni.oncontextmenu = (e) => {
       e.preventDefault();
       showCtxMenu(e.clientX, e.clientY, [
@@ -534,18 +549,28 @@ function renderFolderPane() {
             }
           },
         },
+        { label: '⚙ 表示する統合ビューを選ぶ…', action: () => openSmartViewsDialog() },
       ]);
     };
     pane.appendChild(uni);
   }
 
-  // 要返信ビュー(全アカウント横断)
-  {
+  // スマートビュー(全アカウント横断。⚙で表示を選択)
+  for (const view of SMART_VIEWS) {
+    if (!state.ui.smartViews[view.key]) continue;
     const nr = document.createElement('div');
     nr.className =
-      'account-row needsreply-row' + (state.special === 'needsReply' ? ' active-unified' : '');
-    nr.innerHTML = `<span class="avatar avatar-unified">↩</span><span class="label">要返信</span>`;
-    nr.onclick = () => selectNeedsReply();
+      'account-row smart-row' +
+      (view.key === 'needsReply' ? ' needsreply-row' : '') +
+      (state.special === view.key ? ' active-unified' : '');
+    nr.innerHTML = `<span class="avatar avatar-unified">${view.icon}</span><span class="label">${view.label}</span>`;
+    nr.onclick = () => selectSmart(view.key);
+    nr.oncontextmenu = (e) => {
+      e.preventDefault();
+      showCtxMenu(e.clientX, e.clientY, [
+        { label: '⚙ 表示する統合ビューを選ぶ…', action: () => openSmartViewsDialog() },
+      ]);
+    };
     pane.appendChild(nr);
   }
 
@@ -675,14 +700,36 @@ async function markFolderRead(accId, mailbox, label) {
   }
 }
 
-function selectNeedsReply() {
-  state.special = 'needsReply';
+function selectSmart(key) {
+  state.special = key;
   state.unified = false;
   state.page = 1;
   state.selectedUid = null;
   clearPreview();
   renderFolderPane();
   loadMessages();
+}
+
+// 統合ビューの表示設定(この端末の好みとして保存)
+function openSmartViewsDialog() {
+  const list = $('#smartviews-list');
+  list.innerHTML = '';
+  for (const view of SMART_VIEWS) {
+    const row = document.createElement('label');
+    row.className = 'group-member-row';
+    row.innerHTML = `
+      <input type="checkbox" data-view="${view.key}" ${
+        state.ui.smartViews[view.key] ? 'checked' : ''
+      }>
+      <span>${view.icon} ${view.label}</span>`;
+    row.querySelector('input').onchange = (e) => {
+      state.ui.smartViews[view.key] = e.target.checked;
+      saveUi();
+      renderFolderPane();
+    };
+    list.appendChild(row);
+  }
+  $('#smartviews-dialog').showModal();
 }
 
 function selectUnified() {
@@ -754,9 +801,14 @@ function msgAccountId(msg) {
   return msg.account?.id || state.accountId;
 }
 
-// 表示中ビューでのメールボックス(統合・要返信ビューはINBOX固定)
+// 表示中ビューでのメールボックス(統合・スマートビューはINBOX基準)
 function viewMailbox() {
   return state.unified || state.special ? 'INBOX' : state.mailbox;
+}
+
+// メッセージの属するメールボックス(送信済みビューなどでは行ごとに異なる)
+function msgMailbox(msg) {
+  return msg.mailbox || viewMailbox();
 }
 
 // 差出人のアイコン: アドレス帳に写真があれば写真、なければイニシャル
@@ -939,7 +991,7 @@ async function toggleMark(msg, tr, key) {
   const next = !msg[key];
   await api(
     `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(msgAccountId(msg))}` +
-      `&mailbox=${encodeURIComponent(viewMailbox())}`,
+      `&mailbox=${encodeURIComponent(msgMailbox(msg))}`,
     { method: 'POST', body: JSON.stringify({ [key]: next }) }
   );
   msg[key] = next;
@@ -1025,7 +1077,7 @@ function openMessageWindow(msgMeta) {
   const accId = msgAccountId(msgMeta);
   const w = window.open(
     `?standalone=msg&account=${encodeURIComponent(accId)}` +
-      `&mailbox=${encodeURIComponent(viewMailbox())}&uid=${msgMeta.uid}`,
+      `&mailbox=${encodeURIComponent(msgMailbox(msgMeta))}&uid=${msgMeta.uid}`,
     '_blank',
     'width=980,height=760'
   );
@@ -1157,15 +1209,14 @@ async function loadMessages(append = false) {
     setStatus('メッセージを受信中…');
   }
   try {
-    const data =
-      state.special === 'needsReply'
-        ? await api('/api/needs-reply')
-        : state.unified
-          ? await api(`/api/unified?dummy=1${listQueryParams()}`)
-          : await api(
-              `/api/messages?account=${encodeURIComponent(state.accountId)}` +
-                `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
-            );
+    const data = state.special
+      ? await api(`/api/smart/${encodeURIComponent(state.special)}`)
+      : state.unified
+        ? await api(`/api/unified?dummy=1${listQueryParams()}`)
+        : await api(
+            `/api/messages?account=${encodeURIComponent(state.accountId)}` +
+              `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
+          );
     state.total = data.total;
     state.pageSize = data.pageSize;
     if (!append) {
@@ -1187,12 +1238,11 @@ async function loadMessages(append = false) {
       state.loadedCount < state.total
         ? `${state.loadedCount} / ${state.total} 件(スクロールで続きを読み込み)`
         : `全 ${state.total} 件`;
-    const viewLabel =
-      state.special === 'needsReply'
-        ? '要返信'
-        : state.unified
-          ? 'すべての受信トレイ'
-          : folderLabel();
+    const viewLabel = state.special
+      ? SMART_VIEWS.find((v) => v.key === state.special)?.label || state.special
+      : state.unified
+        ? 'すべての受信トレイ'
+        : folderLabel();
     setStatus(`${viewLabel}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`);
   } catch (err) {
     if (!append) tbody.innerHTML = `<tr><td colspan="7">⚠️ ${escapeHtml(err.message)}</td></tr>`;
@@ -1222,15 +1272,18 @@ $('#mail-sel-all').onchange = () => {
   updateMailBulkbar();
 };
 
-// 選択中のメールをアカウントごとの UID リストにまとめる
+// 選択中のメールをアカウント×メールボックスごとの UID リストにまとめる
+// (送信済みビューなどメールボックスが行ごとに異なるビューにも対応)
 function selectedUidsByAccount() {
-  const groups = new Map();
+  const groups = new Map(); // key → { accId, mailbox, uids }
   for (const msg of state.selectedMsgs.values()) {
     const accId = msgAccountId(msg);
-    if (!groups.has(accId)) groups.set(accId, []);
-    groups.get(accId).push(msg.uid);
+    const mailbox = msgMailbox(msg);
+    const key = `${accId} ${mailbox}`;
+    if (!groups.has(key)) groups.set(key, { accId, mailbox, uids: [] });
+    groups.get(key).uids.push(msg.uid);
   }
-  return groups;
+  return [...groups.values()];
 }
 
 // 一括操作の実行中ガード(二重実行と自動更新の割り込みを防ぐ)
@@ -1256,9 +1309,8 @@ async function runMailBulk(progressLabel, fn) {
 
 async function mailBulkFlags(flags) {
   return runMailBulk('処理中…', async () => {
-    const mailbox = viewMailbox();
     await Promise.all(
-      [...selectedUidsByAccount()].map(([accId, uids]) =>
+      selectedUidsByAccount().map(({ accId, mailbox, uids }) =>
         api('/api/messages/bulk-flags', {
           method: 'POST',
           body: JSON.stringify({ account: accId, mailbox, uids, ...flags }),
@@ -1283,9 +1335,8 @@ $('#mail-bulk-delete').onclick = async () => {
   if (!confirm(`選択した ${n} 件のメールを削除しますか?(通常はゴミ箱へ移動します)`)) return;
   let mode = 'trash';
   const ok = await runMailBulk(`${n} 件を削除中…`, async () => {
-    const mailbox = viewMailbox();
     await Promise.all(
-      [...selectedUidsByAccount()].map(([accId, uids]) =>
+      selectedUidsByAccount().map(({ accId, mailbox, uids }) =>
         api('/api/messages/bulk-delete', {
           method: 'POST',
           body: JSON.stringify({ account: accId, mailbox, uids }),
@@ -1341,7 +1392,7 @@ function folderLabel() {
 async function openMessage(msgMeta, rowEl) {
   state.selectedUid = msgMeta.uid;
   const accId = msgAccountId(msgMeta);
-  const mailbox = viewMailbox();
+  const mailbox = msgMailbox(msgMeta);
   $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
   rowEl.classList.add('selected');
   const view = $('#preview-pane');

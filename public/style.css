@@ -424,6 +424,19 @@ body.standalone #tab-view { border-top: none; }
 .ctx-item:hover { background: var(--accent-light); }
 body.dark #ctx-menu { background: #2c2c34; }
 
+/* 統合ビューの設定 ⚙(すべての受信トレイの行にホバーで表示) */
+.smart-cfg {
+  margin-left: auto;
+  visibility: hidden;
+  font-size: 12px;
+  border-radius: 4px;
+  padding: 0 4px;
+  color: var(--text-dim);
+}
+.account-row:hover .smart-cfg { visibility: visible; }
+.smart-cfg:hover { background: var(--hover); color: var(--text); }
+#smartviews-list { min-width: 300px; }
+
 /* フォルダツリーの開閉つまみ(▸/▾) */
 .account-row .twisty {
   width: 14px;
