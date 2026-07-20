@@ -2879,6 +2879,80 @@ async function imapCheck(fn) {
     await page.waitForSelector('#folder-pane .needsreply-row', { timeout: 5000 });
     assert(true, '▸ で再び開ける');
 
+    console.log('== 36. カーソル移動のプレビュー追従・続きの自動読み込み ==');
+    // ページングを試すため 60 通追加(合計 50 件超え)
+    await imapCheck(async (client) => {
+      for (let i = 1; i <= 60; i++) {
+        await client.append(
+          'INBOX',
+          [
+            `From: bulk${i}@example.com`,
+            'To: testuser@example.com',
+            `Subject: Bulk mail ${i}`,
+            `Date: ${new Date(Date.now() - i * 60000).toUTCString()}`,
+            '',
+            `bulk body ${i}`,
+          ].join('\r\n'),
+          ['\\Seen']
+        );
+      }
+    });
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 50,
+      null,
+      { timeout: 15000 }
+    );
+
+    // 矢印キーを連打しても、プレビューは最終的に「選択中の行」と一致する
+    await page.click('#list-items tr[data-uid] >> nth=0');
+    await page.waitForSelector('#preview-pane .mail-header h2', { timeout: 10000 });
+    for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(
+      () => {
+        const rows = document.querySelectorAll('#list-items tr[data-uid]');
+        const sel = rows[4];
+        const h2 = document.querySelector('#preview-pane .mail-header h2');
+        return (
+          sel &&
+          sel.classList.contains('selected') &&
+          h2 &&
+          h2.textContent.trim() === sel._msg.subject
+        );
+      },
+      null,
+      { timeout: 10000 }
+    );
+    assert(true, '矢印キーを連打してもプレビューが選択中のメールと一致する');
+
+    // 最下行付近で ↓ を押すと続きが自動で読み込まれる(スクロール不要)
+    await page.click('#list-items tr[data-uid] >> nth=49');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length > 50,
+      null,
+      { timeout: 15000 }
+    );
+    assert(true, '一覧の最後で↓を押すと続きのメールが読み込まれる');
+    const selStill = await page.$('#list-items tr.selected');
+    assert(Boolean(selStill), '続きが読み込まれても選択表示が消えない');
+
+    // 統合トレイでもスクロールで続きが読み込まれる
+    await page.click('#folder-pane .unified-row');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length === 50,
+      null,
+      { timeout: 20000 }
+    );
+    await page.$eval('#list-scroll', (el) => (el.scrollTop = el.scrollHeight));
+    await page.waitForFunction(
+      () => document.querySelectorAll('#list-items tr[data-uid]').length > 50,
+      null,
+      { timeout: 20000 }
+    );
+    assert(true, '統合トレイでもスクロールで続きが読み込まれる');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

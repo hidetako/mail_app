@@ -38,6 +38,7 @@ const state = {
   standalone: null, // 別ウィンドウモード ('msg' | 'compose' | null)
   composeDraftId: null, // 編集中の下書きID
   forwardFrom: null, // 転送元 {account, mailbox, uid}
+  selectedKey: null, // 選択中メールのキー(追加読み込み後も選択表示を保つ)
 };
 
 // ---- UI設定(レイアウト・ペイン幅)。端末ごとの好みなので localStorage に保存 ----
@@ -1037,6 +1038,7 @@ function buildMessageRow(msg) {
   const msgKey = `${msgAccountId(msg)}:${msg.uid}`;
   tr.dataset.key = msgKey;
   tr._msg = msg;
+  if (msgKey === state.selectedKey) tr.className += ' selected'; // 追加読み込み後も選択を保つ
   tr.innerHTML = `
     <td class="sel"><input type="checkbox" ${
       state.selectedMsgs.has(msgKey) ? 'checked' : ''
@@ -1106,6 +1108,23 @@ function openMessageWindow(msgMeta) {
 
 // ---- キーボードでメールを移動(↓=次のメール、↑=前のメール) ----
 
+let navPreviewTimer = null;
+
+// 行の選択表示だけ先に動かし、キー入力が落ち着いてから本文を読み込む
+// (連打しても途中のメールを全部開かない=速い・全部既読にならない)
+function selectRowForPreview(tr) {
+  state.selectedKey = tr.dataset.key;
+  $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
+  tr.classList.add('selected');
+  clearTimeout(navPreviewTimer);
+  const key = tr.dataset.key;
+  navPreviewTimer = setTimeout(() => {
+    // 追加読み込みなどで行が作り直されていても、同じメールの行を探して開く
+    const cur = document.querySelector(`#list-items tr[data-key="${CSS.escape(key)}"]`) || tr;
+    if (cur._msg) openMessage(cur._msg, cur);
+  }, 250);
+}
+
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
   if (state.standalone || state.view !== 'mail') return;
@@ -1126,17 +1145,28 @@ document.addEventListener('keydown', (e) => {
   if (!rows.length) return;
   e.preventDefault();
   const cur = rows.findIndex((r) => r.classList.contains('selected'));
+  const dir = e.key === 'ArrowDown' ? 1 : -1;
   const next =
     cur === -1
-      ? e.key === 'ArrowDown'
+      ? dir === 1
         ? 0
         : rows.length - 1
-      : Math.min(rows.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)));
+      : Math.min(rows.length - 1, Math.max(0, cur + dir));
+  // 下端に近づいたら続きを読み込む(スクロールを待たない)
+  if (
+    dir === 1 &&
+    next >= rows.length - 3 &&
+    !state.loadingMore &&
+    state.loadedCount < state.total
+  ) {
+    state.page++;
+    loadMessages(true);
+  }
   if (next === cur) return;
   const tr = rows[next];
   tr.scrollIntoView({ block: 'nearest' });
   selAnchorKey = tr.dataset.key; // Shift+クリックの範囲選択の起点も追従させる
-  openMessage(tr._msg, tr);
+  selectRowForPreview(tr);
 });
 
 // Shift/Ctrl 選択用: 範囲選択の起点と、行の選択状態の反映
@@ -1409,8 +1439,12 @@ function folderLabel() {
 
 // ---- メッセージ表示 ----
 
+let openMessageSeq = 0; // 連続で開いたとき、後から完了した古い取得でプレビューを上書きしない
+
 async function openMessage(msgMeta, rowEl) {
+  const seq = ++openMessageSeq;
   state.selectedUid = msgMeta.uid;
+  state.selectedKey = rowEl.dataset.key || null;
   const accId = msgAccountId(msgMeta);
   const mailbox = msgMailbox(msgMeta);
   $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
@@ -1422,6 +1456,7 @@ async function openMessage(msgMeta, rowEl) {
       `/api/messages/${msgMeta.uid}?account=${encodeURIComponent(accId)}` +
         `&mailbox=${encodeURIComponent(mailbox)}`
     );
+    if (seq !== openMessageSeq) return; // すでに別のメールが選ばれている
     rowEl.classList.remove('unread');
 
     const senderEmail = extractEmail(msg.from).toLowerCase();

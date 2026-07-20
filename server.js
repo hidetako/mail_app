@@ -2179,7 +2179,9 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
   }
 });
 
-// 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示
+// 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示。
+// total は「そのアカウントに実際にある件数」を返し、limit まで取得する
+// (スクロールで続きを読むとき、limit を増やして呼び直す)
 async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false) {
   if (isPop3(account)) {
     let index;
@@ -2188,38 +2190,43 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
     } catch {
       index = loadPop3Index(account.id);
     }
-    return filterPop3Entries(account, index, q, unseenOnly).map((m) => ({
-      uid: m.uid,
-      subject: m.subject,
-      from: m.from,
-      to: m.to,
-      date: m.date,
-      seen: Boolean(m.seen),
-      flagged: Boolean(m.flagged),
-      needsReply: Boolean(m.needsReply),
-      hasAttachment: Boolean(m.hasAttachment),
-    }));
+    const entries = filterPop3Entries(account, index, q, unseenOnly);
+    return {
+      total: entries.length,
+      messages: entries.slice(0, limit).map((m) => ({
+        uid: m.uid,
+        subject: m.subject,
+        from: m.from,
+        to: m.to,
+        date: m.date,
+        seen: Boolean(m.seen),
+        flagged: Boolean(m.flagged),
+        needsReply: Boolean(m.needsReply),
+        hasAttachment: Boolean(m.hasAttachment),
+      })),
+    };
   }
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
       const messages = [];
       if (q || unseenOnly) {
-        const uids = (await searchImapUids(client, q, unseenOnly)).slice(-limit);
+        const found = await searchImapUids(client, q, unseenOnly);
+        const uids = found.slice(-limit);
         if (uids.length) {
           for await (const msg of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
             messages.push(imapMsgToJson(msg));
           }
         }
-        return messages;
+        return { total: found.length, messages };
       }
       const total = client.mailbox.exists;
-      if (!total) return [];
+      if (!total) return { total: 0, messages: [] };
       const start = Math.max(1, total - limit + 1);
       for await (const msg of client.fetch(`${start}:${total}`, LIST_FETCH_FIELDS)) {
         messages.push(imapMsgToJson(msg));
       }
-      return messages;
+      return { total, messages };
     } finally {
       lock.release();
     }
@@ -2234,29 +2241,37 @@ app.get('/api/unified', async (req, res, next) => {
   try {
     const config = loadConfig();
     const targets = config.accounts.filter((a) => a.pass);
+    // ページが進むほど各アカウントを深く取得する(最新50件で頭打ちにしない)
+    const depth = page * pageSize;
     const results = await Promise.all(
       targets.map(async (a) => {
         try {
-          const messages = await listInboxMessages(a, 50, q, unseenOnly);
-          return messages.map((m) => ({
-            ...m,
-            account: {
-              id: a.id,
-              name: a.name || a.email || a.user,
-              type: a.type || 'imap',
-              avatarColor: a.avatarColor || '',
-              avatarText: a.avatarText || '',
-            },
-          }));
+          const r = await listInboxMessages(a, depth, q, unseenOnly);
+          return {
+            total: r.total,
+            messages: r.messages.map((m) => ({
+              ...m,
+              account: {
+                id: a.id,
+                name: a.name || a.email || a.user,
+                type: a.type || 'imap',
+                avatarColor: a.avatarColor || '',
+                avatarText: a.avatarText || '',
+              },
+            })),
+          };
         } catch (err) {
           console.log(`統合受信トレイ: ${a.email || a.user} の取得に失敗 (${err.message})`);
-          return [];
+          return { total: 0, messages: [] };
         }
       })
     );
-    const all = results.flat().sort((a, b) => new Date(b.date) - new Date(a.date));
+    const all = results
+      .flatMap((r) => r.messages)
+      .sort((a, b) => new Date(b.date) - new Date(a.date));
+    const grandTotal = results.reduce((s, r) => s + r.total, 0);
     res.json({
-      total: all.length,
+      total: grandTotal,
       page,
       pageSize,
       messages: all.slice((page - 1) * pageSize, page * pageSize),
