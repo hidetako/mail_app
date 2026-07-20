@@ -58,6 +58,7 @@ function loadUi() {
     threading: false,
     mailCols: {}, // 一覧の列幅 {subject, corr, date}(px)。未設定は自動
     smartViews: { needsReply: true }, // 表示する統合ビュー(全アカウント横断)
+    smartCollapsed: false, // 統合トレイの下のビューを折りたたむか
     ...ui,
   };
   if (!state.ui.mailCols || typeof state.ui.mailCols !== 'object') state.ui.mailCols = {};
@@ -66,13 +67,18 @@ function loadUi() {
   }
 }
 
-// 全アカウント横断のスマートビュー(⚙で表示を選べる)
+// 全アカウント横断のスマートビュー(⚙で表示を選べる)。
+// アイコンはアカウントと同じ「色付きの丸+白抜き1文字」で統一する
 const SMART_VIEWS = [
-  { key: 'needsReply', icon: '↩', label: '要返信' },
-  { key: 'flagged', icon: '⭐', label: '重要' },
-  { key: 'unread', icon: '●', label: '未読' },
-  { key: 'sent', icon: '📤', label: '送信済み(全アカウント)' },
+  { key: 'needsReply', glyph: '返', color: '#e05d2d', label: '要返信' },
+  { key: 'flagged', glyph: '★', color: '#e6a817', label: '重要' },
+  { key: 'unread', glyph: '未', color: '#0f8a6d', label: '未読' },
+  { key: 'sent', glyph: '送', color: '#7a5bd6', label: '送信済み(全アカウント)' },
 ];
+
+function smartAvatarHtml(glyph, color) {
+  return `<span class="avatar avatar-smart" style="background:${color}">${glyph}</span>`;
+}
 
 function applyTheme() {
   document.body.classList.toggle('dark', Boolean(state.ui.dark));
@@ -526,16 +532,26 @@ function renderFolderPane() {
   pane.innerHTML = '';
 
   // 統合受信トレイ(パスワード設定済みアカウントが2つ以上のとき)
-  if (state.accounts.filter((a) => a.hasPass).length >= 2) {
+  const hasUnified = state.accounts.filter((a) => a.hasPass).length >= 2;
+  const smartCollapsed = hasUnified && state.ui.smartCollapsed;
+  if (hasUnified) {
     const totalUnread = Object.values(state.unreadCounts).reduce(
       (s, n) => s + (n || 0),
       0
     );
     const uni = document.createElement('div');
     uni.className = 'account-row unified-row' + (state.unified ? ' active-unified' : '');
-    uni.innerHTML = `<span class="avatar avatar-unified">📥</span><span class="label">すべての受信トレイ</span>${unreadBadge(totalUnread)}<span class="smart-cfg" title="表示する統合ビューを選ぶ">⚙</span>`;
+    uni.innerHTML = `<span class="twisty" title="統合ビューを開く/閉じる">${
+      smartCollapsed ? '▸' : '▾'
+    }</span>${smartAvatarHtml('全', 'var(--accent)')}<span class="label">すべての受信トレイ</span>${unreadBadge(totalUnread)}<span class="smart-cfg" title="表示する統合ビューを選ぶ">⚙</span>`;
     uni.onclick = (e) => {
       if (e.target.classList.contains('smart-cfg')) return openSmartViewsDialog();
+      if (e.target.classList.contains('twisty')) {
+        state.ui.smartCollapsed = !state.ui.smartCollapsed;
+        saveUi();
+        renderFolderPane();
+        return;
+      }
       selectUnified();
     };
     uni.oncontextmenu = (e) => {
@@ -555,41 +571,44 @@ function renderFolderPane() {
     pane.appendChild(uni);
   }
 
-  // スマートビュー(全アカウント横断。⚙で表示を選択)
-  for (const view of SMART_VIEWS) {
-    if (!state.ui.smartViews[view.key]) continue;
-    const nr = document.createElement('div');
-    nr.className =
-      'account-row smart-row' +
-      (view.key === 'needsReply' ? ' needsreply-row' : '') +
-      (state.special === view.key ? ' active-unified' : '');
-    nr.innerHTML = `<span class="avatar avatar-unified">${view.icon}</span><span class="label">${view.label}</span>`;
-    nr.onclick = () => selectSmart(view.key);
-    nr.oncontextmenu = (e) => {
-      e.preventDefault();
-      showCtxMenu(e.clientX, e.clientY, [
-        { label: '⚙ 表示する統合ビューを選ぶ…', action: () => openSmartViewsDialog() },
-      ]);
-    };
-    pane.appendChild(nr);
-  }
+  // スマートビュー・送信予約・下書き(統合トレイの ▾/▸ で開閉できる)
+  if (!smartCollapsed) {
+    for (const view of SMART_VIEWS) {
+      if (!state.ui.smartViews[view.key]) continue;
+      const nr = document.createElement('div');
+      nr.className =
+        'account-row smart-row' +
+        (hasUnified ? ' smart-child' : '') +
+        (view.key === 'needsReply' ? ' needsreply-row' : '') +
+        (state.special === view.key ? ' active-unified' : '');
+      nr.innerHTML = `${smartAvatarHtml(view.glyph, view.color)}<span class="label">${view.label}</span>`;
+      nr.onclick = () => selectSmart(view.key);
+      nr.oncontextmenu = (e) => {
+        e.preventDefault();
+        showCtxMenu(e.clientX, e.clientY, [
+          { label: '⚙ 表示する統合ビューを選ぶ…', action: () => openSmartViewsDialog() },
+        ]);
+      };
+      pane.appendChild(nr);
+    }
 
-  // 送信予約があれば表示
-  if (state.outbox.length) {
-    const ob = document.createElement('div');
-    ob.className = 'account-row outbox-row';
-    ob.innerHTML = `<span class="avatar avatar-unified">⏰</span><span class="label">送信予約</span><span class="badge badge-outbox">${state.outbox.length}</span>`;
-    ob.onclick = () => openOutboxDialog();
-    pane.appendChild(ob);
-  }
+    // 送信予約があれば表示
+    if (state.outbox.length) {
+      const ob = document.createElement('div');
+      ob.className = 'account-row outbox-row' + (hasUnified ? ' smart-child' : '');
+      ob.innerHTML = `${smartAvatarHtml('予', '#5b7a99')}<span class="label">送信予約</span><span class="badge badge-outbox">${state.outbox.length}</span>`;
+      ob.onclick = () => openOutboxDialog();
+      pane.appendChild(ob);
+    }
 
-  // 下書きがあれば表示
-  if (state.drafts.length) {
-    const dr = document.createElement('div');
-    dr.className = 'account-row drafts-row';
-    dr.innerHTML = `<span class="avatar avatar-unified">📝</span><span class="label">下書き</span><span class="badge badge-outbox">${state.drafts.length}</span>`;
-    dr.onclick = () => openDraftsDialog();
-    pane.appendChild(dr);
+    // 下書きがあれば表示
+    if (state.drafts.length) {
+      const dr = document.createElement('div');
+      dr.className = 'account-row drafts-row' + (hasUnified ? ' smart-child' : '');
+      dr.innerHTML = `${smartAvatarHtml('下', '#8a8a94')}<span class="label">下書き</span><span class="badge badge-outbox">${state.drafts.length}</span>`;
+      dr.onclick = () => openDraftsDialog();
+      pane.appendChild(dr);
+    }
   }
 
   for (const acc of state.accounts) {
@@ -721,7 +740,8 @@ function openSmartViewsDialog() {
       <input type="checkbox" data-view="${view.key}" ${
         state.ui.smartViews[view.key] ? 'checked' : ''
       }>
-      <span>${view.icon} ${view.label}</span>`;
+      ${smartAvatarHtml(view.glyph, view.color)}
+      <span>${view.label}</span>`;
     row.querySelector('input').onchange = (e) => {
       state.ui.smartViews[view.key] = e.target.checked;
       saveUi();

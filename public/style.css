@@ -149,6 +149,12 @@ main[hidden] { display: none; }
 }
 .avatar.avatar-multi { border-radius: 6px; font-size: 9px; width: auto; min-width: 22px; padding: 0 4px; }
 .avatar.avatar-unified { background: transparent; font-size: 15px; }
+/* 統合ビュー・下書き・送信予約のアイコン(アカウントと同じ丸+白抜き文字) */
+.avatar.avatar-smart {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
 .account-row.unified-row.active-unified {
   background: var(--accent-light);
   border-radius: 6px;
@@ -423,6 +429,9 @@ body.standalone #tab-view { border-top: none; }
 }
 .ctx-item:hover { background: var(--accent-light); }
 body.dark #ctx-menu { background: #2c2c34; }
+
+/* 統合トレイの子ビュー(要返信・重要・未読・送信済み・送信予約・下書き)は少し字下げ */
+.account-row.smart-child { padding-left: 22px; }
 
 /* 統合ビューの設定 ⚙(すべての受信トレイの行にホバーで表示) */
 .smart-cfg {

@@ -2864,6 +2864,21 @@ async function imapCheck(fn) {
     await page.check('#smartviews-list input[data-view="needsReply"]');
     await page.click('#smartviews-dialog .cancel');
 
+    // 統合トレイの ▾/▸ で横断ビューを折りたためる
+    await page.click('#folder-pane .unified-row .twisty');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#folder-pane .smart-row').length === 0,
+      null,
+      { timeout: 5000 }
+    );
+    const collapsedSaved = await page.evaluate(
+      () => JSON.parse(localStorage.getItem('mailapp-ui')).smartCollapsed
+    );
+    assert(collapsedSaved === true, '統合トレイの ▾ で横断ビューを折りたためる(状態は保存)');
+    await page.click('#folder-pane .unified-row .twisty');
+    await page.waitForSelector('#folder-pane .needsreply-row', { timeout: 5000 });
+    assert(true, '▸ で再び開ける');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
