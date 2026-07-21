@@ -2023,6 +2023,13 @@ function attachAutocomplete(input, box) {
     }
   });
   input.addEventListener('input', (e) => {
+    // 日本語の「、」やセミコロンで区切ってもカンマとして扱う
+    if (/[、;;,]/.test(input.value)) {
+      const pos = input.selectionStart;
+      const before = input.value;
+      input.value = normalizeRecipientSeparators(before);
+      if (input.value !== before && pos !== null) input.setSelectionRange(pos, pos);
+    }
     // キー入力・IME・貼り付けでは出す。プログラムからの値設定では出さない
     if (!keyTyped && !(e.inputType || '').startsWith('insert')) return hide();
     keyTyped = false;
@@ -2037,11 +2044,16 @@ const toSuggest = attachAutocomplete($('#compose-to'), $('#to-suggest'));
 const ccSuggest = attachAutocomplete($('#compose-cc'), $('#cc-suggest'));
 const bccSuggest = attachAutocomplete($('#compose-bcc'), $('#bcc-suggest'));
 
+// 「、」「;」「;」「,」など日本語入力で使われがちな区切りをカンマに揃える
+function normalizeRecipientSeparators(text) {
+  return String(text || '').replace(/[、;;,]/g, ',');
+}
+
 // 宛先欄に直接書かれたグループ名をメンバーのアドレスに展開する
 // (例: 「院内, bob@example.com」→ 院内メンバー全員 + bob)
 function expandGroupsInRecipients(text) {
   const { groups } = abookGroups();
-  return String(text || '')
+  return normalizeRecipientSeparators(text)
     .split(',')
     .map((part) => {
       const token = part.trim();
@@ -2091,11 +2103,22 @@ async function collectAttachments() {
   return attachments;
 }
 
+let composeSending = false; // 二重送信ガード
+
 $('#compose-form').onsubmit = async (e) => {
   e.preventDefault();
+  if (composeSending) return;
+  composeSending = true;
+  const sendBtn = $('#compose-form button.primary');
+  sendBtn.disabled = true;
   const errEl = $('#compose-error');
   const sendAtValue = $('#compose-sendat').value;
-  errEl.textContent = sendAtValue ? '予約中…' : '送信中…';
+  const attCount = $('#compose-files').files.length;
+  errEl.textContent = sendAtValue
+    ? '予約中…'
+    : attCount
+      ? `送信中…(添付 ${attCount} 件をアップロードしています。回線によっては時間がかかります)`
+      : '送信中…';
   try {
     const bccSelf = $('#compose-bcc-self').checked;
     state.ui.bccSelf = bccSelf; // 次回のデフォルトとして記憶
@@ -2138,6 +2161,9 @@ $('#compose-form').onsubmit = async (e) => {
     }
   } catch (err) {
     errEl.textContent = err.message;
+  } finally {
+    composeSending = false;
+    sendBtn.disabled = false;
   }
 };
 

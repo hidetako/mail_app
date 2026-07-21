@@ -2974,6 +2974,53 @@ async function imapCheck(fn) {
     await closeWin(cw37, () => cw37.click('#compose-dialog .cancel'));
     await page.fill('#mail-search', '');
 
+    console.log('== 38. 複数宛先(、区切りもOK)と複数ファイル添付 ==');
+    // 「、」で区切って複数の宛先を指定 → 全員に届く
+    const multiPre = smtpReceived.length;
+    const cw38 = await composeWin(() => page.click('#compose-btn'));
+    await cw38.type('#compose-to', 'bob@example.com、hanako@example.jp');
+    const normalizedTo = await cw38.inputValue('#compose-to');
+    assert(
+      normalizedTo.includes(',') && !normalizedTo.includes('、'),
+      `「、」区切りは自動でカンマに直る (実際: ${normalizedTo})`
+    );
+    await cw38.fill('#compose-subject', '複数宛先テスト');
+    await cw38.fill('#compose-text', '複数の宛先に送ります');
+    await closeWin(cw38, () => cw38.click('#compose-form button.primary'));
+    await page.waitForTimeout(500);
+    const multiMail = smtpReceived[smtpReceived.length - 1];
+    assert(smtpReceived.length === multiPre + 1, '複数宛先のメールが送信される');
+    assert(
+      multiMail.to.includes('bob@example.com') && multiMail.to.includes('hanako@example.jp'),
+      `宛先全員に届く (実際: ${multiMail.to.join(', ')})`
+    );
+
+    // 複数ファイルの添付 → 止まらずに送信され、全部届く
+    const attPre = smtpReceived.length;
+    const cw38b = await composeWin(() => page.click('#compose-btn'));
+    await cw38b.fill('#compose-to', 'bob@example.com');
+    await cw38b.fill('#compose-subject', '複数添付テスト');
+    await cw38b.fill('#compose-text', '3つのファイルを添付します');
+    await cw38b.setInputFiles('#compose-files', [
+      { name: 'file1.txt', mimeType: 'text/plain', buffer: Buffer.alloc(100 * 1024, 'a') },
+      { name: 'file2.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(200 * 1024, 'b') },
+      { name: 'file3.png', mimeType: 'image/png', buffer: Buffer.alloc(150 * 1024, 'c') },
+    ]);
+    const chips38 = await cw38b.textContent('#compose-file-list');
+    assert(
+      chips38.includes('file1.txt') && chips38.includes('file3.png'),
+      '3つの添付ファイルが選択される'
+    );
+    await closeWin(cw38b, () => cw38b.click('#compose-form button.primary'));
+    await page.waitForTimeout(800);
+    assert(smtpReceived.length === attPre + 1, '複数添付でも送信が止まらない');
+    const attParsed38 = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    assert(
+      attParsed38.attachments.length === 3 &&
+        attParsed38.attachments.reduce((s, a) => s + a.size, 0) > 400 * 1024,
+      `3つの添付が全部届く (実際: ${attParsed38.attachments.length} 件)`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
