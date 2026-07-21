@@ -280,16 +280,18 @@
   <dialog id="compose-dialog">
     <form id="compose-form">
       <h2>✏️ 作成</h2>
-      <label>差出人
-        <select id="compose-from"></select>
-      </label>
-      <label>宛先
-        <div class="ac-wrap">
-          <input type="text" id="compose-to" required autocomplete="off"
-                 placeholder="名前かアドレスの一部を入力すると候補が出ます(カンマで複数)">
-          <div id="to-suggest" class="ac-suggest" hidden></div>
-        </div>
-      </label>
+      <div class="row row-to">
+        <label>差出人
+          <select id="compose-from"></select>
+        </label>
+        <label>宛先
+          <div class="ac-wrap">
+            <input type="text" id="compose-to" required autocomplete="off"
+                   placeholder="名前かアドレスの一部を入力すると候補が出ます(カンマで複数)">
+            <div id="to-suggest" class="ac-suggest" hidden></div>
+          </div>
+        </label>
+      </div>
       <div class="row">
         <label>CC
           <div class="ac-wrap">
@@ -320,8 +322,8 @@
         </p>
         <p class="error" id="ai-compose-error"></p>
       </fieldset>
-      <label>本文
-        <textarea id="compose-text" rows="12" required></textarea>
+      <label class="compose-body">本文
+        <textarea id="compose-text" rows="8" required></textarea>
       </label>
       <div class="row">
         <label>📎 添付ファイル

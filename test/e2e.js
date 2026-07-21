@@ -2978,6 +2978,15 @@ async function imapCheck(fn) {
     // 「、」で区切って複数の宛先を指定 → 全員に届く
     const multiPre = smtpReceived.length;
     const cw38 = await composeWin(() => page.click('#compose-btn'));
+    // 作成ウィンドウは横広レイアウトで、ダイアログ内に縦スクロールが出ない
+    const composeMetrics = await cw38.$eval('#compose-dialog', (el) => ({
+      width: el.getBoundingClientRect().width,
+      scrollable: el.scrollHeight > el.clientHeight + 2,
+    }));
+    assert(
+      composeMetrics.width >= 700 && !composeMetrics.scrollable,
+      `作成画面が横広で縦スクロール不要 (幅: ${Math.round(composeMetrics.width)}px)`
+    );
     await cw38.type('#compose-to', 'bob@example.com、hanako@example.jp');
     const normalizedTo = await cw38.inputValue('#compose-to');
     assert(

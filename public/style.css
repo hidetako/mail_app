@@ -785,12 +785,48 @@ dialog .row label.narrow { flex: 0 0 100px; }
 }
 .pw-toggle:hover { background: var(--hover); border-radius: 4px; }
 
+/* ---- 作成ダイアログ: PCでは横に広く、縦はウィンドウに収める ---- */
+#compose-dialog { width: min(1000px, 96vw); padding: 14px 22px 16px; }
+#compose-dialog h2 { margin: 0 0 10px; }
+#compose-dialog form { display: flex; flex-direction: column; }
+#compose-dialog label { margin-bottom: 6px; }
+#compose-dialog .dialog-actions { margin-top: 8px; }
+#compose-dialog .hint, #compose-dialog .error { margin: 4px 0; }
+#ai-panel .hint { margin: 4px 0 0; }
+#compose-dialog .row-to > label:first-child { flex: 1; }
+#compose-dialog .row-to > label:last-child { flex: 2; }
+.compose-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 150px; /* 本文の最低の高さはラベル側で確保(中身のはみ出しを防ぐ) */
+}
+.compose-body textarea {
+  flex: 1;
+  min-height: 0;
+  resize: vertical;
+}
+/* 作成専用ウィンドウではほぼ全面を使う(本文が残りの高さいっぱいに広がる)。
+   display は必ず [open] に限定する(閉じたダイアログが画面を覆ってしまうため) */
+body.standalone #compose-dialog[open] {
+  width: 97vw;
+  max-width: none;
+  height: 95vh;
+  max-height: 95vh;
+  display: flex;
+  flex-direction: column;
+}
+body.standalone #compose-dialog form {
+  flex: 1;
+  min-height: 0;
+}
+
 /* AI返信アシスト */
 #ai-panel {
   border: 1px solid var(--border-light);
   border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 12px;
+  padding: 6px 10px;
+  margin: 0 0 8px;
 }
 #ai-panel legend {
   font-size: 12px;

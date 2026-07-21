@@ -1819,7 +1819,7 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   const w = window.open(
     `?standalone=compose&handoff=${encodeURIComponent(key)}`,
     '_blank',
-    'width=880,height=780'
+    'width=1080,height=720'
   );
   if (!w) {
     // ポップアップがブロックされたらその場で開く
