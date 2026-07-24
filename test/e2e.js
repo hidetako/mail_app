@@ -3114,6 +3114,71 @@ async function imapCheck(fn) {
       await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
 
+    console.log('== 41. アカウントの表示順を変更 ==');
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    const orderBefore = await page.$$eval('#account-list .acc .mail', (els) =>
+      els.map((e) => e.textContent)
+    );
+    assert(orderBefore.length >= 2, `アカウントが複数ある (実際: ${orderBefore.length} 件)`);
+    const upDisabled = await page.$eval('#account-list .acc .order-up', (el) => el.disabled);
+    assert(upDisabled, '先頭のアカウントの▲は押せない(それ以上上がれない)');
+    await page.click('#account-list .acc .order-down');
+    await page.waitForFunction(
+      (prev) => document.querySelector('#account-list .acc .mail')?.textContent !== prev,
+      orderBefore[0],
+      { timeout: 10000 }
+    );
+    const orderAfter = await page.$$eval('#account-list .acc .mail', (els) =>
+      els.map((e) => e.textContent)
+    );
+    assert(
+      orderAfter[0] === orderBefore[1] && orderAfter[1] === orderBefore[0],
+      `▼で1番目と2番目のアカウントが入れ替わる (実際: ${orderAfter.join(', ')})`
+    );
+    const cfg41 = await httpJson(APP_PORT, '/api/config');
+    assert(
+      cfg41.accounts[0].email === orderAfter[0] && cfg41.accounts[1].email === orderAfter[1],
+      '並び順がサーバー側に保存される(再起動しても維持)'
+    );
+    // 左のフォルダ一覧にも新しい並びで反映される
+    const paneEmails = await page.$$eval('#folder-pane .account-row .label[title]', (els) =>
+      els.map((e) => e.getAttribute('title'))
+    );
+    const paneOrder = paneEmails.filter((t) => orderAfter.includes(t));
+    assert(
+      paneOrder[0] === orderAfter[0] && paneOrder[1] === orderAfter[1],
+      `左のフォルダ一覧にも並び順が反映される (実際: ${paneOrder.join(', ')})`
+    );
+    // 並び順は他のPCにも同期される
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    const cfgB41 = await httpJson(3998, '/api/config');
+    const bEmails41 = cfgB41.accounts.map((a) => a.email);
+    const common41 = orderAfter.filter((e2) => bEmails41.includes(e2));
+    assert(
+      common41.length >= 2 &&
+        common41.every(
+          (e2, k) => k === 0 || bEmails41.indexOf(common41[k - 1]) < bEmails41.indexOf(e2)
+        ),
+      `並び順が他のPCにも同期される (PC-B: ${bEmails41.join(', ')})`
+    );
+    // ▲で元の並びに戻せる
+    await page.click('#account-list .acc:nth-child(2) .order-up');
+    await page.waitForFunction(
+      (prev) => document.querySelector('#account-list .acc .mail')?.textContent === prev,
+      orderBefore[0],
+      { timeout: 10000 }
+    );
+    const orderRestored = await page.$$eval('#account-list .acc .mail', (els) =>
+      els.map((e) => e.textContent)
+    );
+    assert(
+      orderRestored[0] === orderBefore[0] && orderRestored[1] === orderBefore[1],
+      `▲で元の並びに戻せる (実際: ${orderRestored.join(', ')})`
+    );
+    await page.click('#settings-dialog .cancel');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

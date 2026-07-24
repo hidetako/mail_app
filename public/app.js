@@ -2641,21 +2641,51 @@ function openSettings(editId = null) {
 function renderAccountList(editId) {
   const list = $('#account-list');
   list.innerHTML = '';
-  for (const acc of state.accounts) {
+  state.accounts.forEach((acc, i) => {
     const div = document.createElement('div');
     div.className = 'acc' + (acc.id === editId ? ' editing' : '');
     div.innerHTML = `
+      <span class="acc-order">
+        <button type="button" class="order-up" title="表示順を上へ" ${i === 0 ? 'disabled' : ''}>▲</button>
+        <button type="button" class="order-down" title="表示順を下へ" ${
+          i === state.accounts.length - 1 ? 'disabled' : ''
+        }>▼</button>
+      </span>
       <span>👤 ${escapeHtml(acc.name || acc.email)}</span>
       <span class="mail">${escapeHtml(acc.email)}</span>
       ${acc.hasPass ? '' : '<span class="nopass">🔑 パスワード未設定</span>'}`;
     div.onclick = () => openSettings(acc.id);
+    div.querySelector('.order-up').onclick = (e) => {
+      e.stopPropagation();
+      moveAccount(acc.id, -1);
+    };
+    div.querySelector('.order-down').onclick = (e) => {
+      e.stopPropagation();
+      moveAccount(acc.id, 1);
+    };
     list.appendChild(div);
-  }
+  });
   const add = document.createElement('span');
   add.className = 'new-acc';
   add.textContent = '＋ 新しいアカウントを追加';
   add.onclick = () => openSettings(null);
   list.appendChild(add);
+}
+
+// アカウントの表示順を1つ上/下へ動かす(左のフォルダ一覧にも反映され、他のPCへも同期)
+async function moveAccount(id, delta) {
+  const ids = state.accounts.map((a) => a.id);
+  const i = ids.indexOf(id);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  try {
+    await api('/api/accounts/order', { method: 'POST', body: JSON.stringify({ ids }) });
+    await reloadConfig(); // 左ペインも新しい並びで描き直す
+    renderAccountList($('#cfg-id').value || null);
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+  }
 }
 
 function fillSettingsForm(acc) {

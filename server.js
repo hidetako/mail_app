@@ -1058,6 +1058,12 @@ async function pullFromClient(client) {
         }
       }
       if (remoteNewer) {
+        // 表示順もサーバーの並びにそろえる(サーバーに無いアカウントは末尾で現状維持)
+        const order = new Map(doc.accounts.map((r, i) => [accountSyncKey(r), i]));
+        config.accounts.sort(
+          (a, b) =>
+            (order.get(accountSyncKey(a)) ?? 1e9) - (order.get(accountSyncKey(b)) ?? 1e9)
+        );
         stamps.accounts = remote.accounts;
         changed = true;
       }
@@ -1345,6 +1351,23 @@ app.post('/api/accounts/:id/password', async (req, res) => {
     setTimeout(() => syncPull().catch(() => {}), 300);
   }
   res.json({ ok: true });
+});
+
+// アカウントの表示順を変更(渡された id の並び順どおりに保存し、他のPCへも同期)
+app.post('/api/accounts/order', (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+  if (!ids.length) {
+    return res.status(400).json({ error: '並び順(ids)を指定してください' });
+  }
+  const config = loadConfig();
+  const pos = new Map(ids.map((id, i) => [id, i]));
+  // 指定に無いアカウントは末尾で現状の並びを保つ(sort は安定ソート)
+  config.accounts.sort(
+    (a, b) => (pos.has(a.id) ? pos.get(a.id) : 1e9) - (pos.has(b.id) ? pos.get(b.id) : 1e9)
+  );
+  saveConfig(config);
+  markSync('accounts');
+  res.json({ ok: true, accounts: config.accounts.map(accountSummary) });
 });
 
 app.delete('/api/accounts/:id', (req, res) => {
