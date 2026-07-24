@@ -430,6 +430,18 @@
     </div>
   </dialog>
 
+  <!-- 宛先をまとめてアドレス帳へ登録するダイアログ -->
+  <dialog id="bulk-contacts-dialog">
+    <h2>➕ このメールの相手をアドレス帳へ</h2>
+    <p class="hint">チェックした相手を登録します(登録済み・自分のアドレスは出ません)。名前は編集できます。</p>
+    <div id="bulk-contacts-list"></div>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">キャンセル</button>
+      <button type="button" id="bulk-contacts-save" class="primary">登録</button>
+    </div>
+    <p class="error" id="bulk-contacts-error"></p>
+  </dialog>
+
   <!-- 統合ビューの表示設定ダイアログ -->
   <dialog id="smartviews-dialog">
     <h2>📥 統合ビューの表示設定</h2>

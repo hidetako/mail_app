@@ -406,7 +406,11 @@ async function loadTabContent(tab) {
             <div class="from-name">${escapeHtml(prettyAddress(msg.from))}</div>
             <div>宛先: ${escapeHtml(prettyAddress(msg.to))}${
               msg.cc ? ` / CC: ${escapeHtml(prettyAddress(msg.cc))}` : ''
-            } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}</div>
+            } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}${
+              collectUnknownRecipients(msg).length
+                ? ' <button class="add-all-btn" title="このメールの差出人・宛先・CCの未登録の相手をまとめて登録">➕ 全員をアドレス帳へ</button>'
+                : ''
+            }</div>
           </div>
           <div class="mail-actions">
             <button class="tab-reply-btn">↩️ 返信</button>
@@ -422,6 +426,8 @@ async function loadTabContent(tab) {
     }
     renderMailBody(box.querySelector('.mail-body'), msg);
     renderAttachments(box.querySelector('.mail-attachments'), msg, tab.accId, tab.mailbox);
+    const tabAddAll = box.querySelector('.add-all-btn');
+    if (tabAddAll) tabAddAll.onclick = () => openBulkAddContacts(msg);
     const replyCtx = {
       from: msg.from,
       subject: msg.subject,
@@ -1474,7 +1480,11 @@ async function openMessage(msgMeta, rowEl) {
             }</div>
             <div>宛先: ${escapeHtml(prettyAddress(msg.to))}${
               msg.cc ? ` / CC: ${escapeHtml(prettyAddress(msg.cc))}` : ''
-            } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}</div>
+            } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}${
+              collectUnknownRecipients(msg).length
+                ? ' <button class="add-all-btn" title="このメールの差出人・宛先・CCの未登録の相手をまとめて登録">➕ 全員をアドレス帳へ</button>'
+                : ''
+            }</div>
           </div>
           <div class="mail-actions">
             <button id="popout-btn" title="別ウィンドウで開く">⧉</button>
@@ -1506,6 +1516,9 @@ async function openMessage(msgMeta, rowEl) {
         });
       };
     }
+    // 宛先・CCに並んでいる未登録の相手をまとめて登録
+    const addAllBtn = view.querySelector('.add-all-btn');
+    if (addAllBtn) addAllBtn.onclick = () => openBulkAddContacts(msg);
 
     $('#popout-btn').onclick = () => openMessageWindow(msgMeta);
     $('#reply-btn').onclick = () => {
@@ -1598,6 +1611,75 @@ async function openMessage(msgMeta, rowEl) {
     view.innerHTML = `<div class="placeholder">⚠️ ${escapeHtml(err.message)}</div>`;
   }
 }
+
+// ---- 宛先をまとめてアドレス帳へ ----
+
+// メールの From/To/CC から、未登録かつ自分以外のアドレスを集める
+function collectUnknownRecipients(msg) {
+  const own = new Set(
+    state.accounts.map((a) => (a.email || a.user || '').toLowerCase()).filter(Boolean)
+  );
+  const known = new Set(state.contacts.map((c) => c.email.toLowerCase()));
+  const seen = new Set();
+  const out = [];
+  for (const field of [msg.from, msg.to, msg.cc]) {
+    for (const part of String(field || '').split(',')) {
+      const email = extractEmail(part).trim();
+      if (!email.includes('@')) continue;
+      const lower = email.toLowerCase();
+      if (own.has(lower) || known.has(lower) || seen.has(lower)) continue;
+      seen.add(lower);
+      const name = displayName(part);
+      out.push({ name: name && name !== email ? name : '', email });
+    }
+  }
+  return out;
+}
+
+function openBulkAddContacts(msg) {
+  const cands = collectUnknownRecipients(msg);
+  const list = $('#bulk-contacts-list');
+  list.innerHTML = '';
+  if (!cands.length) {
+    list.innerHTML = '<p class="dim">このメールの相手はすべて登録済みです。</p>';
+  }
+  for (const c of cands) {
+    const row = document.createElement('div');
+    row.className = 'group-member-row bulk-contact-row';
+    row.dataset.email = c.email;
+    row.innerHTML = `
+      <input type="checkbox" checked>
+      <input type="text" class="bc-name" value="${escapeHtml(c.name)}"
+             placeholder="名前(空欄ならアドレスのまま)">
+      <span class="dim">${escapeHtml(c.email)}</span>`;
+    list.appendChild(row);
+  }
+  $('#bulk-contacts-error').textContent = '';
+  $('#bulk-contacts-dialog').showModal();
+}
+
+$('#bulk-contacts-save').onclick = async () => {
+  const rows = [...$$('#bulk-contacts-list .bulk-contact-row')].filter(
+    (r) => r.querySelector('input[type="checkbox"]').checked
+  );
+  if (!rows.length) return toast('登録する相手にチェックを入れてください');
+  let added = 0;
+  for (const row of rows) {
+    try {
+      await api('/api/contacts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: row.querySelector('.bc-name').value.trim(),
+          email: row.dataset.email,
+        }),
+      });
+      added++;
+    } catch {}
+  }
+  await reloadContacts();
+  $('#bulk-contacts-dialog').close();
+  toast(`${added} 件をアドレス帳に登録しました`);
+};
 
 // ---- 生ヘッダーの表示 ----
 

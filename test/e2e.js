@@ -3030,6 +3030,50 @@ async function imapCheck(fn) {
       `3つの添付が全部届く (実際: ${attParsed38.attachments.length} 件)`
     );
 
+    console.log('== 39. 宛先・CCの相手をまとめてアドレス帳に登録 ==');
+    await page.fill('#mail-search', 'Team update');
+    await page.waitForSelector('#list-items tr:has-text("Team update")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Team update")');
+    await page.waitForSelector('#preview-pane .add-all-btn', { timeout: 10000 });
+    await page.click('#preview-pane .add-all-btn');
+    await page.waitForSelector('#bulk-contacts-dialog[open]');
+    const bulkRows = await page.$$eval('#bulk-contacts-list .bulk-contact-row', (els) =>
+      els.map((el) => el.dataset.email)
+    );
+    assert(
+      bulkRows.length === 3 &&
+        bulkRows.includes('leader@example.co.jp') &&
+        bulkRows.includes('member@example.co.jp') &&
+        bulkRows.includes('watcher@example.co.jp') &&
+        !bulkRows.includes('testuser@example.com'),
+      `差出人・宛先・CCの未登録の相手が並ぶ(自分は除外) (実際: ${bulkRows.join(', ')})`
+    );
+    // 名前を編集してから登録
+    await page.fill(
+      '#bulk-contacts-list .bulk-contact-row[data-email="member@example.co.jp"] .bc-name',
+      '会議 メンバー'
+    );
+    await page.click('#bulk-contacts-save');
+    await page.waitForFunction(() => !document.querySelector('#bulk-contacts-dialog[open]'), {
+      timeout: 10000,
+    });
+    const bulkContacts = await fetch(`http://localhost:${APP_PORT}/api/contacts`).then((r) =>
+      r.json()
+    );
+    const memberContact = bulkContacts.find((c) => c.email === 'member@example.co.jp');
+    assert(
+      memberContact?.name === '会議 メンバー' &&
+        bulkContacts.some((c) => c.email === 'watcher@example.co.jp') &&
+        bulkContacts.some((c) => c.email === 'leader@example.co.jp'),
+      '3人まとめてアドレス帳に登録される(編集した名前も反映)'
+    );
+    // 全員登録済みになるとボタンは出ない
+    await page.click('#list-items tr:has-text("Team update")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const addAllGone = await page.$('#preview-pane .add-all-btn');
+    assert(!addAllGone, '全員登録済みのメールではボタンが出ない');
+    await page.fill('#mail-search', '');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

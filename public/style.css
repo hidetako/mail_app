@@ -1044,7 +1044,15 @@ tr.thread-child td:nth-child(5) { padding-left: 34px; }
 tr.overdue td:nth-child(5) { color: #c14a00; }
 tr.overdue.unread td:nth-child(5) { font-weight: 700; }
 
+/* 宛先の一括登録: 名前入力欄はコンパクトに */
+.bulk-contact-row .bc-name {
+  flex: 0 0 180px;
+  margin-top: 0 !important;
+}
+.bulk-contact-row { cursor: default; }
+
 /* 差出人をアドレス帳へ追加 */
+.add-all-btn,
 #add-contact-btn {
   font-size: 11px;
   padding: 1px 8px;
