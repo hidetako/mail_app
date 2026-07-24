@@ -999,6 +999,66 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
   border-bottom: 1px solid var(--border-light);
 }
 
+/* 宛先チップ: 確定した宛先を枠で囲って一塊として表示する */
+.chips-input {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  margin-top: 3px;
+  background: #fff;
+  min-height: 34px;
+  cursor: text;
+}
+.chips-input:focus-within { border-color: var(--accent); }
+.chips-input input {
+  border: none !important;
+  outline: none !important;
+  flex: 1 1 160px;
+  width: auto !important;
+  min-width: 120px;
+  margin: 0 !important;
+  padding: 4px 2px !important;
+  background: transparent !important;
+}
+.chip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--border);
+  background: var(--bg-chrome);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 2px 4px 2px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+}
+.chip-item.chip-known {
+  border-color: #9cbfea;
+  background: var(--accent-light);
+  color: var(--accent-dark);
+}
+.chip-item .chip-label { overflow: hidden; text-overflow: ellipsis; }
+.chip-item .chip-x {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
+  color: inherit;
+  opacity: 0.6;
+}
+.chip-item .chip-x:hover { opacity: 1; }
+body.dark .chips-input { background: #26262e; }
+body.dark .chip-item { background: #2c2c34; }
+body.dark .chip-item.chip-known { background: var(--accent-light); border-color: #3f6ea8; color: #cfe3ff; }
+
 /* 宛先の補完ドロップダウン */
 .ac-wrap { position: relative; }
 .ac-suggest {

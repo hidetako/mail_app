@@ -1872,14 +1872,22 @@ function signatureOf(accountId) {
 function composeSnapshot() {
   return {
     account: $('#compose-from').value,
-    to: $('#compose-to').value.trim(),
-    cc: $('#compose-cc').value.trim(),
-    bcc: $('#compose-bcc').value.trim(),
+    to: toSuggest.getValue(),
+    cc: ccSuggest.getValue(),
+    bcc: bccSuggest.getValue(),
     subject: $('#compose-subject').value.trim(),
     text: $('#compose-text').value,
     bccSelf: $('#compose-bcc-self').checked,
   };
 }
+
+// テスト・デバッグ用: チップ+入力途中を合わせた宛先文字列を返す
+window.composeFieldValue = (sel) =>
+  ({
+    '#compose-to': toSuggest,
+    '#compose-cc': ccSuggest,
+    '#compose-bcc': bccSuggest,
+  })[sel]?.getValue() || '';
 
 function composeChanged() {
   const snap = composeSnapshot();
@@ -1946,10 +1954,10 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
     return;
   }
   if (prefill.account) select.value = prefill.account; // 下書きの差出人を復元
-  // 宛先・CC・BCC はアドレス帳に登録があれば「登録名 <アドレス>」で表示
-  $('#compose-to').value = formatRecipientList(prefill.to);
-  $('#compose-cc').value = formatRecipientList(prefill.cc);
-  $('#compose-bcc').value = formatRecipientList(prefill.bcc);
+  // 宛先・CC・BCC はチップとして表示(登録済みの相手は登録名+色付き)
+  toSuggest.setValue(prefill.to);
+  ccSuggest.setValue(prefill.cc);
+  bccSuggest.setValue(prefill.bcc);
   $('#compose-subject').value = prefill.subject || '';
 
   // 差出人アカウントの署名を自動挿入(返信時は引用の前)。下書きは保存時のまま復元
@@ -2028,12 +2036,82 @@ window.addEventListener('beforeunload', () => {
   );
 });
 
-// ---- 宛先の補完(名前・アドレスの部分一致。To/CC/BCC共通) ----
+// ---- 宛先の補完+チップ表示(To/CC/BCC共通) ----
+// 確定した宛先は「塊(チップ)」として枠付きで表示し、× や Backspace で塊ごと削除する。
+// アドレス帳に登録済みの相手は色付き、未登録はグレーのチップになる。
 
 function attachAutocomplete(input, box) {
   let items = [];
   let index = -1;
   let keyTyped = false; // 実際のキー入力かどうか(自動入力と区別)
+  const chips = []; // 確定済みの宛先 {text, email, known}
+
+  // 入力欄をチップ置き場(枠)の中に移動する
+  const wrap = document.createElement('div');
+  wrap.className = 'chips-input';
+  input.parentElement.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  wrap.addEventListener('mousedown', (e) => {
+    if (e.target === wrap) {
+      e.preventDefault();
+      input.focus();
+    }
+  });
+
+  const renderChips = () => {
+    for (const el of [...wrap.querySelectorAll('.chip-item')]) el.remove();
+    chips.forEach((c, i) => {
+      const el = document.createElement('span');
+      el.className = 'chip-item' + (c.known ? ' chip-known' : '');
+      el.title = c.email || c.text;
+      el.innerHTML =
+        '<span class="chip-label"></span><button type="button" class="chip-x" title="この宛先を削除">×</button>';
+      el.querySelector('.chip-label').textContent = c.text;
+      el.querySelector('.chip-x').onclick = () => {
+        chips.splice(i, 1);
+        renderChips();
+        input.focus();
+      };
+      wrap.insertBefore(el, input);
+    });
+  };
+
+  const addChip = (token) => {
+    const t = token.trim();
+    if (!t) return;
+    const email = extractEmail(t).toLowerCase();
+    if (email && chips.some((x) => x.email === email)) return; // 同じ宛先は二重に入れない
+    const c = email ? state.contacts.find((x) => x.email.toLowerCase() === email) : null;
+    chips.push({
+      text: c ? `${c.name} <${c.email}>` : t,
+      email,
+      known: Boolean(c),
+    });
+    renderChips();
+  };
+
+  // テキストをチップに変換(グループ名はメンバー全員に展開)
+  const commitText = (text) => {
+    const { groups } = abookGroups();
+    for (const part of normalizeRecipientSeparators(text).split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      const g = groups.find((n) => n.toLowerCase() === token.toLowerCase());
+      if (g) {
+        for (const m of state.contacts.filter((c) => c.tags?.includes(g))) {
+          addChip(`${m.name} <${m.email}>`);
+        }
+        continue;
+      }
+      addChip(token);
+    }
+  };
+
+  const commitTyping = () => {
+    if (!input.value.trim()) return;
+    commitText(input.value);
+    input.value = '';
+  };
 
   const hide = () => {
     box.hidden = true;
@@ -2041,19 +2119,18 @@ function attachAutocomplete(input, box) {
   };
 
   const pick = (c) => {
-    const parts = input.value.split(',');
-    // グループを選んだらメンバー全員を展開して入れる
-    const text = c.group
-      ? ' ' + c.members.map((m) => `${m.name} <${m.email}>`).join(', ')
-      : ` ${c.name} <${c.email}>`;
-    parts[parts.length - 1] = text;
-    input.value = parts.join(',').replace(/^\s+/, '');
+    if (c.group) {
+      for (const m of c.members) addChip(`${m.name} <${m.email}>`);
+    } else {
+      addChip(`${c.name} <${c.email}>`);
+    }
+    input.value = '';
     hide();
     input.focus();
   };
 
   const show = () => {
-    const token = input.value.split(',').pop().trim().toLowerCase();
+    const token = input.value.trim().toLowerCase();
     if (!token) return hide();
     // グループ名にもマッチさせる(選ぶと全員に展開)
     const groupItems = abookGroups()
@@ -2092,6 +2169,24 @@ function attachAutocomplete(input, box) {
 
   input.addEventListener('keydown', (e) => {
     keyTyped = true;
+    // Backspace: 入力が空なら直前のチップを塊ごと削除
+    if (e.key === 'Backspace' && !input.value && chips.length) {
+      e.preventDefault();
+      chips.pop();
+      renderChips();
+      return;
+    }
+    // Enter: 候補を選んでいなければ、入力中の宛先をチップにする(送信はしない)
+    if (e.key === 'Enter' && (box.hidden || index < 0)) {
+      if (input.value.trim()) {
+        e.preventDefault();
+        commitTyping();
+        hide();
+      } else if (box.hidden) {
+        e.preventDefault(); // 宛先欄のEnterで誤送信しない
+      }
+      return;
+    }
     if (box.hidden) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
@@ -2112,14 +2207,37 @@ function attachAutocomplete(input, box) {
       input.value = normalizeRecipientSeparators(before);
       if (input.value !== before && pos !== null) input.setSelectionRange(pos, pos);
     }
+    // カンマまで入力された宛先は、その場でチップにする
+    if (input.value.includes(',')) {
+      const parts = input.value.split(',');
+      const rest = parts.pop();
+      commitText(parts.join(','));
+      input.value = rest.replace(/^\s+/, '');
+    }
     // キー入力・IME・貼り付けでは出す。プログラムからの値設定では出さない
     if (!keyTyped && !(e.inputType || '').startsWith('insert')) return hide();
     keyTyped = false;
     index = -1;
     show();
   });
-  input.addEventListener('blur', () => setTimeout(hide, 150));
-  return { hide };
+  input.addEventListener('blur', () => {
+    setTimeout(hide, 150);
+    // アドレスとして完結している入力はチップに確定する
+    if (input.value.includes('@')) commitTyping();
+  });
+
+  return {
+    hide,
+    // チップ+入力途中のテキストをまとめた宛先文字列
+    getValue: () =>
+      [...chips.map((c) => c.text), input.value.trim()].filter(Boolean).join(', '),
+    setValue: (text) => {
+      chips.length = 0;
+      input.value = '';
+      commitText(text || '');
+      renderChips();
+    },
+  };
 }
 
 const toSuggest = attachAutocomplete($('#compose-to'), $('#to-suggest'));
@@ -2207,15 +2325,16 @@ $('#compose-form').onsubmit = async (e) => {
     saveUi();
     const payload = {
       account: $('#compose-from').value,
-      to: expandGroupsInRecipients($('#compose-to').value.trim()),
-      cc: expandGroupsInRecipients($('#compose-cc').value.trim()),
-      bcc: expandGroupsInRecipients($('#compose-bcc').value.trim()),
+      to: expandGroupsInRecipients(toSuggest.getValue()),
+      cc: expandGroupsInRecipients(ccSuggest.getValue()),
+      bcc: expandGroupsInRecipients(bccSuggest.getValue()),
       subject: $('#compose-subject').value.trim(),
       text: $('#compose-text').value,
       bccSelf,
       attachments: await collectAttachments(),
       forwardFrom: state.forwardFrom,
     };
+    if (!payload.to) throw new Error('宛先を入力してください');
     if (sendAtValue) {
       const when = new Date(sendAtValue);
       if (isNaN(when) || when.getTime() < Date.now() - 60000) {

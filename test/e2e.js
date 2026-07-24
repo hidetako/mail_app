@@ -515,7 +515,7 @@ async function imapCheck(fn) {
     console.log('== 7. 返信(別ウィンドウ) → SMTP 送信 → 送信済みへ保存 ==');
     const cw7 = await composeWin(() => page.click('#reply-btn'));
     assert(true, '返信が別ウィンドウで開く');
-    const replyTo = await cw7.inputValue('#compose-to');
+    const replyTo = await cw7.evaluate(() => composeFieldValue('#compose-to'));
     const replySubject = await cw7.inputValue('#compose-subject');
     assert(replyTo === 'newsletter@example.org', `返信の宛先が自動入力される (実際: ${replyTo})`);
     assert(replySubject.startsWith('Re:'), `件名に Re: が付く (実際: ${replySubject})`);
@@ -574,7 +574,7 @@ async function imapCheck(fn) {
     const cw9 = await composeWin(() =>
       page.click('#contact-items tr >> nth=0 >> button[title="メールを作成"]')
     );
-    const composeTo = await cw9.inputValue('#compose-to');
+    const composeTo = await cw9.evaluate(() => composeFieldValue('#compose-to'));
     assert(composeTo.includes('@'), `連絡先の ✉️ から宛先が入る (実際: ${composeTo})`);
     // 名前・アドレスの一部から補完
     await cw9.fill('#compose-to', '');
@@ -583,7 +583,7 @@ async function imapCheck(fn) {
     const acText = await cw9.textContent('#to-suggest .ac-item');
     assert(acText.includes('Bob Smith'), `部分一致で候補が出る (実際: ${acText.trim()})`);
     await cw9.dispatchEvent('#to-suggest .ac-item', 'mousedown');
-    const pickedTo = await cw9.inputValue('#compose-to');
+    const pickedTo = await cw9.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       pickedTo.includes('bob@example.com'),
       `候補を選ぶと宛先に入る (実際: ${pickedTo})`
@@ -788,7 +788,7 @@ async function imapCheck(fn) {
     const cw12 = await composeWin(() =>
       page.click('#abook-side .box:has-text("院内") .group-mail')
     );
-    const groupTo = await cw12.inputValue('#compose-to');
+    const groupTo = await cw12.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       groupTo.split(',').length === 3,
       `グループ全員が宛先に入る (実際: ${groupTo})`
@@ -1412,7 +1412,7 @@ async function imapCheck(fn) {
     // 別ウィンドウからの返信 → 同じウィンドウ内で作成ダイアログが開く
     await msgWin.click('#tab-content .tab-reply-btn');
     await msgWin.waitForSelector('#compose-dialog[open]', { timeout: 10000 });
-    const msgWinReplyTo = await msgWin.inputValue('#compose-to');
+    const msgWinReplyTo = await msgWin.evaluate(() => composeFieldValue('#compose-to'));
     assert(msgWinReplyTo.includes('@'), `別ウィンドウから返信できる (宛先: ${msgWinReplyTo})`);
     await msgWin.click('#compose-dialog .cancel');
     await msgWin.close();
@@ -1670,8 +1670,8 @@ async function imapCheck(fn) {
     assert(metaText.includes('CC:') && metaText.includes('watcher@example.co.jp'),
       'プレビューにCCが表示される');
     const cw20b = await composeWin(() => page.click('#reply-all-btn'));
-    const raTo = await cw20b.inputValue('#compose-to');
-    const raCc = await cw20b.inputValue('#compose-cc');
+    const raTo = await cw20b.evaluate(() => composeFieldValue('#compose-to'));
+    const raCc = await cw20b.evaluate(() => composeFieldValue('#compose-cc'));
     assert(raTo === 'leader@example.co.jp', `全員に返信: 宛先は元の差出人 (実際: ${raTo})`);
     assert(
       raCc.includes('member@example.co.jp') &&
@@ -1748,7 +1748,7 @@ async function imapCheck(fn) {
       '下書き一覧に宛先と件名が表示される'
     );
     const cw20e = await composeWin(() => page.click('#drafts-items .draft-open'));
-    const draftTo = await cw20e.inputValue('#compose-to');
+    const draftTo = await cw20e.evaluate(() => composeFieldValue('#compose-to'));
     const draftBody = await cw20e.inputValue('#compose-text');
     assert(
       draftTo === 'draft-dest@example.com' && draftBody === 'ここまで書いた。続きは後で。',
@@ -2280,7 +2280,7 @@ async function imapCheck(fn) {
       timeout: 5000,
     });
     await cw26.click('#to-suggest .ac-item:has-text("グループ全員")');
-    const groupToVal = await cw26.inputValue('#compose-to');
+    const groupToVal = await cw26.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       (groupToVal.match(/@/g) || []).length === 2,
       `補完でグループを選ぶと全員に展開される (実際: ${groupToVal})`
@@ -2288,6 +2288,10 @@ async function imapCheck(fn) {
 
     // グループ名を直接書いて送信してもメンバーに展開される
     const grpPre = smtpReceived.length;
+    await cw26.fill('#compose-to', '');
+    for (let i = 0; i < 3; i++) await cw26.keyboard.press('Backspace'); // チップを塊ごと削除
+    const chipsCleared = await cw26.evaluate(() => composeFieldValue('#compose-to'));
+    assert(chipsCleared === '', `Backspaceでチップを塊ごと削除できる (実際: "${chipsCleared}")`);
     await cw26.fill('#compose-to', '外部');
     await cw26.fill('#compose-subject', 'グループ宛テスト');
     await cw26.fill('#compose-text', 'グループ名を直接指定');
@@ -2439,7 +2443,7 @@ async function imapCheck(fn) {
     const mailtoWin = await composeWin(() =>
       page.click('#preview-pane .mail-body a:has-text("partner@example.co.jp")')
     );
-    const mailtoTo = await mailtoWin.inputValue('#compose-to');
+    const mailtoTo = await mailtoWin.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       mailtoTo === 'partner@example.co.jp',
       `メールアドレスをクリックすると作成画面が開く (宛先: ${mailtoTo})`
@@ -2966,7 +2970,7 @@ async function imapCheck(fn) {
     await page.click('#list-items tr:has-text("Link test text")');
     await page.waitForSelector('#reply-btn', { timeout: 10000 });
     const cw37 = await composeWin(() => page.click('#reply-btn'));
-    const namedTo = await cw37.inputValue('#compose-to');
+    const namedTo = await cw37.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       namedTo === 'リンク 太郎 <linky@example.com>',
       `返信の宛先が登録名付きで表示される (実際: ${namedTo})`
@@ -2988,7 +2992,7 @@ async function imapCheck(fn) {
       `作成画面が横広で縦スクロール不要 (幅: ${Math.round(composeMetrics.width)}px)`
     );
     await cw38.type('#compose-to', 'bob@example.com、hanako@example.jp');
-    const normalizedTo = await cw38.inputValue('#compose-to');
+    const normalizedTo = await cw38.evaluate(() => composeFieldValue('#compose-to'));
     assert(
       normalizedTo.includes(',') && !normalizedTo.includes('、'),
       `「、」区切りは自動でカンマに直る (実際: ${normalizedTo})`
@@ -3073,6 +3077,42 @@ async function imapCheck(fn) {
     const addAllGone = await page.$('#preview-pane .add-all-btn');
     assert(!addAllGone, '全員登録済みのメールではボタンが出ない');
     await page.fill('#mail-search', '');
+
+    console.log('== 40. 宛先チップ(既知の相手は色付きの塊・×で削除) ==');
+    await page.fill('#mail-search', 'Link test text');
+    await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Link test text")');
+    await page.waitForSelector('#reply-btn', { timeout: 10000 });
+    const cw40 = await composeWin(() => page.click('#reply-btn'));
+    // 既知の相手は色付きチップ(登録名入り)になる
+    const knownChip = await cw40.$eval(
+      '#compose-dialog .chips-input .chip-item.chip-known .chip-label',
+      (el) => el.textContent
+    );
+    assert(
+      knownChip === 'リンク 太郎 <linky@example.com>',
+      `既知の宛先が色付きチップで表示される (実際: ${knownChip})`
+    );
+    // × でチップを塊ごと削除できる
+    await cw40.click('#compose-dialog .chip-item .chip-x');
+    const afterX = await cw40.evaluate(() => composeFieldValue('#compose-to'));
+    assert(afterX === '', '× でチップを塊ごと削除できる');
+    // 入力して Enter で確定するとチップになる(未知の相手はグレー)
+    await cw40.type('#compose-to', 'newperson@example.org');
+    await cw40.keyboard.press('Enter');
+    const chipInfo = await cw40.$eval(
+      '#compose-dialog .chips-input .chip-item',
+      (el) => ({ text: el.textContent.replace('×', '').trim(), known: el.classList.contains('chip-known') })
+    );
+    assert(
+      chipInfo.text === 'newperson@example.org' && !chipInfo.known,
+      `Enterで確定するとチップになる(未知はグレー) (実際: ${JSON.stringify(chipInfo)})`
+    );
+    await closeWin(cw40, () => cw40.click('#compose-dialog .cancel'));
+    await page.fill('#mail-search', '');
+    for (const d of await fetch(`http://localhost:${APP_PORT}/api/drafts`).then((r) => r.json())) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
