@@ -83,7 +83,11 @@ function smartAvatarHtml(glyph, color) {
 
 function applyTheme() {
   document.body.classList.toggle('dark', Boolean(state.ui.dark));
-  document.body.style.zoom = state.ui.zoom / 100;
+  const z = (state.ui.zoom || 100) / 100;
+  document.body.style.zoom = z;
+  // Chrome では zoom が 100vh にも掛かるため、縮小時は本体が窓より低くなって
+  // ステータスバーの下に空白が出る(拡大時ははみ出す)。高さを逆数で補正する
+  document.body.style.height = z === 1 ? '' : `calc(100vh / ${z})`;
   $('#thread-btn').classList.toggle('filter-on', Boolean(state.ui.threading));
 }
 

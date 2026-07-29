@@ -3200,6 +3200,19 @@ async function imapCheck(fn) {
     );
     await page.click('#settings-dialog .cancel');
 
+    console.log('== 42. 文字サイズ変更でも下に空白・はみ出しが出ない ==');
+    for (const expected of [110, 125, 90, 100]) {
+      await page.click('#font-btn');
+      const zoomGap = await page.evaluate(() => {
+        const r = document.getElementById('statusbar').getBoundingClientRect();
+        return { zoom: state.ui.zoom, gap: window.innerHeight - r.bottom };
+      });
+      assert(
+        zoomGap.zoom === expected && Math.abs(zoomGap.gap) < 3,
+        `文字サイズ ${expected}% でステータスバーが画面の一番下に付く (ずれ: ${Math.round(zoomGap.gap)}px)`
+      );
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
