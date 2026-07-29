@@ -933,7 +933,15 @@ const SYNC_SUBJECT = 'simple-sync-mail-settings-v1';
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
 
 function getSyncStamps(config) {
-  return { contacts: 0, ai: 0, signatures: 0, accounts: 0, pop3: 0, ...(config.syncStamps || {}) };
+  return {
+    contacts: 0,
+    ai: 0,
+    signatures: 0,
+    accounts: 0,
+    pop3: 0,
+    passwords: 0,
+    ...(config.syncStamps || {}),
+  };
 }
 
 // アカウント定義(パスワード以外)の同期用ヘルパー
@@ -1038,6 +1046,34 @@ async function applyPop3State(account, remoteMsgs) {
   return changed;
 }
 
+// ---- パスワードの同期(暗号化) ----
+// パスワードはそのままでは同期文書に載せない。「共通アカウントのパスワードを
+// 知っているPCだけが復号できる」ように、同期経由アカウント自身のパスワードを
+// 鍵にして AES-256-GCM で暗号化した束を、経由アカウントごとに置く。
+// 同期文書を盗み見られても、経由アカウントのパスワードが無ければ解読できない
+
+function encryptJson(obj, password) {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(String(password), salt, 32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
+  return {
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    data: data.toString('base64'),
+  };
+}
+
+function decryptJson(entry, password) {
+  const key = crypto.scryptSync(String(password), Buffer.from(entry.salt, 'base64'), 32);
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(entry.iv, 'base64'));
+  d.setAuthTag(Buffer.from(entry.tag, 'base64'));
+  const out = Buffer.concat([d.update(Buffer.from(entry.data, 'base64')), d.final()]);
+  return JSON.parse(out.toString('utf8'));
+}
+
 // ローカルで同期対象データが変わったときに呼ぶ
 function markSync(section) {
   const config = loadConfig();
@@ -1099,7 +1135,9 @@ async function syncPull() {
   const accounts = getSyncAccounts();
   for (const account of accounts) {
     try {
-      const changed = await withImapAccount(account, (client) => pullFromClient(client));
+      const changed = await withImapAccount(account, (client) =>
+        pullFromClient(client, account)
+      );
       result.via.push(account.email || account.user);
       if (changed) result.changed = true;
     } catch (e) {
@@ -1112,7 +1150,7 @@ async function syncPull() {
   return result;
 }
 
-async function pullFromClient(client) {
+async function pullFromClient(client, viaAccount) {
   {
     const { doc } = await fetchRemoteSyncDoc(client);
     if (!doc || doc.type !== 'simple-sync-mail-settings') return false;
@@ -1195,6 +1233,34 @@ async function pullFromClient(client) {
         if (st && (await applyPop3State(a, st))) changed = true;
       }
     }
+    // パスワード(経由アカウント自身のパスワードで復号できた場合のみ)
+    if (doc.passwords && viaAccount?.pass) {
+      const entry = doc.passwords[accountSyncKey(viaAccount)];
+      if (entry) {
+        try {
+          const bundle = decryptJson(entry, viaAccount.pass);
+          const remoteNewerPw = (entry.ts || 0) > (stamps.passwords || 0);
+          let applied = false;
+          for (const a of config.accounts) {
+            const p = bundle[accountSyncKey(a)];
+            if (!p || p === a.pass) continue;
+            // 未入力はいつでも埋める。入力済みの上書きはリモートが新しい場合のみ
+            if (!a.pass || remoteNewerPw) {
+              a.pass = p;
+              applied = true;
+            }
+          }
+          if (applied) {
+            // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
+            stamps.passwords = Date.now();
+            changed = true;
+            console.log('設定同期: 他のPCからパスワードを取り込みました');
+          }
+        } catch {
+          // 復号できない(古い形式・パスワード変更後など)場合は無視
+        }
+      }
+    }
     if (changed) {
       config.syncStamps = stamps;
       saveConfig(config);
@@ -1270,6 +1336,22 @@ async function pushToClient(client, account) {
             ),
       // POP3 の既読・★・↩: 丸ごと置き換えず、メール単位で新しい方を残す
       pop3: mergePop3State(pop3StateLocal(config), remoteDoc?.pop3),
+      // パスワード束(経由アカウントのパスワードで暗号化。復号できるPCにだけ届く)
+      passwords: (() => {
+        const out = { ...(remoteDoc?.passwords || {}) };
+        const withPass = config.accounts.filter((a) => a.pass);
+        if (!withPass.length) return out;
+        const bundle = Object.fromEntries(withPass.map((a) => [accountSyncKey(a), a.pass]));
+        const localTs = localStamps.passwords || 0;
+        for (const t of getSyncAccounts()) {
+          const key = accountSyncKey(t);
+          // このPCの方が新しい(または同じ)場合だけ、この経由アカウント分を作り直す
+          if (!out[key] || localTs >= (out[key].ts || 0)) {
+            out[key] = { ts: localTs, ...encryptJson(bundle, t.pass) };
+          }
+        }
+        return out;
+      })(),
     };
     // 多バイト安全のため base64 で格納
     const body = Buffer.from(JSON.stringify(doc), 'utf8')
@@ -1318,6 +1400,10 @@ function bootstrapSyncStamps() {
   }
   if (config.accounts.some((a) => a.signature) && !stamps.signatures) {
     stamps.signatures = Date.now();
+    dirty = true;
+  }
+  if (config.accounts.some((a) => a.pass) && !stamps.passwords) {
+    stamps.passwords = Date.now();
     dirty = true;
   }
   if (dirty) {
@@ -1426,6 +1512,7 @@ app.post('/api/accounts', async (req, res) => {
   );
   saveConfig(config);
   if (sigChanged) markSync('signatures');
+  if (pass && pass !== (existing?.pass || '')) markSync('passwords');
   markSync('accounts');
   // 使えるアカウントができたので、共有設定(アドレス帳など)をすぐ取り込む
   if (account.pass && !process.env.SYNC_DISABLED) {
@@ -1456,6 +1543,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
   }
   account.pass = pass;
   saveConfig(config);
+  markSync('passwords');
   // 初ログイン直後に共有設定(アドレス帳など)をすぐ取り込む(5分の定期同期を待たない)
   if (!process.env.SYNC_DISABLED) {
     setTimeout(() => syncPull().catch(() => {}), 300);

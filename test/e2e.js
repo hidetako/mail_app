@@ -382,6 +382,7 @@ async function imapCheck(fn) {
   let appProcF = null;
   let appProcG = null;
   let appProcH = null;
+  let appProcI = null;
   let imapServer2 = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
@@ -1655,7 +1656,10 @@ async function imapCheck(fn) {
       '署名も一緒に適用される'
     );
     const gmoD = cfgD.accounts.find((a) => a.email === POP_USER);
-    assert(gmoD.type === 'pop3' && gmoD.hasPass === false, 'POP3種別は保持されパスワードは空');
+    assert(
+      gmoD.type === 'pop3' && gmoD.hasPass === true,
+      'POP3種別は保持され、パスワードも暗号化同期で届く'
+    );
 
     console.log('== 20. 転送・全員に返信・CC/BCC・下書き・移動・通知・一括操作 ==');
     await page.click('.tab[data-view="mail"]');
@@ -3298,6 +3302,56 @@ async function imapCheck(fn) {
       'PC-B で未読に戻すと PC-A でも未読になる(新しい変更が勝つ)'
     );
 
+    console.log('== 44. パスワードの同期(共通アカウントの鍵で暗号化) ==');
+    // PC-A の最新状態(全パスワード)をサーバーへ
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    // まっさらな新PC(I)を起動し、共通アカウントを1つだけパスワード付きで設定
+    const dataDirI = path.join(tmp, 'dataI');
+    const homeDirI = path.join(tmp, 'homeI');
+    fs.mkdirSync(dataDirI, { recursive: true });
+    fs.mkdirSync(homeDirI, { recursive: true });
+    appProcI = await startApp({
+      PORT: '3990',
+      DATA_DIR: dataDirI,
+      HOME: homeDirI,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+    });
+    await httpJson(3990, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'テスト 太郎',
+        email: USER,
+        user: USER,
+        pass: PASS,
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    const cfgI = await httpJson(3990, '/api/config');
+    const user2OnI = cfgI.accounts.find((a) => a.email === 'user2@example.org');
+    const popOnI = cfgI.accounts.find((a) => a.email === POP_USER);
+    const subOnI = cfgI.accounts.find((a) => a.email === 'sub@example.com');
+    assert(
+      Boolean(user2OnI) && user2OnI.hasPass === true,
+      '他のIMAPアカウントのパスワードが同期される(復号できた)'
+    );
+    assert(
+      Boolean(popOnI) && popOnI.hasPass === true,
+      'POP3アカウントのパスワードも同期される'
+    );
+    assert(
+      Boolean(subOnI) && subOnI.hasPass === false,
+      'どのPCもパスワードを知らないアカウントは未設定のまま'
+    );
+    // 同期されたパスワードで実際に受信できる(POP3)
+    const listI = await httpJson(3990, `/api/messages?account=${popOnI.id}&mailbox=INBOX`);
+    assert(
+      (listI.messages || []).some((m) => m.subject === 'Pop3 seen sync'),
+      '同期されたパスワードで実際にメールを受信できる'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
@@ -3317,6 +3371,7 @@ async function imapCheck(fn) {
     if (appProcF) appProcF.kill();
     if (appProcG) appProcG.kill();
     if (appProcH) appProcH.kill();
+    if (appProcI) appProcI.kill();
     if (imapServer2) imapServer2.close();
     imapServer.close();
     smtpServer.close();
