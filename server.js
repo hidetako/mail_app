@@ -2002,7 +2002,13 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
     const parsed = await parseFullMessage(account, req.params.uid, mailbox);
     const att = (parsed.attachments || [])[idx];
     if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
-    res.set('Content-Type', att.contentType || 'application/octet-stream');
+    // 送信側が octet-stream で添付した PDF もブラウザで開けるように型を補正
+    const type =
+      (!att.contentType || att.contentType === 'application/octet-stream') &&
+      /\.pdf$/i.test(att.filename || '')
+        ? 'application/pdf'
+        : att.contentType || 'application/octet-stream';
+    res.set('Content-Type', type);
     res.set(
       'Content-Disposition',
       `inline; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment')}`

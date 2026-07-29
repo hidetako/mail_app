@@ -997,19 +997,50 @@ function renderAttachments(container, msg, accId, mailbox) {
       <span class="dim">(${Math.ceil((a.size || 0) / 1024)} KB)</span>
       ${isPdf ? '<button type="button" class="pdf-preview-btn">👁 プレビュー</button>' : ''}`;
     if (isPdf) {
-      row.querySelector('.pdf-preview-btn').onclick = () => {
+      const btn = row.querySelector('.pdf-preview-btn');
+      btn.onclick = async () => {
         let frame = container.querySelector('.pdf-frame');
         if (frame && frame.dataset.url === url) {
           frame.remove(); // もう一度押すと閉じる
+          btn.textContent = '👁 プレビュー';
           return;
         }
-        if (!frame) {
-          frame = document.createElement('iframe');
-          frame.className = 'pdf-frame';
-          container.appendChild(frame);
+        btn.disabled = true;
+        btn.textContent = '読み込み中…';
+        try {
+          // 直接 iframe に読ませず、いったん取得して PDF として渡す。
+          // 送信側の Content-Type が正しくなくても表示でき、
+          // 失敗したときは黙って何も起きない代わりにエラーを出せる
+          const r = await fetch(url);
+          if (!r.ok) {
+            let m = `HTTP ${r.status}`;
+            try {
+              m = (await r.json()).error || m;
+            } catch {}
+            throw new Error(m);
+          }
+          const blob = new Blob([await r.arrayBuffer()], { type: 'application/pdf' });
+          if (!frame) {
+            frame = document.createElement('iframe');
+            frame.className = 'pdf-frame';
+            container.appendChild(frame);
+          }
+          if (frame.dataset.blobUrl) URL.revokeObjectURL(frame.dataset.blobUrl);
+          const blobUrl = URL.createObjectURL(blob);
+          frame.dataset.url = url;
+          frame.dataset.blobUrl = blobUrl;
+          frame.src = blobUrl;
+          container
+            .querySelectorAll('.pdf-preview-btn')
+            .forEach((b) => b !== btn && (b.textContent = '👁 プレビュー'));
+          btn.textContent = '✕ 閉じる';
+          frame.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (err) {
+          toast(`⚠️ プレビューを読み込めませんでした: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+          if (btn.textContent === '読み込み中…') btn.textContent = '👁 プレビュー';
         }
-        frame.dataset.url = url;
-        frame.src = url;
       };
     }
     box.appendChild(row);

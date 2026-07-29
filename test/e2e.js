@@ -1289,6 +1289,17 @@ async function imapCheck(fn) {
         (pdfResp.headers.get('content-type') || '').includes('pdf'),
       `PDFをアプリ内でプレビューできる (content-type: ${pdfResp.headers.get('content-type')})`
     );
+    const pdfBtnText = await page.$eval('#preview-pane .pdf-preview-btn', (el) => el.textContent);
+    const pdfSrc = await page.$eval('#preview-pane .pdf-frame', (el) => el.src);
+    assert(
+      pdfBtnText.includes('閉じる') && pdfSrc.startsWith('blob:'),
+      `プレビュー中はボタンが「✕ 閉じる」になり blob で確実に表示 (実際: ${pdfBtnText})`
+    );
+    await page.click('#preview-pane .pdf-preview-btn');
+    await page.waitForFunction(() => !document.querySelector('#preview-pane .pdf-frame'), null, {
+      timeout: 5000,
+    });
+    assert(true, 'もう一度押すとプレビューが閉じる');
 
     // 複数添付の一括ダウンロード(ZIP)
     await imapCheck(async (client) => {
