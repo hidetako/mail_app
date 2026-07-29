@@ -1188,6 +1188,27 @@ async function imapCheck(fn) {
     );
     assert(badgeText === '1', `アカウントに未読件数バッジが出る (実際: ${badgeText})`);
 
+    // 全部読むとバッジが消える(バッジは一覧の「未読のみ」と同じ数え方)
+    await page.click('#list-items tr.unread');
+    await page.waitForFunction(() => !document.querySelector('#list-items tr.unread'), null, {
+      timeout: 10000,
+    });
+    await page.evaluate(() => refreshBadges());
+    await page.waitForFunction(
+      () => {
+        const row = [...document.querySelectorAll('#folder-pane .account-row')].find((r) =>
+          r.textContent.includes('テスト 太郎')
+        );
+        return row && !row.querySelector('.badge');
+      },
+      null,
+      { timeout: 10000 }
+    );
+    assert(true, '全部読むと未読バッジが消える(一覧と食い違わない)');
+    // 後続のテストのために1通を未読に戻す
+    await page.click('#unread-btn');
+    await page.waitForSelector('#list-items tr.unread', { timeout: 5000 });
+
     // 添付ファイル送信
     const cw17a = await composeWin(() => page.click('#compose-btn'));
     await cw17a.fill('#compose-to', 'bob@example.com');

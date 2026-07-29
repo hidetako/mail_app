@@ -2821,8 +2821,16 @@ app.get('/api/unread-counts', async (req, res) => {
             ).length;
           } else {
             out[a.id] = await withImapAccount(a, async (client) => {
-              const st = await client.status('INBOX', { unseen: true });
-              return st.unseen ?? 0;
+              // 選択中のメールボックスへの STATUS は古い未読数が返ることがある
+              // (使い回し接続+Gmail で顕著)。一覧の「未読のみ」と同じ SEARCH で
+              // 数えて、バッジと一覧が必ず一致するようにする
+              const lock = await client.getMailboxLock('INBOX');
+              try {
+                const unseen = await client.search({ seen: false }, { uid: true });
+                return unseen ? unseen.length : 0;
+              } finally {
+                lock.release();
+              }
             });
           }
         } catch {
