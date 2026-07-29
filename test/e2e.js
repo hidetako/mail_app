@@ -3224,6 +3224,80 @@ async function imapCheck(fn) {
       );
     }
 
+    console.log('== 43. POP3の既読・★・↩が他のPCへ引き継がれる ==');
+    // サーバーに新しいメールを追加 → PC-A で取り込んで既読にする
+    pop3Messages.push({
+      uid: 'gmo-sync-01',
+      raw:
+        'From: keiri@example-hosp.jp\r\nTo: popuser@example.com\r\n' +
+        'Subject: Pop3 seen sync\r\nDate: Wed, 22 Jul 2026 09:00:00 +0900\r\n\r\n' +
+        'Please sync my seen state.',
+    });
+    const popAccA = (await httpJson(APP_PORT, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    const listA43 = await httpJson(
+      APP_PORT,
+      `/api/messages?account=${popAccA.id}&mailbox=INBOX`
+    );
+    const msgA43 = (listA43.messages || []).find((m) => m.subject === 'Pop3 seen sync');
+    assert(Boolean(msgA43) && msgA43.seen === false, 'PC-A に新着のPOP3メールが未読で届く');
+    await httpJson(APP_PORT, `/api/messages/${msgA43.uid}/flags?account=${popAccA.id}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ seen: true, flagged: true }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+
+    // PC-B: 同じPOP3アカウントにパスワードを入れ、先に同期 → その後はじめて受信
+    let popAccB = (await httpJson(3998, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    if (popAccB) {
+      await httpJson(3998, `/api/accounts/${popAccB.id}/password`, {
+        method: 'POST',
+        body: JSON.stringify({ pass: POP_PASS }),
+      });
+    } else {
+      popAccB = (
+        await httpJson(3998, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'GMOテストB',
+            email: POP_USER,
+            user: POP_USER,
+            pass: POP_PASS,
+            type: 'pop3',
+            imap: { host: '127.0.0.1', port: POP3_PORT, secure: false },
+            smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+          }),
+        })
+      ).account;
+    }
+    await httpJson(3998, '/api/sync/now', { method: 'POST' }); // まだ未受信の状態で同期
+    const listB43 = await httpJson(3998, `/api/messages?account=${popAccB.id}&mailbox=INBOX`);
+    const msgB43 = (listB43.messages || []).find((m) => m.subject === 'Pop3 seen sync');
+    assert(
+      Boolean(msgB43) && msgB43.seen === true && msgB43.flagged === true,
+      `初回取り込みでも PC-A の既読・★が引き継がれる (実際: ${JSON.stringify({ seen: msgB43?.seen, flagged: msgB43?.flagged })})`
+    );
+
+    // 逆方向: PC-B で未読に戻す → PC-A にも反映(新しい変更が勝つ)
+    await httpJson(3998, `/api/messages/${msgB43.uid}/flags?account=${popAccB.id}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ seen: false }),
+    });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const listA43b = await httpJson(
+      APP_PORT,
+      `/api/messages?account=${popAccA.id}&mailbox=INBOX`
+    );
+    const msgA43b = (listA43b.messages || []).find((m) => m.subject === 'Pop3 seen sync');
+    assert(
+      Boolean(msgA43b) && msgA43b.seen === false,
+      'PC-B で未読に戻すと PC-A でも未読になる(新しい変更が勝つ)'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

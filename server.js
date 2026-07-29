@@ -340,6 +340,13 @@ async function pop3Refresh(account) {
 }
 
 async function pop3RefreshInto(account, dir, index) {
+  // 他のPCから同期済みの既読・★・↩(まだ取り込んでいなかったメール分)
+  const pendingPath = path.join(dir, 'pending-flags.json');
+  let pending = {};
+  try {
+    pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
+  } catch {}
+  let pendingDirty = false;
   await withPop3(account, async (client) => {
     const list = await client.uidl();
     const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-100); // 初回は新しい100件まで
@@ -357,8 +364,18 @@ async function pop3RefreshInto(account, dir, index) {
         date: (parsed.date || new Date()).toISOString(),
         hasAttachment: (parsed.attachments || []).length > 0,
       };
+      const p = pending[e.uid];
+      if (p) {
+        index[id].seen = Boolean(p.seen);
+        index[id].flagged = Boolean(p.flagged);
+        index[id].needsReply = Boolean(p.needsReply);
+        index[id].flagTs = p.ts || 0;
+        delete pending[e.uid];
+        pendingDirty = true;
+      }
     }
   });
+  if (pendingDirty) fs.writeFileSync(pendingPath, JSON.stringify(pending));
   // 旧バージョンで取り込んだ分の添付有無を補完
   for (const [id, m] of Object.entries(index)) {
     if (m.hasAttachment !== undefined) continue;
@@ -916,7 +933,7 @@ const SYNC_SUBJECT = 'simple-sync-mail-settings-v1';
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
 
 function getSyncStamps(config) {
-  return { contacts: 0, ai: 0, signatures: 0, accounts: 0, ...(config.syncStamps || {}) };
+  return { contacts: 0, ai: 0, signatures: 0, accounts: 0, pop3: 0, ...(config.syncStamps || {}) };
 }
 
 // アカウント定義(パスワード以外)の同期用ヘルパー
@@ -935,6 +952,90 @@ function accountDefs(config) {
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
   }));
+}
+
+// ---- POP3 の既読・★・↩の同期 ----
+// POP3 はサーバーに既読を保存できない(仕様)ため、設定同期の文書に
+// 「アカウント × サーバー上のメールID(UIDL)」単位で載せて他のPCへ引き継ぐ。
+// メール1通ごとに「最後に変更した時刻」が新しい方を採用する
+
+function pop3StateLocal(config) {
+  const out = {};
+  for (const a of config.accounts.filter((x) => isPop3(x))) {
+    const key = accountSyncKey(a);
+    if (!key) continue;
+    const msgs = {};
+    for (const m of Object.values(loadPop3Index(a.id))) {
+      if (!m.uidl) continue; // ローカルの送信控えなどは対象外
+      if (!m.flagTs && !m.seen && !m.flagged && !m.needsReply) continue; // 情報なし
+      msgs[m.uidl] = {
+        seen: Boolean(m.seen),
+        flagged: Boolean(m.flagged),
+        needsReply: Boolean(m.needsReply),
+        ts: m.flagTs || 0,
+      };
+    }
+    out[key] = msgs;
+  }
+  return out;
+}
+
+function mergePop3State(local, remote) {
+  const out = {};
+  for (const key of new Set([...Object.keys(local || {}), ...Object.keys(remote || {})])) {
+    out[key] = { ...((remote || {})[key] || {}) };
+    for (const [uidl, st] of Object.entries((local || {})[key] || {})) {
+      const r = out[key][uidl];
+      if (!r || (st.ts || 0) >= (r.ts || 0)) out[key][uidl] = st;
+    }
+  }
+  // 文書が際限なく育たないよう、アカウントごとに新しい3000件まで
+  for (const key of Object.keys(out)) {
+    const entries = Object.entries(out[key]);
+    if (entries.length <= 3000) continue;
+    entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+    out[key] = Object.fromEntries(entries.slice(0, 3000));
+  }
+  return out;
+}
+
+function pop3PendingPath(accountId) {
+  return path.join(pop3Paths(accountId).dir, 'pending-flags.json');
+}
+
+// 取り込んだ同期状態をローカルの POP3 インデックスへ適用する。
+// まだダウンロードしていないメール分は「保留」に置き、取り込み時に適用する
+async function applyPop3State(account, remoteMsgs) {
+  let changed = false;
+  await withPop3Index(account.id, (index) => {
+    const byUidl = new Map(Object.values(index).map((m) => [m.uidl, m]));
+    let pending = {};
+    try {
+      pending = JSON.parse(fs.readFileSync(pop3PendingPath(account.id), 'utf8'));
+    } catch {}
+    let pendingDirty = false;
+    for (const [uidl, st] of Object.entries(remoteMsgs || {})) {
+      const m = byUidl.get(uidl);
+      if (m) {
+        if ((st.ts || 0) > (m.flagTs || 0)) {
+          m.seen = Boolean(st.seen);
+          m.flagged = Boolean(st.flagged);
+          m.needsReply = Boolean(st.needsReply);
+          m.flagTs = st.ts || 0;
+          changed = true;
+        }
+      } else if ((st.ts || 0) > (pending[uidl]?.ts || 0)) {
+        pending[uidl] = st;
+        pendingDirty = true;
+      }
+    }
+    if (pendingDirty) {
+      fs.mkdirSync(pop3Paths(account.id).dir, { recursive: true });
+      fs.writeFileSync(pop3PendingPath(account.id), JSON.stringify(pending));
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 // ローカルで同期対象データが変わったときに呼ぶ
@@ -1087,6 +1188,13 @@ async function pullFromClient(client) {
       stamps.signatures = remote.signatures;
       changed = true;
     }
+    // POP3 の既読・★・↩(メール単位で新しい方を採用するのでスタンプ比較は不要)
+    if (doc.pop3) {
+      for (const a of config.accounts.filter((x) => isPop3(x))) {
+        const st = doc.pop3[accountSyncKey(a)];
+        if (st && (await applyPop3State(a, st))) changed = true;
+      }
+    }
     if (changed) {
       config.syncStamps = stamps;
       saveConfig(config);
@@ -1160,6 +1268,8 @@ async function pushToClient(client, account) {
           : Object.fromEntries(
               config.accounts.map((a) => [a.email || a.user, a.signature || ''])
             ),
+      // POP3 の既読・★・↩: 丸ごと置き換えず、メール単位で新しい方を残す
+      pop3: mergePop3State(pop3StateLocal(config), remoteDoc?.pop3),
     };
     // 多バイト安全のため base64 で格納
     const body = Buffer.from(JSON.stringify(doc), 'utf8')
@@ -1826,9 +1936,15 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         return res.status(404).json({ error: 'メールが見つかりません' });
       }
       const parsed = await simpleParser(fs.readFileSync(emlPath));
-      await withPop3Index(account.id, (index) => {
-        if (index[id]) index[id].seen = true; // 開いたら既読(直列化して更新)
+      const marked = await withPop3Index(account.id, (index) => {
+        if (index[id] && !index[id].seen) {
+          index[id].seen = true; // 開いたら既読(直列化して更新)
+          index[id].flagTs = Date.now();
+          return true;
+        }
+        return false;
       });
+      if (marked) markSync('pop3'); // 既読を他のPCへも引き継ぐ
       return res.json({
         uid: id,
         subject: parsed.subject || '(件名なし)',
@@ -2057,9 +2173,11 @@ app.post('/api/messages/:uid/flags', async (req, res, next) => {
         for (const key of Object.keys(FLAG_NAMES)) {
           if (body[key] !== undefined) entry[key] = Boolean(body[key]);
         }
+        entry.flagTs = Date.now();
         return true;
       });
       if (!found) return res.status(404).json({ error: 'メールが見つかりません' });
+      markSync('pop3'); // 既読・★・↩を他のPCへも引き継ぐ
       return res.json({ ok: true });
     }
     const uid = String(Number(req.params.uid));
@@ -2100,8 +2218,10 @@ app.post('/api/messages/bulk-flags', async (req, res, next) => {
           for (const key of Object.keys(FLAG_NAMES)) {
             if (flags[key] !== undefined) entry[key] = Boolean(flags[key]);
           }
+          entry.flagTs = Date.now();
         }
       });
+      markSync('pop3');
       return res.json({ ok: true, count: uids.length });
     }
     const uidSet = uids.map((u) => String(Number(u))).join(',');
@@ -2184,11 +2304,13 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
         for (const entry of Object.values(index)) {
           if (!entry.seen && pop3Folder(entry) === mailbox) {
             entry.seen = true;
+            entry.flagTs = Date.now();
             marked++;
           }
         }
         return marked;
       });
+      if (n > 0) markSync('pop3');
       return res.json({ ok: true, marked: n });
     }
     const marked = await withImap(req.query.account, async (client) => {
