@@ -467,8 +467,10 @@ body.dark #ctx-menu { background: #2c2c34; }
 #message-table td.mark:hover { color: var(--text-dim); }
 #message-table td.mark-star.on { color: #e6a817; }
 #message-table td.mark-reply.on { color: #e05d2d; }
-#message-table tbody tr.selected td.mark { color: #ffffff88; }
-#message-table tbody tr.selected td.mark.on { color: #fff; }
+#message-table tbody tr.selected td.mark { color: #ffffff66; }
+/* 選択行(青地)でも★・↩が付いているかひと目でわかる色を保つ */
+#message-table tbody tr.selected td.mark-star.on { color: #ffd34d; }
+#message-table tbody tr.selected td.mark-reply.on { color: #ffb38a; }
 .mail-actions button.mark-on {
   background: var(--accent-light) !important;
   border-color: var(--accent) !important;

@@ -1072,6 +1072,39 @@ async function imapCheck(fn) {
     assert(serverFlags.flagged === 1, `重要マークがIMAPサーバーに同期される (実際: ${serverFlags.flagged})`);
     assert(serverFlags.needsReply === 1, `要返信マークがIMAPサーバーに同期される (実際: ${serverFlags.needsReply})`);
 
+    // ★を付けたメールを選択(開く)しても星は消えない(選択行の青地でも見分けられる)
+    await page.click('#list-items tr:has-text("Weekly digest")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const starSel = await page.evaluate(() => {
+      const tr = [...document.querySelectorAll('#list-items tr')].find((r) =>
+        r.textContent.includes('Weekly digest')
+      );
+      const star = tr.querySelector('.mark-star');
+      return {
+        selected: tr.classList.contains('selected'),
+        on: star.classList.contains('on'),
+        starColor: getComputedStyle(star).color,
+        offColor: getComputedStyle(tr.querySelector('.mark-reply')).color,
+      };
+    });
+    assert(
+      starSel.selected && starSel.on && starSel.starColor !== starSel.offColor,
+      `選択中の行でも★が金色のまま見分けられる (実際: ${JSON.stringify(starSel)})`
+    );
+    const flaggedAfterOpen = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        let flagged = 0;
+        for await (const m of client.fetch('1:*', { flags: true })) {
+          if (m.flags.has('\\Flagged')) flagged++;
+        }
+        return flagged;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(flaggedAfterOpen === 1, '選択して開いた後もサーバー上の★は残っている');
+
     // 統合受信トレイ
     await page.click('#folder-pane .unified-row');
     await page.waitForFunction(
