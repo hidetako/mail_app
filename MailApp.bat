@@ -35,4 +35,9 @@ if not exist node_modules (
 )
 
 node server.js
+
+echo.
+echo ============================================================
+echo  The app has stopped. The message above shows why.
+echo ============================================================
 pause
