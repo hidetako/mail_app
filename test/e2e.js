@@ -1085,16 +1085,16 @@ async function imapCheck(fn) {
         on: star.classList.contains('on'),
         starColor: getComputedStyle(star).color,
         offColor: getComputedStyle(tr.querySelector('.mark-reply')).color,
-        diag: JSON.stringify({
-          inState: (state.loadedMessages || [])
-            .filter((m) => m.subject === 'Weekly digest')
-            .map((m) => m.flagged),
-          ov: [...flagOverrides.entries()].map(([k, v]) => k + '=' + JSON.stringify(v)),
-        }),
+        inState: (state.loadedMessages || [])
+          .filter((m) => m.subject === 'Weekly digest')
+          .map((m) => m.flagged),
       };
     });
     assert(
-      starSel.selected && starSel.on && starSel.starColor !== starSel.offColor,
+      starSel.selected &&
+        starSel.on &&
+        starSel.inState.every(Boolean) &&
+        starSel.starColor !== starSel.offColor,
       `選択中の行でも★が金色のまま見分けられる (実際: ${JSON.stringify(starSel)})`
     );
     const flaggedAfterOpen = await imapCheck(async (client) => {
@@ -3666,6 +3666,67 @@ async function imapCheck(fn) {
     assert(
       cached48.note.includes('最新を確認中'),
       `古い内容を出している間はその旨を表示する (実際: ${cached48.note})`
+    );
+
+    console.log('== 49. 添付付きメールは本文だけ先に開く ==');
+    // 1MB の添付を持つメールを用意し、開いたときの通信量を測る
+    const bigPayload = Buffer.alloc(1024 * 1024, 7).toString('base64');
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: shiryou@example.co.jp',
+          `To: ${USER}`,
+          'Subject: Heavy attachment mail',
+          `Date: ${new Date().toUTCString()}`,
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="bndbig"',
+          '',
+          '--bndbig',
+          'Content-Type: text/plain; charset=utf-8',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from('資料を添付します。ご確認ください。', 'utf8').toString('base64'),
+          '--bndbig',
+          'Content-Type: application/pdf; name="omoi.pdf"',
+          'Content-Disposition: attachment; filename="omoi.pdf"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          bigPayload,
+          '--bndbig--',
+          '',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    const listBig = await httpJson(
+      APP_PORT,
+      `/api/messages?account=${acc48.id}&mailbox=INBOX&q=Heavy%20attachment`
+    );
+    const bigMsg = listBig.messages.find((m) => m.subject === 'Heavy attachment mail');
+    const openedBig = await httpJson(
+      APP_PORT,
+      `/api/messages/${bigMsg.uid}?account=${acc48.id}&mailbox=INBOX`
+    );
+    assert(
+      openedBig.text.includes('資料を添付します') &&
+        openedBig.attachments.length === 1 &&
+        openedBig.attachments[0].filename === 'omoi.pdf',
+      `本文と添付の情報が返る (実際: ${JSON.stringify(openedBig.attachments)})`
+    );
+    assert(
+      openedBig.attachments[0].size > 900 * 1024 && openedBig.attachments[0].size < 1.2 * 1024 * 1024,
+      `添付の大きさが正しく出る (実際: ${Math.round(openedBig.attachments[0].size / 1024)}KB)`
+    );
+    // 添付の実体は保存/プレビューのときに取りに行く
+    const attBig = await fetch(
+      `http://localhost:${APP_PORT}/api/messages/${bigMsg.uid}/attachment/0` +
+        `?account=${acc48.id}&mailbox=INBOX`
+    );
+    const attBuf = Buffer.from(await attBig.arrayBuffer());
+    assert(
+      attBuf.length === 1024 * 1024 && attBuf.every((b) => b === 7),
+      `添付は開いたときに正しく取得できる (実際: ${attBuf.length} bytes)`
     );
 
     // バージョン表示(更新の反映確認用)

@@ -1082,6 +1082,7 @@ function rememberFlag(msg, patch) {
 // 一覧が描き直されていても、そのメールの行を今のDOMから探して表示を合わせる
 // (開いたときの行をつかんだままだと、再描画後は画面に無い行を触ってしまう)
 function refreshRowFlags(msg) {
+  applyFlagOverrides([msg]); // 別の場所で付けた★なども取り込んでから反映する
   const key = `${msgAccountId(msg)}:${msg.uid}`;
   const row = document.querySelector(`#list-items tr[data-key="${CSS.escape(key)}"]`);
   if (!row) return;
@@ -1090,24 +1091,30 @@ function refreshRowFlags(msg) {
   row.querySelector('.mark-reply')?.classList.toggle('on', Boolean(msg.needsReply));
 }
 
-// 取得のタイミングに左右されないよう、覚えている操作は常に反映する。
-// サーバー側の内容が追いついたら覚えておく必要はないので忘れる
-// (他のPCで変更された場合も、2分たてば向こうの内容に従う)
+// 取得のタイミングに左右されないよう、覚えている操作は描画のたびに反映する
 function applyFlagOverrides(messages) {
-  const limit = Date.now() - 2 * 60 * 1000;
+  const limit = Date.now() - 2 * 60 * 1000; // 念のための期限
   for (const [k, v] of flagOverrides) if (v.at < limit) flagOverrides.delete(k);
   for (const m of messages) {
+    const o = flagOverrides.get(`${msgAccountId(m)}:${m.uid}`);
+    if (!o) continue;
+    const { at, ...patch } = o;
+    Object.assign(m, patch);
+  }
+  return messages;
+}
+
+// サーバーから届いた内容が操作に追いついていれば、覚えておく必要はない。
+// 判定は必ず「サーバーから来たそのままの値」で行う(画面側で書き換えた値で
+// 判定すると、まだ反映されていないのに忘れてしまう)
+function reconcileFlagOverrides(serverMessages) {
+  for (const m of serverMessages) {
     const key = `${msgAccountId(m)}:${m.uid}`;
     const o = flagOverrides.get(key);
     if (!o) continue;
     const { at, ...patch } = o;
-    if (Object.entries(patch).every(([k, v]) => m[k] === v)) {
-      flagOverrides.delete(key); // サーバーの内容と一致した
-      continue;
-    }
-    Object.assign(m, patch);
+    if (Object.entries(patch).every(([k, v]) => m[k] === v)) flagOverrides.delete(key);
   }
-  return messages;
 }
 
 // 重要(★)/要返信(↩)マークの切り替え
@@ -1301,7 +1308,7 @@ function threadKey(subject) {
 function renderList() {
   const tbody = $('#list-items');
   tbody.innerHTML = '';
-  const msgs = state.loadedMessages || [];
+  const msgs = applyFlagOverrides(state.loadedMessages || []);
   if (!msgs.length) {
     tbody.innerHTML = '<tr><td colspan="7" class="dim">メッセージはありません</td></tr>';
     return;
@@ -1388,7 +1395,6 @@ function showCachedList() {
   try {
     const c = JSON.parse(localStorage.getItem(listCacheKey()) || 'null');
     if (!c?.messages?.length) return false;
-    applyFlagOverrides(c.messages); // 保存内容より後の操作を反映
     state.loadedMessages = c.messages;
     state.loadedCount = c.messages.length;
     state.total = c.total || c.messages.length;
@@ -1426,7 +1432,7 @@ async function loadMessages(append = false) {
             `/api/messages?account=${encodeURIComponent(state.accountId)}` +
               `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
           );
-    applyFlagOverrides(data.messages);
+    reconcileFlagOverrides(data.messages); // サーバーが追いついた操作は忘れる
     state.total = data.total;
     state.pageSize = data.pageSize;
     if (!append) {

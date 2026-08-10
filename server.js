@@ -12,6 +12,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
+const iconv = require('iconv-lite'); // 本文の文字コード変換(mailparser 同梱)
+const libmime = require('libmime'); // 添付ファイル名の MIME デコード(同上)
 const nodemailer = require('nodemailer');
 const initSqlJs = require('sql.js');
 const Anthropic = require('@anthropic-ai/sdk');
@@ -2215,27 +2217,30 @@ app.get('/api/messages/:uid', async (req, res, next) => {
     const message = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
-        const raw = await client.download(String(uid), undefined, { uid: true });
-        if (!raw?.content) {
+        // 添付の実体は落とさず、構造と本文のパートだけを取得する
+        const meta = await fetchStructure(client, uid);
+        if (!meta) {
           const err = new Error('メールが見つかりません');
           err.status = 404;
           throw err;
         }
-        const parsed = await simpleParser(raw.content);
+        const st = scanStructure(meta.bodyStructure);
+        const text = await downloadPartText(client, uid, st.text);
+        const html = await downloadPartText(client, uid, st.html);
         await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
         return {
           uid,
-          subject: parsed.subject || '(件名なし)',
-          from: parsed.from?.text || '',
-          to: parsed.to?.text || '',
-          cc: parsed.cc?.text || '',
-          date: parsed.date,
-          text: parsed.text || '',
-          html: parsed.html || null,
-          attachments: (parsed.attachments || []).map((a) => ({
+          subject: meta.envelope?.subject || '(件名なし)',
+          from: addressToText(meta.envelope?.from),
+          to: addressToText(meta.envelope?.to),
+          cc: addressToText(meta.envelope?.cc),
+          date: meta.envelope?.date,
+          text,
+          html: html || null,
+          attachments: st.attachments.map((a) => ({
             filename: a.filename,
             size: a.size,
-            contentType: a.contentType || '',
+            contentType: a.contentType,
           })),
         };
       } finally {
@@ -2248,8 +2253,66 @@ app.get('/api/messages/:uid', async (req, res, next) => {
   }
 });
 
-// 既読/未読の切り替え
-// メッセージを取得してパースする(添付取得用の共通処理)
+// ---- 本文だけを取り出して開く ----
+// メール全体をダウンロードすると、添付ファイルの分まで毎回受信することになり
+// 開くのに時間がかかる。構造(BODYSTRUCTURE)を見て本文のパートだけを取得し、
+// 添付は一覧の情報(名前・大きさ)だけを返す。実体は保存を押したときに取りに行く
+
+function scanStructure(node, out = { text: null, html: null, attachments: [] }) {
+  if (!node) return out;
+  const type = String(node.type || '').toLowerCase();
+  if (type.startsWith('multipart/')) {
+    for (const child of node.childNodes || []) scanStructure(child, out);
+    return out;
+  }
+  const part = node.part || '1';
+  const rawName = node.dispositionParameters?.filename || node.parameters?.name || '';
+  let filename = '';
+  try {
+    filename = rawName ? libmime.decodeWords(String(rawName)) : '';
+  } catch {
+    filename = String(rawName);
+  }
+  if (node.disposition === 'attachment' || filename) {
+    // BODYSTRUCTURE の大きさは符号化後の値なので、base64 なら実サイズに直す
+    const size = node.encoding === 'base64' ? Math.floor((node.size || 0) * 0.75) : node.size || 0;
+    out.attachments.push({ part, filename: filename || '添付ファイル', size, contentType: type });
+    return out;
+  }
+  if (type === 'text/plain' && !out.text) out.text = { part, charset: node.parameters?.charset };
+  else if (type === 'text/html' && !out.html) out.html = { part, charset: node.parameters?.charset };
+  return out;
+}
+
+async function downloadPart(client, uid, part) {
+  const dl = await client.download(String(uid), part, { uid: true });
+  const chunks = [];
+  for await (const chunk of dl.content) chunks.push(chunk);
+  return { buffer: Buffer.concat(chunks), meta: dl.meta || {} };
+}
+
+async function downloadPartText(client, uid, info) {
+  if (!info) return '';
+  const { buffer, meta } = await downloadPart(client, uid, info.part);
+  const charset = String(meta.charset || info.charset || 'utf-8').toLowerCase();
+  try {
+    return iconv.decode(buffer, charset);
+  } catch {
+    return buffer.toString('utf8');
+  }
+}
+
+async function fetchStructure(client, uid) {
+  for await (const m of client.fetch(
+    String(uid),
+    { uid: true, envelope: true, bodyStructure: true },
+    { uid: true }
+  )) {
+    return m;
+  }
+  return null;
+}
+
 async function parseFullMessage(account, uidParam, mailbox) {
   if (isPop3(account)) {
     const emlPath = path.join(pop3Paths(account.id).dir, String(uidParam) + '.eml');
@@ -2365,6 +2428,35 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
   const idx = Number(req.params.idx);
   try {
     const account = getAccount(req.query.account);
+    // IMAP は必要な添付のパートだけを取りに行く(メール全体は落とさない)
+    if (!isPop3(account)) {
+      const uid = Number(req.params.uid);
+      const found = await withImap(req.query.account, async (client) => {
+        const lock = await client.getMailboxLock(mailbox);
+        try {
+          const meta = await fetchStructure(client, uid);
+          if (!meta) return null;
+          const target = scanStructure(meta.bodyStructure).attachments[idx];
+          if (!target) return null;
+          const { buffer } = await downloadPart(client, uid, target.part);
+          return { buffer, filename: target.filename, contentType: target.contentType };
+        } finally {
+          lock.release();
+        }
+      });
+      if (!found) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+      const type =
+        (!found.contentType || found.contentType === 'application/octet-stream') &&
+        /\.pdf$/i.test(found.filename || '')
+          ? 'application/pdf'
+          : found.contentType || 'application/octet-stream';
+      res.set('Content-Type', type);
+      res.set(
+        'Content-Disposition',
+        `inline; filename*=UTF-8''${encodeURIComponent(found.filename || 'attachment')}`
+      );
+      return res.send(found.buffer);
+    }
     const parsed = await parseFullMessage(account, req.params.uid, mailbox);
     const att = (parsed.attachments || [])[idx];
     if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
