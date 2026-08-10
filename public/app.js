@@ -983,6 +983,37 @@ function renderMailBody(container, msg) {
   };
 }
 
+// 添付ファイルを保存する。ブラウザ任せにせず、取得してから名前を付けて保存する
+// (サーバーが指定した日本語のファイル名を解釈できないブラウザがあり、
+//  「download」という拡張子なしのファイルになってしまうため)
+async function saveAttachment(url, filename, linkEl) {
+  const label = linkEl ? linkEl.textContent : null;
+  if (linkEl) linkEl.textContent = '取得中…';
+  try {
+    const r = await fetch(url);
+    if (!r.ok) {
+      let m = `HTTP ${r.status}`;
+      try {
+        m = (await r.json()).error || m;
+      } catch {}
+      throw new Error(m);
+    }
+    const blob = await r.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename || 'attachment';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 30000);
+  } catch (err) {
+    toast(`⚠️ 添付ファイルを取得できませんでした: ${err.message}`);
+  } finally {
+    if (linkEl) linkEl.textContent = label;
+  }
+}
+
 // 添付ファイル一覧(ダウンロードリンク + PDFプレビュー)
 function renderAttachments(container, msg, accId, mailbox) {
   container.innerHTML = '';
@@ -996,7 +1027,12 @@ function renderAttachments(container, msg, accId, mailbox) {
       `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
     const all = document.createElement('div');
     all.className = 'attachment-row';
-    all.innerHTML = `<a class="zip-all" href="${zipUrl}" download>⬇ すべてダウンロード (${msg.attachments.length}件をZIPで)</a>`;
+    all.innerHTML = `<a class="zip-all" href="${zipUrl}">⬇ すべてダウンロード (${msg.attachments.length}件をZIPで)</a>`;
+    const zipLink = all.querySelector('a');
+    zipLink.onclick = (e) => {
+      e.preventDefault();
+      saveAttachment(zipUrl, `${(msg.subject || 'attachments').slice(0, 40)}.zip`, zipLink);
+    };
     box.appendChild(all);
   }
   msg.attachments.forEach((a, i) => {
@@ -1006,11 +1042,16 @@ function renderAttachments(container, msg, accId, mailbox) {
     const row = document.createElement('div');
     row.className = 'attachment-row';
     const isPdf = (a.contentType || '').includes('pdf') || /\.pdf$/i.test(a.filename || '');
-    row.innerHTML = `📎 <a href="${url}" target="_blank" download="${escapeHtml(
+    row.innerHTML = `📎 <a href="${url}" download="${escapeHtml(
       a.filename || 'attachment'
     )}">${escapeHtml(a.filename || '無題')}</a>
       <span class="dim">(${Math.ceil((a.size || 0) / 1024)} KB)</span>
       ${isPdf ? '<button type="button" class="pdf-preview-btn">👁 プレビュー</button>' : ''}`;
+    const link = row.querySelector('a');
+    link.onclick = (e) => {
+      e.preventDefault();
+      saveAttachment(url, a.filename || 'attachment', link);
+    };
     if (isPdf) {
       const btn = row.querySelector('.pdf-preview-btn');
       btn.onclick = async () => {

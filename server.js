@@ -2258,9 +2258,20 @@ app.get('/api/messages/:uid', async (req, res, next) => {
 // 開くのに時間がかかる。構造(BODYSTRUCTURE)を見て本文のパートだけを取得し、
 // 添付は一覧の情報(名前・大きさ)だけを返す。実体は保存を押したときに取りに行く
 
+// ファイル名が付いていない添付(転送メールの .eml・署名の画像など)にも
+// 名前を用意する。名前が無いだけで一覧から消えると保存できなくなるため
+const EXT_BY_TYPE = { 'message/rfc822': 'eml', 'text/plain': 'txt', 'text/html': 'html' };
+
+function generatedName(type, index) {
+  const sub = String(type).split('/')[1] || 'bin';
+  const ext = EXT_BY_TYPE[type] || sub.replace(/[^a-z0-9]/g, '').slice(0, 8) || 'bin';
+  return type === 'message/rfc822' ? `転送メール${index}.eml` : `添付ファイル${index}.${ext}`;
+}
+
 function scanStructure(node, out = { text: null, html: null, attachments: [] }) {
   if (!node) return out;
   const type = String(node.type || '').toLowerCase();
+  // message/rfc822(添付されたメール)は中に入らず、丸ごと1つの添付として扱う
   if (type.startsWith('multipart/')) {
     for (const child of node.childNodes || []) scanStructure(child, out);
     return out;
@@ -2273,15 +2284,42 @@ function scanStructure(node, out = { text: null, html: null, attachments: [] }) 
   } catch {
     filename = String(rawName);
   }
-  if (node.disposition === 'attachment' || filename) {
-    // BODYSTRUCTURE の大きさは符号化後の値なので、base64 なら実サイズに直す
-    const size = node.encoding === 'base64' ? Math.floor((node.size || 0) * 0.75) : node.size || 0;
-    out.attachments.push({ part, filename: filename || '添付ファイル', size, contentType: type });
+  // 本文として使うのは、添付指定の無い最初の text/plain と text/html だけ。
+  // それ以外(名前の無い画像・添付されたメールなど)はすべて添付として並べる
+  const isBody =
+    node.disposition !== 'attachment' &&
+    !filename &&
+    ((type === 'text/plain' && !out.text) || (type === 'text/html' && !out.html));
+  if (isBody) {
+    const info = { part, charset: node.parameters?.charset };
+    if (type === 'text/plain') out.text = info;
+    else out.html = info;
     return out;
   }
-  if (type === 'text/plain' && !out.text) out.text = { part, charset: node.parameters?.charset };
-  else if (type === 'text/html' && !out.html) out.html = { part, charset: node.parameters?.charset };
+  // BODYSTRUCTURE の大きさは符号化後の値なので、base64 なら実サイズに直す
+  const size = node.encoding === 'base64' ? Math.floor((node.size || 0) * 0.75) : node.size || 0;
+  out.attachments.push({
+    part,
+    filename: filename || generatedName(type, out.attachments.length + 1),
+    size,
+    contentType: type,
+  });
   return out;
+}
+
+// ダウンロード時のファイル名の指定。日本語名がそのまま保存されるように
+// UTF-8 版(filename*)を付けつつ、古いブラウザ向けの ASCII 版も用意する。
+// disposition を attachment にしないと、ブラウザが「download」という名前の
+// 拡張子なしファイルとして保存してしまうことがある
+function contentDisposition(filename, type = 'attachment') {
+  const name = String(filename || '添付ファイル');
+  const ext = (name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0];
+  // 日本語だけの名前だと ASCII 版が「.pdf」のようになり、ブラウザが
+  // 名前無しと判断してしまうので、拡張子を保った代替名にする
+  const base =
+    name.slice(0, name.length - ext.length).replace(/[^\x20-\x7e]/g, '').replace(/["\\]/g, '').trim() ||
+    'attachment';
+  return `${type}; filename="${base}${ext}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
 async function downloadPart(client, uid, part) {
@@ -2415,7 +2453,7 @@ app.get('/api/messages/:uid/source', async (req, res, next) => {
     const raw = await fetchRawMessage(account, req.params.uid, mailbox);
     const name = `message-${req.params.uid}.eml`;
     res.set('Content-Type', 'message/rfc822');
-    res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    res.set('Content-Disposition', contentDisposition(name));
     res.send(raw);
   } catch (err) {
     next(err);
@@ -2438,23 +2476,33 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
           if (!meta) return null;
           const target = scanStructure(meta.bodyStructure).attachments[idx];
           if (!target) return null;
+          // 添付されたメール(.eml)はパート指定だとヘッダーが欠けるサーバーが
+          // あるため、メール全体から取り出す方(下の従来処理)に任せる
+          if (target.contentType === 'message/rfc822') {
+            return { buffer: Buffer.alloc(0), filename: target.filename };
+          }
           const { buffer } = await downloadPart(client, uid, target.part);
           return { buffer, filename: target.filename, contentType: target.contentType };
         } finally {
           lock.release();
         }
       });
-      if (!found) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+      // パート指定で取れなかったときは、従来どおりメール全体から取り出す
+      if (!found || !found.buffer?.length) {
+        const parsed = await parseFullMessage(account, req.params.uid, mailbox);
+        const att = (parsed.attachments || [])[idx];
+        if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+        res.set('Content-Type', att.contentType || 'application/octet-stream');
+        res.set('Content-Disposition', contentDisposition(att.filename || found?.filename));
+        return res.send(att.content);
+      }
       const type =
         (!found.contentType || found.contentType === 'application/octet-stream') &&
         /\.pdf$/i.test(found.filename || '')
           ? 'application/pdf'
           : found.contentType || 'application/octet-stream';
       res.set('Content-Type', type);
-      res.set(
-        'Content-Disposition',
-        `inline; filename*=UTF-8''${encodeURIComponent(found.filename || 'attachment')}`
-      );
+      res.set('Content-Disposition', contentDisposition(found.filename));
       return res.send(found.buffer);
     }
     const parsed = await parseFullMessage(account, req.params.uid, mailbox);
@@ -2467,10 +2515,7 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
         ? 'application/pdf'
         : att.contentType || 'application/octet-stream';
     res.set('Content-Type', type);
-    res.set(
-      'Content-Disposition',
-      `inline; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment')}`
-    );
+    res.set('Content-Disposition', contentDisposition(att.filename));
     res.send(att.content);
   } catch (err) {
     next(err);
@@ -2490,10 +2535,7 @@ app.get('/api/messages/:uid/attachments.zip', async (req, res, next) => {
     );
     const zipName = `${(parsed.subject || 'attachments').slice(0, 40)}.zip`;
     res.set('Content-Type', 'application/zip');
-    res.set(
-      'Content-Disposition',
-      `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`
-    );
+    res.set('Content-Disposition', contentDisposition(zipName));
     res.send(zip);
   } catch (err) {
     next(err);

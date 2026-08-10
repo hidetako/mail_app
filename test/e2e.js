@@ -3729,6 +3729,81 @@ async function imapCheck(fn) {
       `添付は開いたときに正しく取得できる (実際: ${attBuf.length} bytes)`
     );
 
+    console.log('== 50. ファイル名の無い添付も一覧に出て保存できる ==');
+    // 転送メール(.eml が名前なしで添付されている形)とインライン画像
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: tenso@example.co.jp',
+          `To: ${USER}`,
+          'Subject: Forwarded with eml',
+          `Date: ${new Date().toUTCString()}`,
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="FW"',
+          '',
+          '--FW',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'forwarded mail attached',
+          '--FW',
+          'Content-Type: message/rfc822',
+          '',
+          'From: moto@example.co.jp',
+          'To: tenso@example.co.jp',
+          'Subject: original mail',
+          '',
+          'original body',
+          '--FW',
+          'Content-Type: image/png',
+          'Content-ID: <sig1>',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.alloc(300, 5).toString('base64'),
+          '--FW--',
+          '',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    const listFw = await httpJson(
+      APP_PORT,
+      `/api/messages?account=${acc48.id}&mailbox=INBOX&q=Forwarded%20with%20eml`
+    );
+    const fwMsg = listFw.messages.find((m) => m.subject === 'Forwarded with eml');
+    const openedFw = await httpJson(
+      APP_PORT,
+      `/api/messages/${fwMsg.uid}?account=${acc48.id}&mailbox=INBOX`
+    );
+    assert(
+      openedFw.attachments.length === 2,
+      `ファイル名の無い添付も一覧に出る (実際: ${JSON.stringify(openedFw.attachments.map((a) => a.filename))})`
+    );
+    assert(
+      openedFw.attachments[0].filename.endsWith('.eml') &&
+        openedFw.attachments[1].filename.endsWith('.png'),
+      `種類に応じた名前が付く (実際: ${openedFw.attachments.map((a) => a.filename).join(', ')})`
+    );
+    for (let i = 0; i < openedFw.attachments.length; i++) {
+      const r = await fetch(
+        `http://localhost:${APP_PORT}/api/messages/${fwMsg.uid}/attachment/${i}` +
+          `?account=${acc48.id}&mailbox=INBOX`
+      );
+      const body = Buffer.from(await r.arrayBuffer());
+      assert(
+        r.status === 200 &&
+          body.length > 0 &&
+          (r.headers.get('content-disposition') || '').startsWith('attachment;'),
+        `名前の無い添付${i + 1}も保存できる (実際: ${r.status} / ${body.length} bytes)`
+      );
+      if (i === 0) {
+        assert(
+          body.toString('utf8').includes('Subject: original mail'),
+          '添付されたメール(.eml)はヘッダーごと保存される'
+        );
+      }
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
