@@ -1977,21 +1977,81 @@ function hasAttachmentNode(node) {
   return (node.childNodes || []).some(hasAttachmentNode);
 }
 
-function imapMsgToJson(msg) {
-  return {
-    uid: msg.uid,
-    subject: msg.envelope.subject || '(件名なし)',
-    from: addressToText(msg.envelope.from),
-    to: addressToText(msg.envelope.to),
-    date: msg.envelope.date,
-    seen: msg.flags.has('\\Seen'),
-    flagged: msg.flags.has('\\Flagged'),
-    needsReply: msg.flags.has('NeedsReply') || msg.flags.has('$NeedsReply'),
-    hasAttachment: hasAttachmentNode(msg.bodyStructure),
-  };
+const LIST_FETCH_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true };
+
+// ---- 一覧の見出しキャッシュ ----
+// 件名・差出人・日付・添付の有無は、同じメール(UID)なら変わらない。
+// 一度取得したらこのPCに保存しておき、2回目以降は「フラグ(既読・★)だけ」を
+// 取り直す。重い BODYSTRUCTURE の取得が新着分だけになるので表示が速くなる
+
+const LIST_CACHE_MAX = 3000; // 1フォルダあたりの保持件数
+const listCacheMem = new Map();
+
+function listCachePath(accountId, mailbox) {
+  return path.join(DATA_DIR, 'cache', accountId, md5(mailbox) + '.json');
 }
 
-const LIST_FETCH_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true };
+function loadListCache(accountId, mailbox, uidValidity) {
+  const key = `${accountId}:${mailbox}`;
+  let cache = listCacheMem.get(key);
+  if (!cache) {
+    try {
+      cache = JSON.parse(fs.readFileSync(listCachePath(accountId, mailbox), 'utf8'));
+    } catch {
+      cache = { uidValidity: null, msgs: {} };
+    }
+    listCacheMem.set(key, cache);
+  }
+  // メールボックスが作り直されるとUIDの意味が変わるので、その時は捨てる
+  const uv = uidValidity === undefined ? cache.uidValidity : String(uidValidity);
+  if (cache.uidValidity !== uv) cache = { uidValidity: uv, msgs: {} };
+  listCacheMem.set(key, cache);
+  return cache;
+}
+
+function saveListCache(accountId, mailbox, cache) {
+  const uids = Object.keys(cache.msgs);
+  if (uids.length > LIST_CACHE_MAX) {
+    const keep = uids.map(Number).sort((a, b) => b - a).slice(0, LIST_CACHE_MAX);
+    cache.msgs = Object.fromEntries(keep.map((u) => [u, cache.msgs[u]]));
+  }
+  try {
+    const file = listCachePath(accountId, mailbox);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(cache));
+  } catch {}
+}
+
+// 一覧用の項目を取得する(見出しはキャッシュ、フラグは毎回サーバーから)
+async function fetchListMessages(client, accountId, mailbox, range, byUid = false) {
+  const cache = loadListCache(accountId, mailbox, client.mailbox?.uidValidity);
+  const rows = [];
+  for await (const msg of client.fetch(range, { uid: true, flags: true }, byUid ? { uid: true } : undefined)) {
+    rows.push({ uid: msg.uid, flags: msg.flags });
+  }
+  const missing = rows.filter((r) => !cache.msgs[r.uid]).map((r) => r.uid);
+  if (missing.length) {
+    for await (const msg of client.fetch(missing.join(','), LIST_FETCH_FIELDS, { uid: true })) {
+      cache.msgs[msg.uid] = {
+        subject: msg.envelope.subject || '(件名なし)',
+        from: addressToText(msg.envelope.from),
+        to: addressToText(msg.envelope.to),
+        date: msg.envelope.date,
+        hasAttachment: hasAttachmentNode(msg.bodyStructure),
+      };
+    }
+    saveListCache(accountId, mailbox, cache);
+  }
+  return rows
+    .filter((r) => cache.msgs[r.uid])
+    .map((r) => ({
+      uid: r.uid,
+      ...cache.msgs[r.uid],
+      seen: r.flags.has('\\Seen'),
+      flagged: r.flags.has('\\Flagged'),
+      needsReply: r.flags.has('NeedsReply') || r.flags.has('$NeedsReply'),
+    }));
+}
 
 // POP3 のフォルダはローカル管理: 受信トレイのほか、送信済み・ゴミ箱を持つ
 const POP3_FOLDERS = [
@@ -2084,12 +2144,9 @@ app.get('/api/messages', async (req, res, next) => {
             found = [...new Set([...found, ...attUids])];
           }
           const uids = found.slice(-300);
-          const messages = [];
-          if (uids.length) {
-            for await (const msg of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
-              messages.push(imapMsgToJson(msg));
-            }
-          }
+          const messages = uids.length
+            ? await fetchListMessages(client, account.id, mailbox, uids.join(','), true)
+            : [];
           messages.sort((a, b) => new Date(b.date) - new Date(a.date));
           return {
             total: messages.length,
@@ -2104,10 +2161,7 @@ app.get('/api/messages', async (req, res, next) => {
         const end = total - (page - 1) * pageSize;
         const start = Math.max(1, end - pageSize + 1);
         if (end < 1) return { total, page, pageSize, messages: [] };
-        const messages = [];
-        for await (const msg of client.fetch(`${start}:${end}`, LIST_FETCH_FIELDS)) {
-          messages.push(imapMsgToJson(msg));
-        }
+        const messages = await fetchListMessages(client, account.id, mailbox, `${start}:${end}`);
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
         return { total, page, pageSize, messages };
       } finally {
@@ -2556,23 +2610,18 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
-      const messages = [];
       if (q || unseenOnly) {
         const found = await searchImapUids(client, q, unseenOnly);
         const uids = found.slice(-limit);
-        if (uids.length) {
-          for await (const msg of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
-            messages.push(imapMsgToJson(msg));
-          }
-        }
+        const messages = uids.length
+          ? await fetchListMessages(client, account.id, 'INBOX', uids.join(','), true)
+          : [];
         return { total: found.length, messages };
       }
       const total = client.mailbox.exists;
       if (!total) return { total: 0, messages: [] };
       const start = Math.max(1, total - limit + 1);
-      for await (const msg of client.fetch(`${start}:${total}`, LIST_FETCH_FIELDS)) {
-        messages.push(imapMsgToJson(msg));
-      }
+      const messages = await fetchListMessages(client, account.id, 'INBOX', `${start}:${total}`);
       return { total, messages };
     } finally {
       lock.release();
@@ -3047,15 +3096,12 @@ async function smartMessagesFor(account, kind) {
     }
     const lock = await client.getMailboxLock(mailbox);
     try {
-      const messages = [];
       if (kind === 'sent') {
         const total = client.mailbox.exists;
         if (!total) return [];
         const start = Math.max(1, total - 50 + 1);
-        for await (const m of client.fetch(`${start}:${total}`, LIST_FETCH_FIELDS)) {
-          messages.push({ ...imapMsgToJson(m), mailbox });
-        }
-        return messages;
+        const rows = await fetchListMessages(client, account.id, mailbox, `${start}:${total}`);
+        return rows.map((m) => ({ ...m, mailbox }));
       }
       let uids = [];
       if (kind === 'needsReply') {
@@ -3078,12 +3124,9 @@ async function smartMessagesFor(account, kind) {
         uids = (await client.search({ seen: false }, { uid: true })) || [];
       }
       uids = uids.slice(-100);
-      if (uids.length) {
-        for await (const m of client.fetch(uids.join(','), LIST_FETCH_FIELDS, { uid: true })) {
-          messages.push({ ...imapMsgToJson(m), mailbox });
-        }
-      }
-      return messages;
+      if (!uids.length) return [];
+      const rows = await fetchListMessages(client, account.id, mailbox, uids.join(','), true);
+      return rows.map((m) => ({ ...m, mailbox }));
     } finally {
       lock.release();
     }

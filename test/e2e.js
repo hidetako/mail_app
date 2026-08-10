@@ -1085,6 +1085,12 @@ async function imapCheck(fn) {
         on: star.classList.contains('on'),
         starColor: getComputedStyle(star).color,
         offColor: getComputedStyle(tr.querySelector('.mark-reply')).color,
+        diag: JSON.stringify({
+          inState: (state.loadedMessages || [])
+            .filter((m) => m.subject === 'Weekly digest')
+            .map((m) => m.flagged),
+          ov: [...flagOverrides.entries()].map(([k, v]) => k + '=' + JSON.stringify(v)),
+        }),
       };
     });
     assert(
@@ -3589,6 +3595,78 @@ async function imapCheck(fn) {
     for (const d of draftsA47) {
       await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
+
+    console.log('== 48. 一覧の高速化(見出しキャッシュ・前回内容の即時表示) ==');
+    const acc48 = (await httpJson(APP_PORT, '/api/config')).accounts.find(
+      (a) => a.email === USER
+    );
+    const url48 = `/api/messages?account=${acc48.id}&mailbox=INBOX`;
+    const first48 = await httpJson(APP_PORT, url48);
+    const second48 = await httpJson(APP_PORT, url48);
+    assert(
+      first48.messages.length > 0 &&
+        JSON.stringify(first48.messages) === JSON.stringify(second48.messages),
+      `2回目もまったく同じ一覧が返る (実際: ${first48.messages.length}件)`
+    );
+    // 既読・未読はキャッシュせず毎回サーバーから取り直す
+    const target48 = second48.messages.find((m) => m.seen);
+    await httpJson(
+      APP_PORT,
+      `/api/messages/${target48.uid}/flags?account=${acc48.id}&mailbox=INBOX`,
+      { method: 'POST', body: JSON.stringify({ seen: false }) }
+    );
+    const third48 = await httpJson(APP_PORT, url48);
+    assert(
+      third48.messages.find((m) => m.uid === target48.uid)?.seen === false,
+      '既読・未読の変化はキャッシュに邪魔されず反映される'
+    );
+    await httpJson(
+      APP_PORT,
+      `/api/messages/${target48.uid}/flags?account=${acc48.id}&mailbox=INBOX`,
+      { method: 'POST', body: JSON.stringify({ seen: true }) }
+    );
+    // 新着メールはキャッシュがあっても出る
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: newmail@example.com',
+          `To: ${USER}`,
+          'Subject: Cache freshness check',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'new arrival',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    const fourth48 = await httpJson(APP_PORT, url48);
+    assert(
+      fourth48.messages.some((m) => m.subject === 'Cache freshness check'),
+      '新着メールはキャッシュがあっても一覧に出る'
+    );
+    // 画面側: 前回の一覧を保存し、次に開いたとき待たずに表示できる
+    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 15000 });
+    const cached48 = await page.evaluate(() => {
+      const saved = Boolean(localStorage.getItem(listCacheKey()));
+      document.querySelector('#list-items').innerHTML = ''; // 一覧を空にしてから
+      const ok = showCachedList(); // 通信せずに描けるか
+      return {
+        saved,
+        ok,
+        rows: document.querySelectorAll('#list-items tr[data-uid]').length,
+        note: document.querySelector('#page-info').textContent,
+      };
+    });
+    assert(
+      cached48.saved && cached48.ok && cached48.rows > 0,
+      `前回の一覧を保存し、通信を待たずに表示できる (実際: ${JSON.stringify(cached48)})`
+    );
+    assert(
+      cached48.note.includes('最新を確認中'),
+      `古い内容を出している間はその旨を表示する (実際: ${cached48.note})`
+    );
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');

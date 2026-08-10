@@ -1063,17 +1063,63 @@ function renderAttachments(container, msg, accId, mailbox) {
   container.appendChild(box);
 }
 
+// ---- 直前の操作を一覧の再描画から守る ----
+// ★・↩・既読/未読を切り替えた直後に、それより前から取得中だった一覧が届くと、
+// 古い内容で上書きされてマークが消えたように見える。操作内容を覚えておき、
+// 「操作より前に始まった取得」の結果には後から反映する
+
+const flagOverrides = new Map();
+
+function rememberFlag(msg, patch) {
+  flagOverrides.set(`${msgAccountId(msg)}:${msg.uid}`, {
+    ...(flagOverrides.get(`${msgAccountId(msg)}:${msg.uid}`) || {}),
+    ...patch,
+    at: Date.now(),
+  });
+  Object.assign(msg, patch);
+}
+
+// 一覧が描き直されていても、そのメールの行を今のDOMから探して表示を合わせる
+// (開いたときの行をつかんだままだと、再描画後は画面に無い行を触ってしまう)
+function refreshRowFlags(msg) {
+  const key = `${msgAccountId(msg)}:${msg.uid}`;
+  const row = document.querySelector(`#list-items tr[data-key="${CSS.escape(key)}"]`);
+  if (!row) return;
+  row.classList.toggle('unread', !msg.seen);
+  row.querySelector('.mark-star')?.classList.toggle('on', Boolean(msg.flagged));
+  row.querySelector('.mark-reply')?.classList.toggle('on', Boolean(msg.needsReply));
+}
+
+// 取得のタイミングに左右されないよう、覚えている操作は常に反映する。
+// サーバー側の内容が追いついたら覚えておく必要はないので忘れる
+// (他のPCで変更された場合も、2分たてば向こうの内容に従う)
+function applyFlagOverrides(messages) {
+  const limit = Date.now() - 2 * 60 * 1000;
+  for (const [k, v] of flagOverrides) if (v.at < limit) flagOverrides.delete(k);
+  for (const m of messages) {
+    const key = `${msgAccountId(m)}:${m.uid}`;
+    const o = flagOverrides.get(key);
+    if (!o) continue;
+    const { at, ...patch } = o;
+    if (Object.entries(patch).every(([k, v]) => m[k] === v)) {
+      flagOverrides.delete(key); // サーバーの内容と一致した
+      continue;
+    }
+    Object.assign(m, patch);
+  }
+  return messages;
+}
+
 // 重要(★)/要返信(↩)マークの切り替え
-async function toggleMark(msg, tr, key) {
+async function toggleMark(msg, key) {
   const next = !msg[key];
   await api(
     `/api/messages/${msg.uid}/flags?account=${encodeURIComponent(msgAccountId(msg))}` +
       `&mailbox=${encodeURIComponent(msgMailbox(msg))}`,
     { method: 'POST', body: JSON.stringify({ [key]: next }) }
   );
-  msg[key] = next;
-  const cell = tr.querySelector(key === 'flagged' ? '.mark-star' : '.mark-reply');
-  cell.classList.toggle('on', next);
+  rememberFlag(msg, { [key]: next });
+  refreshRowFlags(msg);
 }
 
 function buildMessageRow(msg) {
@@ -1116,11 +1162,11 @@ function buildMessageRow(msg) {
   };
   tr.querySelector('.mark-star').onclick = (e) => {
     e.stopPropagation();
-    toggleMark(msg, tr, 'flagged').catch((err) => toast(`⚠️ ${err.message}`));
+    toggleMark(msg, 'flagged').catch((err) => toast(`⚠️ ${err.message}`));
   };
   tr.querySelector('.mark-reply').onclick = (e) => {
     e.stopPropagation();
-    toggleMark(msg, tr, 'needsReply').catch((err) => toast(`⚠️ ${err.message}`));
+    toggleMark(msg, 'needsReply').catch((err) => toast(`⚠️ ${err.message}`));
   };
   tr.onclick = (e) => {
     // Ctrl(⌘)+クリック: 開かずに選択をトグル
@@ -1305,6 +1351,55 @@ function renderList() {
   }
 }
 
+// ---- 一覧の下書き表示(前回開いたときの内容をすぐ出す) ----
+// サーバーからの取得を待つ間、前回の一覧をそのまま描いておく。
+// 中身は届き次第そっくり置き換わるので、体感の待ち時間が短くなる
+
+function listCacheKey() {
+  const view = state.special
+    ? `smart:${state.special}`
+    : state.unified
+      ? 'unified'
+      : `${state.accountId}:${state.mailbox}`;
+  return `mailapp-list-${view}:${state.searchQ || ''}:${state.unreadOnly ? 1 : 0}`;
+}
+
+function saveListCache(messages, total) {
+  try {
+    localStorage.setItem(
+      listCacheKey(),
+      JSON.stringify({ total, messages: messages.slice(0, 50) })
+    );
+  } catch {
+    // 容量が足りなければ古い一覧を捨ててから諦める
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith('mailapp-list-')) localStorage.removeItem(k);
+    }
+  }
+}
+
+function invalidateListCache() {
+  try {
+    localStorage.removeItem(listCacheKey());
+  } catch {}
+}
+
+function showCachedList() {
+  try {
+    const c = JSON.parse(localStorage.getItem(listCacheKey()) || 'null');
+    if (!c?.messages?.length) return false;
+    applyFlagOverrides(c.messages); // 保存内容より後の操作を反映
+    state.loadedMessages = c.messages;
+    state.loadedCount = c.messages.length;
+    state.total = c.total || c.messages.length;
+    renderList();
+    $('#page-info').textContent = '最新を確認中…';
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function loadMessages(append = false) {
   if (!state.accountId && !state.unified && !state.special) return;
   if (append && state.loadingMore) return;
@@ -1314,7 +1409,12 @@ async function loadMessages(append = false) {
     $('#page-info').textContent = 'さらに読み込み中…';
   } else {
     state.page = 1;
-    tbody.innerHTML = '<tr><td colspan="7">読み込み中…</td></tr>';
+    state.selectedMsgs.clear();
+    updateMailBulkbar();
+    // 前回の内容をすぐ表示(無ければ従来どおり「読み込み中…」)
+    if (!showCachedList()) {
+      tbody.innerHTML = '<tr><td colspan="7">読み込み中…</td></tr>';
+    }
     setStatus('メッセージを受信中…');
   }
   try {
@@ -1326,6 +1426,7 @@ async function loadMessages(append = false) {
             `/api/messages?account=${encodeURIComponent(state.accountId)}` +
               `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
           );
+    applyFlagOverrides(data.messages);
     state.total = data.total;
     state.pageSize = data.pageSize;
     if (!append) {
@@ -1337,6 +1438,7 @@ async function loadMessages(append = false) {
     state.loadedMessages.push(...data.messages);
     state.loadedCount += data.messages.length;
     renderList();
+    if (!append) saveListCache(data.messages, data.total); // 次回すぐ出せるように残す
     const filters = [
       state.searchQ ? `「${state.searchQ}」で検索` : '',
       state.unreadOnly ? '未読のみ' : '',
@@ -1354,7 +1456,14 @@ async function loadMessages(append = false) {
         : folderLabel();
     setStatus(`${viewLabel}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`);
   } catch (err) {
-    if (!append) tbody.innerHTML = `<tr><td colspan="7">⚠️ ${escapeHtml(err.message)}</td></tr>`;
+    if (!append) {
+      if (state.loadedMessages?.length) {
+        // 取得できなくても、前回の内容は消さずに残す(圏外・サーバー停止時)
+        $('#page-info').textContent = '⚠️ 更新できませんでした(前回の内容を表示中)';
+      } else {
+        tbody.innerHTML = `<tr><td colspan="7">⚠️ ${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
     setStatus(`⚠️ ${err.message}`);
   } finally {
     state.loadingMore = false;
@@ -1458,6 +1567,7 @@ $('#mail-bulk-delete').onclick = async () => {
     );
     state.selectedMsgs.clear();
     clearPreview();
+    invalidateListCache();
     await loadMessages();
     refreshBadges();
   });
@@ -1516,7 +1626,8 @@ async function openMessage(msgMeta, rowEl) {
         `&mailbox=${encodeURIComponent(mailbox)}`
     );
     if (seq !== openMessageSeq) return; // すでに別のメールが選ばれている
-    rowEl.classList.remove('unread');
+    rememberFlag(msgMeta, { seen: true }); // 開いた=既読(再描画で戻らないように)
+    refreshRowFlags(msgMeta);
 
     const senderEmail = extractEmail(msg.from).toLowerCase();
     const senderKnown = state.contacts.some((c) => c.email.toLowerCase() === senderEmail);
@@ -1633,11 +1744,11 @@ async function openMessage(msgMeta, rowEl) {
     moveBtn.onclick = () => openMoveDialog(accId, mailbox, msg.uid);
     $('#headers-btn').onclick = () => openHeadersDialog(accId, mailbox, msg.uid);
     $('#mark-star-btn').onclick = async () => {
-      await toggleMark(msgMeta, rowEl, 'flagged');
+      await toggleMark(msgMeta, 'flagged');
       $('#mark-star-btn').classList.toggle('mark-on', msgMeta.flagged);
     };
     $('#mark-reply-btn').onclick = async () => {
-      await toggleMark(msgMeta, rowEl, 'needsReply');
+      await toggleMark(msgMeta, 'needsReply');
       $('#mark-reply-btn').classList.toggle('mark-on', msgMeta.needsReply);
     };
     $('#unread-btn').onclick = async () => {
@@ -1646,7 +1757,8 @@ async function openMessage(msgMeta, rowEl) {
           `&mailbox=${encodeURIComponent(mailbox)}`,
         { method: 'POST', body: JSON.stringify({ seen: false }) }
       );
-      rowEl.classList.add('unread');
+      rememberFlag(msgMeta, { seen: false });
+      refreshRowFlags(msgMeta);
       toast('未読にしました(他のPCにも同期されます)');
     };
     $('#delete-btn').onclick = async () => {
@@ -1658,6 +1770,7 @@ async function openMessage(msgMeta, rowEl) {
       );
       clearPreview();
       toast(r.mode === 'trash' ? 'ゴミ箱に移動しました' : '完全に削除しました');
+      invalidateListCache();
       loadMessages();
     };
   } catch (err) {
@@ -1835,6 +1948,7 @@ async function openMoveDialog(accId, mailbox, uid) {
       dlg.close();
       clearPreview();
       toast('移動しました');
+      invalidateListCache();
       loadMessages();
     } catch (err) {
       toast(`⚠️ ${err.message}`);
