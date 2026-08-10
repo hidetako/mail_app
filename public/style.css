@@ -668,6 +668,15 @@ body.dark .mail-body a { color: #6ea8ff; }
   gap: 8px;
 }
 #app-version { margin-left: auto; }
+#compose-open {
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 4px;
+}
+#compose-open:hover { background: var(--accent-light); }
+#compose-open[hidden] { display: none; }
 
 /* ---- ダイアログ ---- */
 dialog {

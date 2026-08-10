@@ -1950,8 +1950,53 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
     // ポップアップがブロックされたらその場で開く
     localStorage.removeItem(key);
     openComposeDialog(prefill, replyContext, opts);
+    return;
   }
+  trackComposeWindow(w);
 }
+
+// ---- 作成ウィンドウの呼び戻し ----
+// 他のアプリを操作している間に作成ウィンドウが他の窓の背後に回ると
+// 見失いやすいので、開いている間はステータスバーに表示し、
+// クリックで前面に呼び戻せるようにする
+
+const composeWindows = [];
+
+function updateComposeIndicator() {
+  for (let i = composeWindows.length - 1; i >= 0; i--) {
+    if (composeWindows[i].closed) composeWindows.splice(i, 1);
+  }
+  const el = $('#compose-open');
+  if (!el) return;
+  el.hidden = composeWindows.length === 0;
+  el.textContent = composeWindows.length
+    ? `✏️ 作成中のメール ${composeWindows.length}件(クリックで前面に)`
+    : '';
+}
+
+function trackComposeWindow(w) {
+  composeWindows.push(w);
+  updateComposeIndicator();
+  // 閉じられたことは監視しないと分からないので定期的に確認する
+  const timer = setInterval(() => {
+    if (!w.closed) return;
+    clearInterval(timer);
+    updateComposeIndicator();
+  }, 2000);
+}
+
+$('#compose-open').onclick = () => {
+  updateComposeIndicator();
+  if (!composeWindows.length) return toast('作成中のメールはありません');
+  for (const w of composeWindows) {
+    try {
+      w.focus();
+    } catch {}
+  }
+};
+
+// 元の画面に戻ってきたときに、閉じられた分の表示を消す
+window.addEventListener('focus', updateComposeIndicator);
 
 // 既知のアドレスなら「登録名 <アドレス>」の形で表示する
 function formatRecipient(part) {
@@ -2032,6 +2077,7 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   composeSent = false;
   composeInitial = JSON.stringify({ ...composeSnapshot(), account: '', bccSelf: false });
   $('#compose-dialog').showModal();
+  startComposeAutoSave();
 }
 
 // 未送信の内容を下書きに保存(閉じたとき・ウィンドウを閉じたとき)
@@ -2044,8 +2090,36 @@ async function saveComposeAsDraft() {
   return draft;
 }
 
+// 書きかけを定期的に下書きへ自動保存する。
+// 作成ウィンドウを見失った・不意に閉じてしまった場合でも、書いた内容が
+// 「下書き」に残っていて開き直せるようにするための保険
+const COMPOSE_AUTOSAVE_MS = 20000;
+let composeAutoSaveTimer = null;
+let composeAutoSaved = '';
+
+async function composeAutoSave() {
+  if (composeSent || !$('#compose-dialog').open || !composeChanged()) return false;
+  const snap = JSON.stringify(composeSnapshot());
+  if (snap === composeAutoSaved) return false; // 前回の保存から変わっていない
+  try {
+    await saveComposeAsDraft();
+    composeAutoSaved = snap;
+    return true;
+  } catch {
+    return false;
+  }
+}
+window.composeAutoSave = composeAutoSave; // テスト・デバッグ用
+
+function startComposeAutoSave() {
+  clearInterval(composeAutoSaveTimer);
+  composeAutoSaved = '';
+  composeAutoSaveTimer = setInterval(() => composeAutoSave(), COMPOSE_AUTOSAVE_MS);
+}
+
 // 作成ダイアログが閉じたとき: 送信していなければ自動で下書きに保存
 $('#compose-dialog').addEventListener('close', async () => {
+  clearInterval(composeAutoSaveTimer);
   if (!composeSent && composeChanged()) {
     try {
       await saveComposeAsDraft();

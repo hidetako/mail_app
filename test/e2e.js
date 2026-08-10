@@ -3385,6 +3385,51 @@ async function imapCheck(fn) {
       '同期されたパスワードで実際にメールを受信できる'
     );
 
+    console.log('== 45. 作成ウィンドウの呼び戻しと書きかけの自動保存 ==');
+    const cw45 = await composeWin(() => page.click('#compose-btn'));
+    await cw45.fill('#compose-to', 'lost@example.jp');
+    await cw45.fill('#compose-subject', '書きかけのまま見失ったメール');
+    await cw45.fill('#compose-text', 'ここまで書いたところで他のアプリに移った');
+    // 元の画面に「作成中」の呼び戻し表示が出る
+    await page.waitForFunction(() => !document.querySelector('#compose-open[hidden]'), null, {
+      timeout: 10000,
+    });
+    const indicator = await page.textContent('#compose-open');
+    assert(
+      indicator.includes('作成中のメール 1件'),
+      `作成ウィンドウを開くと元の画面に呼び戻し表示が出る (実際: ${indicator})`
+    );
+    await page.click('#compose-open'); // クリックしても壊れない(前面に呼び戻す)
+    assert(true, '呼び戻しをクリックしてもエラーにならない');
+    // ウィンドウを閉じる前でも、書きかけが下書きに自動保存される
+    const autoSaved = await cw45.evaluate(() => composeAutoSave());
+    assert(autoSaved === true, '書きかけが下書きへ自動保存される');
+    const drafts45 = await httpJson(APP_PORT, '/api/drafts');
+    const lost = drafts45.find((d) => d.subject === '書きかけのまま見失ったメール');
+    assert(
+      Boolean(lost) && lost.text.includes('他のアプリに移った'),
+      'ウィンドウを閉じていなくても内容が下書きに残っている'
+    );
+    // 二重に増えない(同じ下書きを更新する)
+    await cw45.fill('#compose-text', '続きを書き足した');
+    await cw45.evaluate(() => composeAutoSave());
+    const drafts45b = await httpJson(APP_PORT, '/api/drafts');
+    const sameSubject = drafts45b.filter(
+      (d) => d.subject === '書きかけのまま見失ったメール'
+    );
+    assert(
+      sameSubject.length === 1 && sameSubject[0].text.includes('続きを書き足した'),
+      `自動保存を繰り返しても下書きは増えず上書きされる (実際: ${sameSubject.length}件)`
+    );
+    await closeWin(cw45, () => cw45.click('#compose-dialog .cancel'));
+    await page.waitForFunction(() => Boolean(document.querySelector('#compose-open[hidden]')), null, {
+      timeout: 15000,
+    });
+    assert(true, 'ウィンドウを閉じると呼び戻し表示も消える');
+    for (const d of await httpJson(APP_PORT, '/api/drafts')) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
