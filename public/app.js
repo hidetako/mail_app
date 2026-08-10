@@ -1280,9 +1280,12 @@ function renderList() {
     const parentRow = buildMessageRow(group[0]);
     tbody.appendChild(parentRow);
     if (group.length > 1) {
-      const childRows = group.slice(1).map((m) => {
+      // スレッドの塊が分かるよう、まとめ役と続きに色を付ける(CSS側で着色)
+      parentRow.classList.add('thread-parent');
+      const childRows = group.slice(1).map((m, i) => {
         const tr = buildMessageRow(m);
         tr.classList.add('thread-child');
+        if (i === group.length - 2) tr.classList.add('thread-last'); // 塊の終わり
         tr.hidden = true;
         return tr;
       });

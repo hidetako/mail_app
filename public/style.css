@@ -15,6 +15,9 @@
   --hover: #ececee;
   --selected: #1373d9;
   --zebra: #f4f4f7;
+  --thread-parent-bg: #e4eefb;
+  --thread-bg: #f0f6fd;
+  --thread-line: #8ab4e8;
 }
 
 * { box-sizing: border-box; }
@@ -1140,7 +1143,19 @@ body.dark .chip-item.chip-known { background: var(--accent-light); border-color:
   font-weight: normal;
 }
 .thread-count:hover { background: var(--accent-light); color: var(--accent-dark); }
-tr.thread-child td:nth-child(5) { padding-left: 34px; }
+/* スレッドの塊がひと目で分かるように、まとめ役と続きを色分けし、
+   続きのメールは一文字ぶん字下げして表示する。
+   背景は td に付ける(縞模様より手前に描かれる)。
+   選択中の行は青のままにしたいので :not(.selected) で除く */
+/* 字下げは #message-table td の padding より強い指定にする(IDを含める) */
+#message-table tbody tr.thread-child td:nth-child(5) { padding-left: calc(34px + 1em); }
+#message-table tbody tr.thread-parent:not(.selected) td { background: var(--thread-parent-bg); }
+#message-table tbody tr.thread-child:not(.selected) td { background: var(--thread-bg); }
+#message-table tbody tr.thread-parent td:first-child,
+#message-table tbody tr.thread-child td:first-child {
+  box-shadow: inset 3px 0 0 var(--thread-line); /* 塊の左端に縦線 */
+}
+#message-table tbody tr.thread-last td { border-bottom: 1px solid var(--thread-line); }
 
 /* 要返信の放置(3日以上)は色を変える */
 tr.overdue td:nth-child(5) { color: #c14a00; }
@@ -1212,6 +1227,9 @@ body.dark {
   --accent-light: #1d3a5f;
   --selected: #1e63b4;
   --zebra: #28282f;
+  --thread-parent-bg: #223448;
+  --thread-bg: #1e2b3a;
+  --thread-line: #3f6d9e;
   background: var(--bg-chrome);
   color: var(--text);
 }

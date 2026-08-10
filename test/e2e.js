@@ -1520,6 +1520,36 @@ async function imapCheck(fn) {
     await page.click('#list-items .thread-count');
     await page.waitForSelector('#list-items tr.thread-child:not([hidden])', { timeout: 5000 });
     assert(true, 'バッジをクリックするとスレッドが展開される');
+    // スレッドの塊が見て分かる(色分け+字下げ)
+    const threadLook = await page.evaluate(() => {
+      // 選択中の行は青くなるので、色の比較前に選択表示だけ外す
+      document.querySelectorAll('#list-items tr').forEach((r) => r.classList.remove('selected'));
+      const parent = document.querySelector('#list-items tr.thread-parent');
+      const child = document.querySelector('#list-items tr.thread-child');
+      const plain = [...document.querySelectorAll('#list-items tr[data-uid]')].find(
+        (r) => !r.classList.contains('thread-parent') && !r.classList.contains('thread-child')
+      );
+      const bg = (tr) => getComputedStyle(tr.children[4]).backgroundColor;
+      const pad = (tr) => parseFloat(getComputedStyle(tr.children[4]).paddingLeft);
+      return {
+        parentBg: bg(parent),
+        childBg: bg(child),
+        plainBg: plain ? bg(plain) : '',
+        parentPad: pad(parent),
+        childPad: pad(child),
+        lastClosed: Boolean(document.querySelector('#list-items tr.thread-last')),
+      };
+    });
+    assert(
+      threadLook.childBg !== threadLook.plainBg &&
+        threadLook.parentBg !== threadLook.plainBg &&
+        threadLook.parentBg !== threadLook.childBg,
+      `スレッドのまとめ役と続きに背景色が付く (実際: ${JSON.stringify(threadLook)})`
+    );
+    assert(
+      threadLook.childPad > threadLook.parentPad && threadLook.lastClosed,
+      `続きのメールは字下げして表示される (親: ${threadLook.parentPad}px / 子: ${threadLook.childPad}px)`
+    );
     await page.click('#thread-btn'); // 解除
 
     // ダークモードと文字サイズ
