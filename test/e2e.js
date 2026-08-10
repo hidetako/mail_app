@@ -3430,6 +3430,136 @@ async function imapCheck(fn) {
       await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
 
+    console.log('== 46. 連絡先をメモ(勤務先など)でも検索できる ==');
+    const contacts46 = await httpJson(APP_PORT, '/api/contacts');
+    const target46 = contacts46.find((c) => c.email === 'hanako@example.jp');
+    await httpJson(APP_PORT, `/api/contacts/${target46.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: target46.name,
+        email: target46.email,
+        tags: target46.tags || [],
+        memo: '山田メディカル株式会社 総務課',
+      }),
+    });
+    await page.click('.tab[data-view="abook"]');
+    await page.waitForSelector('#contact-items tr', { timeout: 10000 });
+    await page.evaluate(async () => {
+      await reloadContacts();
+      renderContacts();
+    });
+    await page.fill('#contact-search', '山田メディカル');
+    await page.waitForFunction(
+      () => document.querySelectorAll('#contact-items tr[data-contact-id]').length === 1,
+      null,
+      { timeout: 10000 }
+    );
+    const memoHit = await page.textContent('#contact-items');
+    assert(
+      memoHit.includes(target46.name) && memoHit.includes('山田メディカル株式会社'),
+      `氏名が分からなくてもメモ(勤務先)で連絡先を探せる (実際: ${memoHit.replace(/\s+/g, ' ').trim().slice(0, 60)})`
+    );
+    await page.fill('#contact-search', '');
+    await page.click('.tab[data-view="mail"]');
+    // メール作成の宛先補完でもメモがヒットする
+    const cw46 = await composeWin(() => page.click('#compose-btn'));
+    await cw46.click('#compose-to');
+    await cw46.type('#compose-to', '山田メディカル');
+    await cw46.waitForSelector('#to-suggest .ac-item', { timeout: 10000 });
+    const acText46 = await cw46.textContent('#to-suggest');
+    assert(
+      acText46.includes('hanako@example.jp'),
+      `宛先入力でも勤務先名から候補が出る (実際: ${acText46.replace(/\s+/g, ' ').trim().slice(0, 60)})`
+    );
+    await closeWin(cw46, () => cw46.click('#compose-dialog .cancel'));
+    for (const d of await httpJson(APP_PORT, '/api/drafts')) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
+
+    console.log('== 47. POP3アカウントの下書きフォルダ(他のPCとも共有) ==');
+    const popAcc47 = (await httpJson(APP_PORT, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    const draft47 = await httpJson(APP_PORT, '/api/drafts', {
+      method: 'POST',
+      body: JSON.stringify({
+        account: popAcc47.id,
+        to: 'renraku@example-hosp.jp',
+        subject: '共有される下書き',
+        text: '別のPCからも続きが書ける',
+      }),
+    });
+    // POP3アカウントのツリーに「下書き」フォルダが出る
+    await page.evaluate(async () => {
+      await refreshBadges();
+      const acc = state.accounts.find((a) => a.type === 'pop3');
+      state.expandedAccs.add(acc.id);
+      if (!state.foldersByAcc[acc.id]) {
+        state.foldersByAcc[acc.id] = await api(`/api/mailboxes?account=${acc.id}`);
+      }
+      renderFolderPane();
+    });
+    await page.waitForSelector('#folder-pane .folder:has-text("下書き")', { timeout: 10000 });
+    await page.click('#folder-pane .folder:has-text("下書き")');
+    await page.waitForSelector('#drafts-dialog[open]', { timeout: 5000 });
+    const title47 = await page.textContent('#drafts-title');
+    const rows47 = await page.textContent('#drafts-items');
+    assert(
+      title47.includes('GMOテスト') && rows47.includes('共有される下書き'),
+      `POP3アカウントの下書きフォルダにそのアカウント分だけ表示される (実際: ${title47})`
+    );
+    await page.click('#drafts-dialog .cancel');
+
+    // 他のPCへ共有される
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    const popAccB47 = (await httpJson(3998, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    const sharedB = (await httpJson(3998, '/api/drafts')).find(
+      (d) => d.subject === '共有される下書き'
+    );
+    assert(
+      Boolean(sharedB) &&
+        sharedB.account === popAccB47.id &&
+        sharedB.text.includes('別のPCからも'),
+      'POP3アカウントの下書きが他のPCにも共有される'
+    );
+
+    // Gmail(IMAP)アカウントの下書きは共有しない(現状維持)
+    const imapAcc47 = (await httpJson(APP_PORT, '/api/config')).accounts.find(
+      (a) => a.email === USER
+    );
+    await httpJson(APP_PORT, '/api/drafts', {
+      method: 'POST',
+      body: JSON.stringify({
+        account: imapAcc47.id,
+        to: 'x@example.com',
+        subject: 'IMAPの下書きは共有しない',
+        text: 'このPCだけ',
+      }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    const draftsB47 = await httpJson(3998, '/api/drafts');
+    assert(
+      !draftsB47.some((d) => d.subject === 'IMAPの下書きは共有しない'),
+      'IMAPアカウントの下書きはこのPC内のまま(現状維持)'
+    );
+
+    // 他のPCで削除すると、こちらでも消える(同期で復活しない)
+    await fetch(`http://localhost:3998/api/drafts/${sharedB.id}`, { method: 'DELETE' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const draftsA47 = await httpJson(APP_PORT, '/api/drafts');
+    assert(
+      !draftsA47.some((d) => d.id === draft47.id),
+      '他のPCで削除した下書きはこのPCでも消える(復活しない)'
+    );
+    for (const d of draftsA47) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

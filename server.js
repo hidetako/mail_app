@@ -1046,6 +1046,102 @@ async function applyPop3State(account, remoteMsgs) {
   return changed;
 }
 
+// ---- POP3 アカウントの下書きの同期 ----
+// POP3 はサーバーに下書きフォルダを作れないので、設定同期の文書に載せて
+// 他のPCと共有する。IMAP アカウントの下書きはサーバー側に本来の
+// 下書きフォルダがあるため対象にしない(このPC内のみ)
+
+function pop3AccountKeyById(config) {
+  return new Map(config.accounts.filter((a) => isPop3(a)).map((a) => [a.id, accountSyncKey(a)]));
+}
+
+function draftsForSync(config) {
+  const keyById = pop3AccountKeyById(config);
+  const out = {};
+  for (const d of loadDrafts()) {
+    const key = keyById.get(d.account);
+    if (!key) continue;
+    (out[key] ||= []).push({ ...d, account: undefined });
+  }
+  return out;
+}
+
+const draftTime = (d) => new Date(d?.savedAt || 0).getTime() || 0;
+
+// 消した下書きが同期で復活しないよう、削除の記録(新しい500件まで)を持つ
+function addDraftTombstone(id) {
+  const config = loadConfig();
+  const tombs = { ...(config.draftTombstones || {}), [id]: Date.now() };
+  config.draftTombstones = capTombstones(tombs);
+  saveConfig(config);
+}
+
+function capTombstones(tombs) {
+  const entries = Object.entries(tombs);
+  if (entries.length <= 500) return tombs;
+  entries.sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(entries.slice(0, 500));
+}
+
+// ローカルとサーバーの下書きを1通ずつ突き合わせ、新しい方を残す
+function mergeDraftSets(local, remote, tombs) {
+  const out = {};
+  for (const key of new Set([...Object.keys(local || {}), ...Object.keys(remote || {})])) {
+    const byId = new Map();
+    for (const d of [...((remote || {})[key] || []), ...((local || {})[key] || [])]) {
+      if (!d?.id) continue;
+      const cur = byId.get(d.id);
+      if (!cur || draftTime(d) >= draftTime(cur)) byId.set(d.id, d);
+    }
+    for (const [id, d] of [...byId]) {
+      if ((tombs[id] || 0) >= draftTime(d)) byId.delete(id); // 削除済み
+    }
+    out[key] = [...byId.values()];
+  }
+  return out;
+}
+
+// 取り込んだ下書きをこのPCの下書きへ反映する
+function applyRemoteDrafts(config, doc) {
+  const idByKey = new Map(
+    config.accounts.filter((a) => isPop3(a)).map((a) => [accountSyncKey(a), a.id])
+  );
+  const tombs = { ...(config.draftTombstones || {}), ...(doc.draftsDeleted || {}) };
+  const drafts = loadDrafts();
+  let dirty = false;
+  for (const [key, list] of Object.entries(doc.drafts || {})) {
+    const accId = idByKey.get(key);
+    if (!accId || !Array.isArray(list)) continue;
+    for (const r of list) {
+      if (!r?.id || (tombs[r.id] || 0) >= draftTime(r)) continue;
+      const i = drafts.findIndex((d) => d.id === r.id);
+      if (i < 0) {
+        drafts.push({ ...r, account: accId });
+        dirty = true;
+      } else if (draftTime(r) > draftTime(drafts[i])) {
+        drafts[i] = { ...r, account: accId };
+        dirty = true;
+      }
+    }
+  }
+  // 他のPCで削除された下書きはこのPCでも消す
+  for (const [id, ts] of Object.entries(doc.draftsDeleted || {})) {
+    const i = drafts.findIndex((d) => d.id === id);
+    if (i >= 0 && ts >= draftTime(drafts[i])) {
+      drafts.splice(i, 1);
+      dirty = true;
+    }
+  }
+  if (dirty) saveDrafts(drafts);
+  // 受け取った削除記録は自分でも持ち続ける(他のPCへ中継するため)
+  const merged = capTombstones(tombs);
+  if (JSON.stringify(merged) !== JSON.stringify(config.draftTombstones || {})) {
+    config.draftTombstones = merged;
+    dirty = true;
+  }
+  return dirty;
+}
+
 // ---- パスワードの同期(暗号化) ----
 // パスワードはそのままでは同期文書に載せない。「共通アカウントのパスワードを
 // 知っているPCだけが復号できる」ように、同期経由アカウント自身のパスワードを
@@ -1233,6 +1329,10 @@ async function pullFromClient(client, viaAccount) {
         if (st && (await applyPop3State(a, st))) changed = true;
       }
     }
+    // POP3 アカウントの下書き(1通ずつ新しい方を採用)
+    if (doc.drafts || doc.draftsDeleted) {
+      if (applyRemoteDrafts(config, doc)) changed = true;
+    }
     // パスワード(経由アカウント自身のパスワードで復号できた場合のみ)
     if (doc.passwords && viaAccount?.pass) {
       const entry = doc.passwords[accountSyncKey(viaAccount)];
@@ -1308,6 +1408,11 @@ async function pushToClient(client, account) {
     const localStamps = getSyncStamps(config);
     const remoteStamps = remoteDoc?.stamps || {};
     const remoteNewer = (sec) => (remoteStamps[sec] || 0) > (localStamps[sec] || 0);
+    // 下書きの削除記録は自分の分とサーバーの分を合わせて持ち回る
+    const draftTombs = capTombstones({
+      ...(remoteDoc?.draftsDeleted || {}),
+      ...(config.draftTombstones || {}),
+    });
     const doc = {
       type: 'simple-sync-mail-settings',
       version: 1,
@@ -1336,6 +1441,9 @@ async function pushToClient(client, account) {
             ),
       // POP3 の既読・★・↩: 丸ごと置き換えず、メール単位で新しい方を残す
       pop3: mergePop3State(pop3StateLocal(config), remoteDoc?.pop3),
+      // POP3 アカウントの下書き(1通ずつ新しい方を残す)
+      drafts: mergeDraftSets(draftsForSync(config), remoteDoc?.drafts, draftTombs),
+      draftsDeleted: draftTombs,
       // パスワード束(経由アカウントのパスワードで暗号化。復号できるPCにだけ届く)
       passwords: (() => {
         const out = { ...(remoteDoc?.passwords || {}) };
@@ -2748,13 +2856,22 @@ app.post('/api/drafts', (req, res) => {
   if (idx >= 0) drafts[idx] = draft;
   else drafts.push(draft);
   saveDrafts(drafts);
+  // POP3 アカウントの下書きは他のPCとも共有する
+  if (isPop3(loadConfig().accounts.find((a) => a.id === draft.account) || {})) {
+    scheduleSyncPush();
+  }
   res.json(draft);
 });
 
 app.delete('/api/drafts/:id', (req, res) => {
   const drafts = loadDrafts();
-  const filtered = drafts.filter((d) => d.id !== req.params.id);
-  saveDrafts(filtered);
+  const removed = drafts.find((d) => d.id === req.params.id);
+  saveDrafts(drafts.filter((d) => d.id !== req.params.id));
+  // 同期で復活しないよう削除を記録し、他のPCへも伝える
+  if (removed && isPop3(loadConfig().accounts.find((a) => a.id === removed.account) || {})) {
+    addDraftTombstone(removed.id);
+    scheduleSyncPush();
+  }
   res.json({ ok: true });
 });
 

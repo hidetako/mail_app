@@ -699,6 +699,21 @@ function renderFolderPane() {
         };
         pane.appendChild(div);
       }
+      // POP3 アカウントはサーバーに下書きフォルダを持てないので、
+      // このアプリの下書き(そのアカウントで書いた分)をフォルダとして見せる。
+      // 中身は他のPCとも共有される
+      if (acc.type === 'pop3') {
+        const mine = state.drafts.filter((d) => d.account === acc.id);
+        const div = document.createElement('div');
+        div.className = 'folder';
+        div.style.paddingLeft = '34px';
+        div.innerHTML = `📝 下書き${
+          mine.length ? ` <span class="badge badge-outbox">${mine.length}</span>` : ''
+        }`;
+        div.title = 'このアカウントで書きかけのメール(他のPCとも共有)';
+        div.onclick = () => openDraftsDialog(acc.id);
+        pane.appendChild(div);
+      }
     }
   }
 }
@@ -2250,11 +2265,9 @@ function attachAutocomplete(input, box) {
       }))
       .filter((g) => g.members.length)
       .slice(0, 3);
+    // 氏名・アドレスに加えてメモ(勤務先名など)でも候補を出す
     const contactItems = state.contacts
-      .filter(
-        (c) =>
-          c.name.toLowerCase().includes(token) || c.email.toLowerCase().includes(token)
-      )
+      .filter((c) => contactSearchText(c).includes(token))
       .slice(0, 8);
     items = [...groupItems, ...contactItems];
     if (!items.length) return hide();
@@ -2491,13 +2504,19 @@ $('#compose-save-draft').onclick = async () => {
   }
 };
 
-function openDraftsDialog() {
+// accId を渡すと、そのアカウントで書いた下書きだけを表示する
+function openDraftsDialog(accId = null) {
   const tbody = $('#drafts-items');
   tbody.innerHTML = '';
-  if (!state.drafts.length) {
+  const list = accId ? state.drafts.filter((d) => d.account === accId) : state.drafts;
+  const acc = accId && state.accounts.find((a) => a.id === accId);
+  $('#drafts-title').textContent = acc
+    ? `📝 下書き(${acc.name || acc.email})`
+    : '📝 下書き';
+  if (!list.length) {
     tbody.innerHTML = '<tr><td colspan="4" class="dim">下書きはありません</td></tr>';
   }
-  for (const d of state.drafts) {
+  for (const d of list) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${escapeHtml(d.to || '(宛先なし)')}</td>
@@ -2518,7 +2537,7 @@ function openDraftsDialog() {
     tr.querySelector('.draft-del').onclick = async () => {
       await api(`/api/drafts/${d.id}`, { method: 'DELETE' });
       await refreshBadges();
-      openDraftsDialog();
+      openDraftsDialog(accId);
     };
     tbody.appendChild(tr);
   }
@@ -3054,9 +3073,18 @@ function switchAbookTab(tab) {
 $('#abook-tab-contacts').onclick = () => switchAbookTab('contacts');
 $('#abook-tab-groups').onclick = () => switchAbookTab('groups');
 
+// 検索は氏名・アドレスだけでなく、メモやグループ名も対象にする
+// (勤務先名など、氏名を思い出せないときの手がかりで探せるように)
+function contactSearchText(c) {
+  return [c.name, c.email, c.memo, ...(c.tags || [])]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
 function contactMatchesFilter(c) {
   const q = $('#contact-search').value.trim().toLowerCase();
-  if (q && !c.name.toLowerCase().includes(q) && !c.email.toLowerCase().includes(q)) {
+  if (q && !contactSearchText(c).includes(q)) {
     return false;
   }
   if (state.abookGroup === '__none') return !c.tags?.length;
@@ -3101,7 +3129,9 @@ function renderContacts() {
       }></td>
       <td>${
         c.photo ? `<img class="contact-photo" src="${c.photo}" alt="">` : ''
-      }${escapeHtml(c.name)}</td>
+      }${escapeHtml(c.name)}${
+        c.memo ? `<div class="contact-memo">${escapeHtml(c.memo)}</div>` : ''
+      }</td>
       <td class="dim">${escapeHtml(c.email)}</td>
       <td class="tags">${tagChips}</td>
       <td class="actions">

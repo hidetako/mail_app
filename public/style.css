@@ -655,6 +655,15 @@ body.dark .mail-body a { color: #6ea8ff; }
 #contacts-table .col-actions { width: 110px; }
 #contacts-table td.actions { text-align: right; white-space: nowrap; }
 #contacts-table td.actions button { padding: 3px 8px; }
+/* メモ(勤務先など)。検索の手がかりになるので一覧にも小さく出す */
+.contact-memo {
+  font-size: 11px;
+  color: var(--text-dim);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 #contacts-table tr:hover { background: var(--hover); }
 
 /* ---- ステータスバー ---- */
