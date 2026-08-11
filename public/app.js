@@ -2246,6 +2246,8 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.replyContext = replyContext;
   state.composeDraftId = opts.draftId || null;
   state.forwardFrom = opts.forwardFrom || null;
+  // 下書きを開いたときは「削除」、新規作成中は「破棄」と表示する
+  $('#compose-discard').textContent = opts.draftId ? '🗑️ 下書きを削除' : '🗑️ 破棄';
   const select = $('#compose-from');
   select.innerHTML = '';
   for (const acc of state.accounts.filter((a) => a.hasPass)) {
@@ -2703,6 +2705,27 @@ $('#compose-form').onsubmit = async (e) => {
 };
 
 // 下書き保存(手動)
+// 破棄: 内容を確認したうえで、下書きに残さず(既存の下書きは消して)閉じる
+$('#compose-discard').onclick = async () => {
+  const opened = Boolean(state.composeDraftId);
+  const label = opened
+    ? 'この下書きを削除しますか?(元に戻せません)'
+    : '書きかけの内容を破棄しますか?(下書きにも残りません)';
+  if (composeChanged() && !confirm(label)) return;
+  try {
+    if (state.composeDraftId) {
+      await api(`/api/drafts/${state.composeDraftId}`, { method: 'DELETE' });
+      state.composeDraftId = null;
+    }
+    composeSent = true; // 閉じるときの自動保存を止める
+    $('#compose-dialog').close();
+    toast(opened ? '下書きを削除しました' : '破棄しました');
+    refreshBadges();
+  } catch (err) {
+    $('#compose-error').textContent = err.message;
+  }
+};
+
 $('#compose-save-draft').onclick = async () => {
   try {
     await saveComposeAsDraft();

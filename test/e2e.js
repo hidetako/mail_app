@@ -3898,6 +3898,43 @@ async function imapCheck(fn) {
     );
     await page.fill('#mail-search', '');
 
+    console.log('== 53. 下書きを開いて中身を確認してから削除できる ==');
+    // 下書きを1件作る
+    const cw53 = await composeWin(() => page.click('#compose-btn'));
+    await cw53.fill('#compose-to', 'sute@example.jp');
+    await cw53.fill('#compose-subject', '消すつもりの下書き');
+    await cw53.fill('#compose-text', 'これは削除する下書きです');
+    await closeWin(cw53, () => cw53.click('#compose-save-draft'));
+    const drafts53 = await httpJson(APP_PORT, '/api/drafts');
+    const doomed = drafts53.find((d) => d.subject === '消すつもりの下書き');
+    assert(Boolean(doomed), '下書きが保存される');
+
+    // 下書きを開く → 中身を確認 → その場で削除
+    await page.evaluate(() => refreshBadges());
+    await page.click('#folder-pane .drafts-row');
+    await page.waitForSelector('#drafts-dialog[open]', { timeout: 5000 });
+    const cw53b = await composeWin(() =>
+      page.click('#drafts-items tr:has-text("消すつもりの下書き") .draft-open')
+    );
+    const bodyIn53 = await cw53b.inputValue('#compose-text');
+    const discardLabel = await cw53b.textContent('#compose-discard');
+    assert(
+      bodyIn53.includes('これは削除する下書きです') && discardLabel.includes('下書きを削除'),
+      `開くと中身が復元され、削除ボタンが出る (実際: ${discardLabel})`
+    );
+    cw53b.on('dialog', (d) => d.accept()); // 確認ダイアログはOK
+    await closeWin(cw53b, () => cw53b.click('#compose-discard'));
+    const drafts53b = await httpJson(APP_PORT, '/api/drafts');
+    assert(
+      !drafts53b.some((d) => d.id === doomed.id),
+      `確認してから削除できる (残り: ${drafts53b.length}件)`
+    );
+    // 下書きに戻らないこと(閉じるときの自動保存が働かない)
+    assert(
+      !drafts53b.some((d) => d.subject === '消すつもりの下書き'),
+      '削除した下書きが自動保存で復活しない'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
