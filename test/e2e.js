@@ -3862,6 +3862,42 @@ async function imapCheck(fn) {
     );
     await page.fill('#mail-search', '');
 
+    console.log('== 52. 自分が送ったメールは「通信相手」に宛先が出る ==');
+    // 自分宛BCCの送信控えが受信トレイに入っている状態を作る
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          `From: テスト 太郎 <${USER}>`,
+          'To: アクアプラザ上田 <aquaplaza@example.ne.jp>',
+          'Subject: Sent copy in inbox',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'BCCで自分にも届いた送信控え',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    await page.fill('#mail-search', 'Sent copy in inbox');
+    await page.waitForSelector('#list-items tr:has-text("Sent copy in inbox")', {
+      timeout: 15000,
+    });
+    const corrCell = await page.evaluate(() => {
+      const tr = [...document.querySelectorAll('#list-items tr[data-uid]')].find((r) =>
+        r.textContent.includes('Sent copy in inbox')
+      );
+      return { text: tr.children[5].textContent, title: tr.children[5].title };
+    });
+    assert(
+      corrCell.text.includes('アクアプラザ上田') && !corrCell.text.includes('テスト 太郎'),
+      `自分が差出人のメールは通信相手に宛先が出る (実際: ${corrCell.text})`
+    );
+    assert(
+      corrCell.text.trim().startsWith('→'),
+      `送った相手だと分かる印が付く (実際: ${corrCell.text})`
+    );
+    await page.fill('#mail-search', '');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

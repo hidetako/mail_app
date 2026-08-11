@@ -1205,6 +1205,18 @@ async function toggleMark(msg, key) {
   refreshRowFlags(msg);
 }
 
+// 一覧の「通信相手」に出す相手。自分が差出人のメール(送信済み・自分宛BCCの
+// 送信控え)は、自分の名前ではなく宛先を「→」付きで表示する
+function correspondentOf(msg) {
+  const inSentBox = !state.unified && !state.special && state.mailboxSpecialUse === '\\Sent';
+  const fromEmail = extractEmail(msg.from || '').toLowerCase();
+  const fromMe =
+    Boolean(fromEmail) &&
+    state.accounts.some((a) => (a.email || '').toLowerCase() === fromEmail);
+  if ((inSentBox || fromMe) && msg.to) return `→ ${msg.to}`;
+  return msg.from;
+}
+
 function buildMessageRow(msg) {
   const tr = document.createElement('tr');
   tr.className = msg.seen ? '' : 'unread';
@@ -1213,8 +1225,9 @@ function buildMessageRow(msg) {
     tr.classList.add('overdue');
   }
   tr.dataset.uid = msg.uid;
-  const isSent = !state.unified && !state.special && state.mailboxSpecialUse === '\\Sent';
-  const corr = isSent ? msg.to : msg.from;
+  // 「通信相手」は、自分が送ったメールなら宛先、受け取ったメールなら差出人。
+  // 自分宛のBCCで受信トレイに入った送信控えも、宛先が出るようにする
+  const corr = correspondentOf(msg);
   const accChip = msg.account
     ? `<span class="acc-chip" style="background:${escapeHtml(
         msg.account.avatarColor || '#1373d9'
