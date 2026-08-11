@@ -1014,7 +1014,68 @@ async function saveAttachment(url, filename, linkEl) {
   }
 }
 
-// 添付ファイル一覧(ダウンロードリンク + PDFプレビュー)
+// 添付のプレビューを開閉する。画像も PDF もメール画面の中に表示するので、
+// 見終わったら「✕ 閉じる」で元のメールにそのまま戻れる
+function closeAttachmentPreview(container) {
+  const box = container.querySelector(".att-preview");
+  if (box) {
+    if (box.dataset.blobUrl) URL.revokeObjectURL(box.dataset.blobUrl);
+    box.remove();
+  }
+  container
+    .querySelectorAll(".att-preview-btn")
+    .forEach((b) => (b.textContent = b.dataset.label || "👁 プレビュー"));
+}
+
+async function toggleAttachmentPreview(container, url, opts) {
+  const { btn, label, isImage, filename, contentType } = opts;
+  const shown = container.querySelector(".att-preview");
+  if (shown && shown.dataset.url === url) {
+    closeAttachmentPreview(container); // もう一度押すと閉じる
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "読み込み中…";
+  try {
+    const r = await fetch(url);
+    if (!r.ok) {
+      let m = `HTTP ${r.status}`;
+      try {
+        m = (await r.json()).error || m;
+      } catch {}
+      throw new Error(m);
+    }
+    const blob = new Blob([await r.arrayBuffer()], {
+      type: isImage ? contentType || "image/png" : "application/pdf",
+    });
+    closeAttachmentPreview(container);
+    const blobUrl = URL.createObjectURL(blob);
+    const box = document.createElement("div");
+    box.className = "att-preview";
+    box.dataset.url = url;
+    box.dataset.blobUrl = blobUrl;
+    box.innerHTML =
+      `<div class="att-preview-bar"><span>${escapeHtml(filename)}</span>` +
+      `<button type="button" class="att-preview-close">✕ 閉じる</button></div>`;
+    const view = document.createElement(isImage ? "img" : "iframe");
+    view.className = isImage ? "att-image" : "pdf-frame";
+    view.dataset.url = url;
+    view.src = blobUrl;
+    box.appendChild(view);
+    container.appendChild(box);
+    box.querySelector(".att-preview-close").onclick = () =>
+      closeAttachmentPreview(container);
+    btn.textContent = "✕ 閉じる";
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (err) {
+    toast(`⚠️ プレビューを読み込めませんでした: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    if (btn.textContent === "読み込み中…") btn.textContent = label;
+  }
+}
+
+// 添付ファイル一覧(ダウンロードリンク + プレビュー)
 function renderAttachments(container, msg, accId, mailbox) {
   container.innerHTML = '';
   if (!msg.attachments?.length) return;
@@ -1039,65 +1100,39 @@ function renderAttachments(container, msg, accId, mailbox) {
     const url =
       `/api/messages/${msg.uid}/attachment/${i}` +
       `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
-    const row = document.createElement('div');
-    row.className = 'attachment-row';
-    const isPdf = (a.contentType || '').includes('pdf') || /\.pdf$/i.test(a.filename || '');
+    const row = document.createElement("div");
+    row.className = "attachment-row";
+    const ctype = (a.contentType || "").toLowerCase();
+    const name = a.filename || "";
+    const isPdf = ctype.includes("pdf") || /\.pdf$/i.test(name);
+    const isImage =
+      ctype.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+    const label = isImage ? "🖼 表示" : "👁 プレビュー";
     row.innerHTML = `📎 <a href="${url}" download="${escapeHtml(
-      a.filename || 'attachment'
-    )}">${escapeHtml(a.filename || '無題')}</a>
+      name || "attachment"
+    )}">${escapeHtml(name || "無題")}</a>
       <span class="dim">(${Math.ceil((a.size || 0) / 1024)} KB)</span>
-      ${isPdf ? '<button type="button" class="pdf-preview-btn">👁 プレビュー</button>' : ''}`;
-    const link = row.querySelector('a');
+      ${
+        isPdf || isImage
+          ? `<button type="button" class="pdf-preview-btn att-preview-btn">${label}</button>`
+          : ""
+      }`;
+    const link = row.querySelector("a");
     link.onclick = (e) => {
-      e.preventDefault();
-      saveAttachment(url, a.filename || 'attachment', link);
+      e.preventDefault(); // 画面が添付ファイルに切り替わってしまわないように
+      saveAttachment(url, name || "attachment", link);
     };
-    if (isPdf) {
-      const btn = row.querySelector('.pdf-preview-btn');
-      btn.onclick = async () => {
-        let frame = container.querySelector('.pdf-frame');
-        if (frame && frame.dataset.url === url) {
-          frame.remove(); // もう一度押すと閉じる
-          btn.textContent = '👁 プレビュー';
-          return;
-        }
-        btn.disabled = true;
-        btn.textContent = '読み込み中…';
-        try {
-          // 直接 iframe に読ませず、いったん取得して PDF として渡す。
-          // 送信側の Content-Type が正しくなくても表示でき、
-          // 失敗したときは黙って何も起きない代わりにエラーを出せる
-          const r = await fetch(url);
-          if (!r.ok) {
-            let m = `HTTP ${r.status}`;
-            try {
-              m = (await r.json()).error || m;
-            } catch {}
-            throw new Error(m);
-          }
-          const blob = new Blob([await r.arrayBuffer()], { type: 'application/pdf' });
-          if (!frame) {
-            frame = document.createElement('iframe');
-            frame.className = 'pdf-frame';
-            container.appendChild(frame);
-          }
-          if (frame.dataset.blobUrl) URL.revokeObjectURL(frame.dataset.blobUrl);
-          const blobUrl = URL.createObjectURL(blob);
-          frame.dataset.url = url;
-          frame.dataset.blobUrl = blobUrl;
-          frame.src = blobUrl;
-          container
-            .querySelectorAll('.pdf-preview-btn')
-            .forEach((b) => b !== btn && (b.textContent = '👁 プレビュー'));
-          btn.textContent = '✕ 閉じる';
-          frame.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        } catch (err) {
-          toast(`⚠️ プレビューを読み込めませんでした: ${err.message}`);
-        } finally {
-          btn.disabled = false;
-          if (btn.textContent === '読み込み中…') btn.textContent = '👁 プレビュー';
-        }
-      };
+    const btn = row.querySelector(".att-preview-btn");
+    if (btn) {
+      btn.dataset.label = label;
+      btn.onclick = () =>
+        toggleAttachmentPreview(container, url, {
+          btn,
+          label,
+          isImage,
+          filename: name || "添付ファイル",
+          contentType: ctype,
+        });
     }
     box.appendChild(row);
   });

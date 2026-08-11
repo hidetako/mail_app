@@ -3804,6 +3804,64 @@ async function imapCheck(fn) {
       }
     }
 
+    console.log('== 51. 写真の添付はメール画面の中で開いて閉じられる ==');
+    const png1x1 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: shashin@example.co.jp',
+          `To: ${USER}`,
+          'Subject: Photo mail',
+          `Date: ${new Date().toUTCString()}`,
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="PH"',
+          '',
+          '--PH',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'photo attached',
+          '--PH',
+          'Content-Type: image/png; name="genba.png"',
+          'Content-Disposition: attachment; filename="genba.png"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          png1x1,
+          '--PH--',
+          '',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    await page.fill('#mail-search', 'Photo mail');
+    await page.waitForSelector('#list-items tr:has-text("Photo mail")', { timeout: 15000 });
+    await page.click('#list-items tr:has-text("Photo mail")');
+    await page.waitForSelector('#preview-pane .att-preview-btn', { timeout: 15000 });
+    const imgBtnLabel = await page.textContent('#preview-pane .att-preview-btn');
+    assert(imgBtnLabel.includes('表示'), `写真には「表示」ボタンが出る (実際: ${imgBtnLabel})`);
+    await page.click('#preview-pane .att-preview-btn');
+    await page.waitForSelector('#preview-pane .att-image', { timeout: 10000 });
+    const imgInfo = await page.$eval('#preview-pane .att-image', (el) => ({
+      w: el.naturalWidth,
+      blob: el.src.startsWith('blob:'),
+    }));
+    const mailStillThere = Boolean(await page.$('#preview-pane .mail-header'));
+    assert(
+      imgInfo.w > 0 && imgInfo.blob && mailStillThere,
+      `写真がメール画面の中に表示される(画面が切り替わらない) (実際: ${JSON.stringify(imgInfo)})`
+    );
+    await page.click('#preview-pane .att-preview-close');
+    await page.waitForFunction(() => !document.querySelector('#preview-pane .att-image'), null, {
+      timeout: 5000,
+    });
+    const backLabel = await page.textContent('#preview-pane .att-preview-btn');
+    assert(
+      Boolean(await page.$('#preview-pane .mail-header')) && backLabel.includes('表示'),
+      '「✕ 閉じる」でメールの表示に戻れる'
+    );
+    await page.fill('#mail-search', '');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
