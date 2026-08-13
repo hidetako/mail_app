@@ -3935,6 +3935,85 @@ async function imapCheck(fn) {
       '削除した下書きが自動保存で復活しない'
     );
 
+    console.log('== 54. パート取得に応じないサーバーでもメールが読める ==');
+    // 本文だけを取りに行く FETCH に中身を返さないサーバーを間に挟んで再現する
+    const meanPort = 3966;
+    const meanProxy = net.createServer((client) => {
+      const up = net.connect(IMAP_PORT, '127.0.0.1');
+      let buf = '';
+      client.on('data', (d) => {
+        buf += d.toString('utf8');
+        let i;
+        while ((i = buf.indexOf('\r\n')) !== -1) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          // パート番号つきの取得だけ空で返す(メール全体の取得は通す)
+          const m = line.match(/^(\S+)\s+UID FETCH \S+ \(UID RFC822\.SIZE BODY\.PEEK\[\d/i);
+          if (m) {
+            client.write(`${m[1]} OK FETCH completed\r\n`);
+            continue;
+          }
+          up.write(line + '\r\n');
+        }
+      });
+      up.on('data', (d) => client.write(d));
+      up.on('end', () => client.end());
+      client.on('error', () => {});
+      up.on('error', () => {});
+    });
+    await new Promise((r) => meanProxy.listen(meanPort, '127.0.0.1', r));
+    const meanDir = path.join(tmp, 'dataMean');
+    fs.mkdirSync(meanDir, { recursive: true });
+    const appMean = await startApp({
+      PORT: '3965',
+      DATA_DIR: meanDir,
+      HOME: meanDir,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+    });
+    try {
+      const accMean = await httpJson(3965, '/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'メールサーバー',
+          email: USER,
+          user: USER,
+          pass: PASS,
+          imap: { host: '127.0.0.1', port: meanPort, secure: false },
+          smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+        }),
+      });
+      const listMean = await httpJson(
+        3965,
+        `/api/messages?account=${accMean.account.id}&mailbox=INBOX&q=Heavy%20attachment`
+      );
+      const target54 = listMean.messages.find((m) => m.subject === 'Heavy attachment mail');
+      const openedMean = await httpJson(
+        3965,
+        `/api/messages/${target54.uid}?account=${accMean.account.id}&mailbox=INBOX`
+      );
+      assert(
+        openedMean.text.includes('資料を添付します'),
+        `パート取得に失敗しても本文が読める (実際: ${JSON.stringify((openedMean.text || openedMean.error || '').slice(0, 30))})`
+      );
+      assert(
+        openedMean.attachments.length === 1,
+        `添付の一覧も出る (実際: ${JSON.stringify(openedMean.attachments.map((a) => a.filename))})`
+      );
+      const attMean = await fetch(
+        `http://localhost:3965/api/messages/${target54.uid}/attachment/0` +
+          `?account=${accMean.account.id}&mailbox=INBOX`
+      );
+      const attMeanBuf = Buffer.from(await attMean.arrayBuffer());
+      assert(
+        attMean.status === 200 && attMeanBuf.length === 1024 * 1024,
+        `添付もメール全体から取り出して保存できる (実際: ${attMean.status} / ${attMeanBuf.length} bytes)`
+      );
+    } finally {
+      appMean.kill();
+      meanProxy.close();
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

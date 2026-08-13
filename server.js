@@ -2252,6 +2252,24 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         lock.release();
       }
     });
+    // 本文が取り出せなかったメール(サーバーがパート指定に応じない場合など)は、
+    // 従来どおりメール全体を取得して読めるようにする
+    if (!message.text && !message.html) {
+      try {
+        const parsed = await parseFullMessage(account, req.params.uid, mailbox);
+        message.text = parsed.text || '';
+        message.html = parsed.html || null;
+        if (!message.attachments.length) {
+          message.attachments = (parsed.attachments || []).map((a) => ({
+            filename: a.filename || '添付ファイル',
+            size: a.size,
+            contentType: a.contentType || '',
+          }));
+        }
+      } catch (err) {
+        console.log(`本文の取得に失敗(全体取得も不可): ${err.message}`);
+      }
+    }
     res.json(message);
   } catch (err) {
     next(err);
@@ -2335,7 +2353,15 @@ function attachmentType(att) {
 }
 
 async function downloadPart(client, uid, part) {
-  const dl = await client.download(String(uid), part, { uid: true });
+  // サーバーによっては指定のパートを返さないことがある。その場合は空で返し、
+  // 呼び出し側が「メール全体から取り出す」方法に切り替えられるようにする
+  let dl = null;
+  try {
+    dl = await client.download(String(uid), part, { uid: true });
+  } catch (err) {
+    console.log(`パート取得に失敗 (uid=${uid} part=${part}): ${err.message}`);
+  }
+  if (!dl?.content) return { buffer: Buffer.alloc(0), meta: {} };
   const chunks = [];
   for await (const chunk of dl.content) chunks.push(chunk);
   return { buffer: Buffer.concat(chunks), meta: dl.meta || {} };
@@ -2344,6 +2370,7 @@ async function downloadPart(client, uid, part) {
 async function downloadPartText(client, uid, info) {
   if (!info) return '';
   const { buffer, meta } = await downloadPart(client, uid, info.part);
+  if (!buffer.length) return '';
   const charset = String(meta.charset || info.charset || 'utf-8').toLowerCase();
   try {
     return iconv.decode(buffer, charset);
@@ -2498,7 +2525,10 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
           // 添付されたメール(.eml)はパート指定だとヘッダーが欠けるサーバーが
           // あるため、メール全体から取り出す方(下の従来処理)に任せる
           if (target.contentType === 'message/rfc822') return { ok: false };
-          const dl = await client.download(String(uid), target.part, { uid: true });
+          const dl = await client
+            .download(String(uid), target.part, { uid: true })
+            .catch(() => null);
+          if (!dl?.content) return { ok: false }; // 取れなければ従来処理へ
           const iter = dl.content[Symbol.asyncIterator]();
           const first = await iter.next();
           if (first.done) return { ok: false }; // 空なら従来処理へ
