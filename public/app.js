@@ -983,22 +983,55 @@ function renderMailBody(container, msg) {
   };
 }
 
+// 添付を進捗つきで取得する。大きなファイルでも「止まっている」ように
+// 見えないよう、受信した割合をその場に表示する
+async function fetchBlobWithProgress(url, type, onProgress) {
+  const r = await fetch(url);
+  if (!r.ok) {
+    let m = `HTTP ${r.status}`;
+    try {
+      m = (await r.json()).error || m;
+    } catch {}
+    throw new Error(m);
+  }
+  const total = Number(r.headers.get('content-length')) || 0;
+  if (!r.body || !r.body.getReader) {
+    const buf = await r.arrayBuffer();
+    return new Blob([buf], type ? { type } : undefined);
+  }
+  const reader = r.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (onProgress) onProgress(received, total);
+  }
+  return new Blob(chunks, type ? { type } : undefined);
+}
+
+function progressText(received, total) {
+  const mb = (n) => (n / 1024 / 1024).toFixed(1);
+  return total
+    ? `取得中 ${Math.floor((received * 100) / total)}%`
+    : `取得中 ${mb(received)}MB`;
+}
+
 // 添付ファイルを保存する。ブラウザ任せにせず、取得してから名前を付けて保存する
 // (サーバーが指定した日本語のファイル名を解釈できないブラウザがあり、
 //  「download」という拡張子なしのファイルになってしまうため)
-async function saveAttachment(url, filename, linkEl) {
-  const label = linkEl ? linkEl.textContent : null;
-  if (linkEl) linkEl.textContent = '取得中…';
+async function saveAttachment(url, filename, statusEl) {
+  if (statusEl && statusEl.dataset.busy) return; // 二重クリック防止
+  if (statusEl) {
+    statusEl.dataset.busy = '1';
+    statusEl.textContent = ' 取得中…';
+  }
   try {
-    const r = await fetch(url);
-    if (!r.ok) {
-      let m = `HTTP ${r.status}`;
-      try {
-        m = (await r.json()).error || m;
-      } catch {}
-      throw new Error(m);
-    }
-    const blob = await r.blob();
+    const blob = await fetchBlobWithProgress(url, null, (received, total) => {
+      if (statusEl) statusEl.textContent = ` ${progressText(received, total)}`;
+    });
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = objUrl;
@@ -1007,71 +1040,71 @@ async function saveAttachment(url, filename, linkEl) {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(objUrl), 30000);
+    if (statusEl) statusEl.textContent = ' ✓ 保存しました';
   } catch (err) {
     toast(`⚠️ 添付ファイルを取得できませんでした: ${err.message}`);
+    if (statusEl) statusEl.textContent = ' ⚠️ 取得できませんでした';
   } finally {
-    if (linkEl) linkEl.textContent = label;
+    if (statusEl) {
+      delete statusEl.dataset.busy;
+      setTimeout(() => (statusEl.textContent = ''), 4000);
+    }
   }
 }
-
 // 添付のプレビューを開閉する。画像も PDF もメール画面の中に表示するので、
 // 見終わったら「✕ 閉じる」で元のメールにそのまま戻れる
 function closeAttachmentPreview(container) {
-  const box = container.querySelector(".att-preview");
+  const box = container.querySelector('.att-preview');
   if (box) {
     if (box.dataset.blobUrl) URL.revokeObjectURL(box.dataset.blobUrl);
     box.remove();
   }
   container
-    .querySelectorAll(".att-preview-btn")
-    .forEach((b) => (b.textContent = b.dataset.label || "👁 プレビュー"));
+    .querySelectorAll('.att-preview-btn')
+    .forEach((b) => (b.textContent = b.dataset.label || '👁 プレビュー'));
 }
 
 async function toggleAttachmentPreview(container, url, opts) {
   const { btn, label, isImage, filename, contentType } = opts;
-  const shown = container.querySelector(".att-preview");
+  const shown = container.querySelector('.att-preview');
   if (shown && shown.dataset.url === url) {
     closeAttachmentPreview(container); // もう一度押すと閉じる
     return;
   }
   btn.disabled = true;
-  btn.textContent = "読み込み中…";
+  btn.textContent = '読み込み中…';
   try {
-    const r = await fetch(url);
-    if (!r.ok) {
-      let m = `HTTP ${r.status}`;
-      try {
-        m = (await r.json()).error || m;
-      } catch {}
-      throw new Error(m);
-    }
-    const blob = new Blob([await r.arrayBuffer()], {
-      type: isImage ? contentType || "image/png" : "application/pdf",
-    });
+    const blob = await fetchBlobWithProgress(
+      url,
+      isImage ? contentType || 'image/png' : 'application/pdf',
+      (received, total) => (btn.textContent = progressText(received, total))
+    );
     closeAttachmentPreview(container);
     const blobUrl = URL.createObjectURL(blob);
-    const box = document.createElement("div");
-    box.className = "att-preview";
+    const box = document.createElement('div');
+    box.className = 'att-preview';
     box.dataset.url = url;
     box.dataset.blobUrl = blobUrl;
     box.innerHTML =
       `<div class="att-preview-bar"><span>${escapeHtml(filename)}</span>` +
       `<button type="button" class="att-preview-close">✕ 閉じる</button></div>`;
-    const view = document.createElement(isImage ? "img" : "iframe");
-    view.className = isImage ? "att-image" : "pdf-frame";
+    const view = document.createElement(isImage ? 'img' : 'iframe');
+    view.className = isImage ? 'att-image' : 'pdf-frame';
     view.dataset.url = url;
     view.src = blobUrl;
     box.appendChild(view);
     container.appendChild(box);
-    box.querySelector(".att-preview-close").onclick = () =>
+    box.querySelector('.att-preview-close').onclick = () =>
       closeAttachmentPreview(container);
-    btn.textContent = "✕ 閉じる";
-    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    btn.textContent = '✕ 閉じる';
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (err) {
     toast(`⚠️ プレビューを読み込めませんでした: ${err.message}`);
   } finally {
     btn.disabled = false;
-    if (btn.textContent === "読み込み中…") btn.textContent = label;
+    if (btn.textContent.startsWith('読み込み中') || btn.textContent.startsWith('取得中')) {
+      btn.textContent = label;
+    }
   }
 }
 
@@ -1088,11 +1121,15 @@ function renderAttachments(container, msg, accId, mailbox) {
       `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
     const all = document.createElement('div');
     all.className = 'attachment-row';
-    all.innerHTML = `<a class="zip-all" href="${zipUrl}">⬇ すべてダウンロード (${msg.attachments.length}件をZIPで)</a>`;
+    all.innerHTML = `<a class="zip-all" href="${zipUrl}">⬇ すべてダウンロード (${msg.attachments.length}件をZIPで)</a><span class="att-status dim"></span>`;
     const zipLink = all.querySelector('a');
     zipLink.onclick = (e) => {
       e.preventDefault();
-      saveAttachment(zipUrl, `${(msg.subject || 'attachments').slice(0, 40)}.zip`, zipLink);
+      saveAttachment(
+        zipUrl,
+        `${(msg.subject || 'attachments').slice(0, 40)}.zip`,
+        all.querySelector('.att-status')
+      );
     };
     box.appendChild(all);
   }
@@ -1100,29 +1137,30 @@ function renderAttachments(container, msg, accId, mailbox) {
     const url =
       `/api/messages/${msg.uid}/attachment/${i}` +
       `?account=${encodeURIComponent(accId)}&mailbox=${encodeURIComponent(mailbox)}`;
-    const row = document.createElement("div");
-    row.className = "attachment-row";
-    const ctype = (a.contentType || "").toLowerCase();
-    const name = a.filename || "";
-    const isPdf = ctype.includes("pdf") || /\.pdf$/i.test(name);
+    const row = document.createElement('div');
+    row.className = 'attachment-row';
+    const ctype = (a.contentType || '').toLowerCase();
+    const name = a.filename || '';
+    const isPdf = ctype.includes('pdf') || /\.pdf$/i.test(name);
     const isImage =
-      ctype.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
-    const label = isImage ? "🖼 表示" : "👁 プレビュー";
+      ctype.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+    const label = isImage ? '🖼 表示' : '👁 プレビュー';
     row.innerHTML = `📎 <a href="${url}" download="${escapeHtml(
-      name || "attachment"
-    )}">${escapeHtml(name || "無題")}</a>
-      <span class="dim">(${Math.ceil((a.size || 0) / 1024)} KB)</span>
+      name || 'attachment'
+    )}">${escapeHtml(name || '無題')}</a>
+      <span class="dim">(${Math.ceil((a.size || 0) / 1024)} KB)</span><span class="att-status dim"></span>
       ${
         isPdf || isImage
           ? `<button type="button" class="pdf-preview-btn att-preview-btn">${label}</button>`
-          : ""
+          : ''
       }`;
-    const link = row.querySelector("a");
+    const link = row.querySelector('a');
+    const status = row.querySelector('.att-status');
     link.onclick = (e) => {
       e.preventDefault(); // 画面が添付ファイルに切り替わってしまわないように
-      saveAttachment(url, name || "attachment", link);
+      saveAttachment(url, name || 'attachment', status);
     };
-    const btn = row.querySelector(".att-preview-btn");
+    const btn = row.querySelector('.att-preview-btn');
     if (btn) {
       btn.dataset.label = label;
       btn.onclick = () =>
@@ -1130,7 +1168,7 @@ function renderAttachments(container, msg, accId, mailbox) {
           btn,
           label,
           isImage,
-          filename: name || "添付ファイル",
+          filename: name || '添付ファイル',
           contentType: ctype,
         });
     }

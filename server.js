@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { once } = require('events');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
 const iconv = require('iconv-lite'); // 本文の文字コード変換(mailparser 同梱)
@@ -219,21 +220,25 @@ function getAccount(accountId) {
 
 // アカウントごとに接続を使い回す(毎回の TLS+ログインを省いて高速化)。
 // 切断されたら次のリクエストで自動的に張り直す
-const imapPool = new Map(); // accountId → { client, pass }
+// accountId+レーン → { client, pass }。
+// 添付ファイルのような大きな転送で画面の操作が待たされないよう、
+// 一覧・本文用('main')とダウンロード用('download')で接続を分ける
+const imapPool = new Map();
 
-async function pooledImapClient(account) {
-  const entry = imapPool.get(account.id);
+async function pooledImapClient(account, lane = 'main') {
+  const poolKey = `${account.id}|${lane}`;
+  const entry = imapPool.get(poolKey);
   if (entry && entry.pass === account.pass && entry.client.usable) {
     return entry.client;
   }
   if (entry) {
-    imapPool.delete(account.id);
+    imapPool.delete(poolKey);
     entry.client.logout().catch(() => {});
   }
   const client = createImapClient(account);
   client.on('error', () => {}); // 切断時の未処理例外でプロセスが落ちないように
   client.on('close', () => {
-    if (imapPool.get(account.id)?.client === client) imapPool.delete(account.id);
+    if (imapPool.get(poolKey)?.client === client) imapPool.delete(poolKey);
   });
   await client.connect();
   // 使い回し接続では同じフォルダの再SELECTが省かれ、他の端末が追加したメールに
@@ -246,25 +251,25 @@ async function pooledImapClient(account) {
     } catch {}
     return lock;
   };
-  imapPool.set(account.id, { client, pass: account.pass });
+  imapPool.set(poolKey, { client, pass: account.pass });
   return client;
 }
 
-async function withImapAccount(account, fn) {
+async function withImapAccount(account, fn, lane = 'main') {
   try {
-    const client = await pooledImapClient(account);
+    const client = await pooledImapClient(account, lane);
     return await fn(client, account);
   } catch (err) {
     // アプリ由来のエラー(404など)はそのまま。接続切れの可能性だけ張り直して1回再試行
     if (err.status) throw err;
-    imapPool.delete(account.id);
-    const client = await pooledImapClient(account);
+    imapPool.delete(`${account.id}|${lane}`);
+    const client = await pooledImapClient(account, lane);
     return await fn(client, account);
   }
 }
 
-async function withImap(accountId, fn) {
-  return withImapAccount(getAccount(accountId), fn);
+async function withImap(accountId, fn, lane = 'main') {
+  return withImapAccount(getAccount(accountId), fn, lane);
 }
 
 // ---- POP3 対応 ----
@@ -2322,6 +2327,13 @@ function contentDisposition(filename, type = 'attachment') {
   return `${type}; filename="${base}${ext}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
+function attachmentType(att) {
+  const type = att.contentType || '';
+  const pdfByName = /\.pdf$/i.test(att.filename || '');
+  if ((!type || type === 'application/octet-stream') && pdfByName) return 'application/pdf';
+  return type || 'application/octet-stream';
+}
+
 async function downloadPart(client, uid, part) {
   const dl = await client.download(String(uid), part, { uid: true });
   const chunks = [];
@@ -2362,20 +2374,25 @@ async function parseFullMessage(account, uidParam, mailbox) {
     return simpleParser(fs.readFileSync(emlPath));
   }
   const uid = Number(uidParam);
-  return withImap(account.id, async (client) => {
-    const lock = await client.getMailboxLock(mailbox);
-    try {
-      const raw = await client.download(String(uid), undefined, { uid: true });
-      if (!raw?.content) {
-        const err = new Error('メールが見つかりません');
-        err.status = 404;
-        throw err;
+  // 添付を含むメール全体の取得は重いので、画面表示とは別の接続で行う
+  return withImap(
+    account.id,
+    async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        const raw = await client.download(String(uid), undefined, { uid: true });
+        if (!raw?.content) {
+          const err = new Error('メールが見つかりません');
+          err.status = 404;
+          throw err;
+        }
+        return simpleParser(raw.content);
+      } finally {
+        lock.release();
       }
-      return simpleParser(raw.content);
-    } finally {
-      lock.release();
-    }
-  });
+    },
+    'download'
+  );
 }
 
 // メールの生データ(ソース)を取得
@@ -2469,52 +2486,50 @@ app.get('/api/messages/:uid/attachment/:idx', async (req, res, next) => {
     // IMAP は必要な添付のパートだけを取りに行く(メール全体は落とさない)
     if (!isPop3(account)) {
       const uid = Number(req.params.uid);
-      const found = await withImap(req.query.account, async (client) => {
+      // サーバーが全部受け取ってから送るのではなく、届いたそばからブラウザへ
+      // 流す。待ち時間中も進み具合が分かり、体感も速くなる
+      const sent = await withImap(req.query.account, async (client) => {
         const lock = await client.getMailboxLock(mailbox);
         try {
           const meta = await fetchStructure(client, uid);
-          if (!meta) return null;
+          if (!meta) return { ok: false };
           const target = scanStructure(meta.bodyStructure).attachments[idx];
-          if (!target) return null;
+          if (!target) return { ok: false, notFound: true };
           // 添付されたメール(.eml)はパート指定だとヘッダーが欠けるサーバーが
           // あるため、メール全体から取り出す方(下の従来処理)に任せる
-          if (target.contentType === 'message/rfc822') {
-            return { buffer: Buffer.alloc(0), filename: target.filename };
+          if (target.contentType === 'message/rfc822') return { ok: false };
+          const dl = await client.download(String(uid), target.part, { uid: true });
+          const iter = dl.content[Symbol.asyncIterator]();
+          const first = await iter.next();
+          if (first.done) return { ok: false }; // 空なら従来処理へ
+          res.set('Content-Type', attachmentType(target));
+          res.set('Content-Disposition', contentDisposition(target.filename));
+          for (let chunk = first; !chunk.done; chunk = await iter.next()) {
+            if (res.writableEnded) break; // 画面側が中断した
+            if (!res.write(chunk.value)) await once(res, 'drain');
           }
-          const { buffer } = await downloadPart(client, uid, target.part);
-          return { buffer, filename: target.filename, contentType: target.contentType };
+          res.end();
+          return { ok: true };
         } finally {
           lock.release();
         }
-      });
-      // パート指定で取れなかったときは、従来どおりメール全体から取り出す
-      if (!found || !found.buffer?.length) {
-        const parsed = await parseFullMessage(account, req.params.uid, mailbox);
-        const att = (parsed.attachments || [])[idx];
-        if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
-        res.set('Content-Type', att.contentType || 'application/octet-stream');
-        res.set('Content-Disposition', contentDisposition(att.filename || found?.filename));
-        return res.send(att.content);
+      }, 'download');
+      if (sent.ok) return;
+      if (sent.notFound) {
+        return res.status(404).json({ error: '添付ファイルが見つかりません' });
       }
-      const type =
-        (!found.contentType || found.contentType === 'application/octet-stream') &&
-        /\.pdf$/i.test(found.filename || '')
-          ? 'application/pdf'
-          : found.contentType || 'application/octet-stream';
-      res.set('Content-Type', type);
-      res.set('Content-Disposition', contentDisposition(found.filename));
-      return res.send(found.buffer);
+      // パート指定で取れなかったときは、従来どおりメール全体から取り出す
+      const parsed = await parseFullMessage(account, req.params.uid, mailbox);
+      const att = (parsed.attachments || [])[idx];
+      if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+      res.set('Content-Type', attachmentType(att));
+      res.set('Content-Disposition', contentDisposition(att.filename));
+      return res.send(att.content);
     }
     const parsed = await parseFullMessage(account, req.params.uid, mailbox);
     const att = (parsed.attachments || [])[idx];
     if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
-    // 送信側が octet-stream で添付した PDF もブラウザで開けるように型を補正
-    const type =
-      (!att.contentType || att.contentType === 'application/octet-stream') &&
-      /\.pdf$/i.test(att.filename || '')
-        ? 'application/pdf'
-        : att.contentType || 'application/octet-stream';
-    res.set('Content-Type', type);
+    res.set('Content-Type', attachmentType(att));
     res.set('Content-Disposition', contentDisposition(att.filename));
     res.send(att.content);
   } catch (err) {
