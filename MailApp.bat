@@ -3,6 +3,9 @@ rem ============================================================
 rem  Simple Sync Mail - one-click launcher
 rem  Double-click this file to start the app.
 rem  (Closing this window stops the app.)
+rem
+rem  Set NO_PAUSE=1 to skip every "press any key" prompt.
+rem  MailApp-App.vbs uses it to run this file with no visible window.
 rem ============================================================
 title Simple Sync Mail
 cd /d "%~dp0"
@@ -12,7 +15,7 @@ if errorlevel 1 (
   echo Node.js is required but not installed.
   echo Opening the download page... Install the LTS version, then run this again.
   start "" https://nodejs.org/
-  pause
+  if not defined NO_PAUSE pause
   exit /b 1
 )
 
@@ -29,13 +32,14 @@ if not exist node_modules (
   call npm install --no-fund --no-audit
   if errorlevel 1 (
     echo npm install failed. Check your network and try again.
-    pause
+    if not defined NO_PAUSE pause
     exit /b 1
   )
 )
 
 node server.js
 
+if defined NO_PAUSE exit /b
 echo.
 echo ============================================================
 echo  The app has stopped. The message above shows why.

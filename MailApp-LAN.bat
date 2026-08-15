@@ -55,18 +55,19 @@ echo below, then type the PIN on the login screen.
 echo.
 node server.js
 
+if defined NO_PAUSE exit /b
 echo.
 echo ============================================================
 echo  The app has stopped. The message above shows why.
 echo ============================================================
-pause
+if not defined NO_PAUSE pause
 exit /b
 
 :no_modules
 echo.
 echo Failed to install dependencies (node_modules is missing).
 echo Check your network connection, then run this file again.
-pause
+if not defined NO_PAUSE pause
 exit /b 1
 
 :no_node
@@ -74,5 +75,5 @@ echo.
 echo Node.js is required but not installed.
 echo Opening the download page... Install the LTS version, then run this again.
 start "" https://nodejs.org/
-pause
+if not defined NO_PAUSE pause
 exit /b 1

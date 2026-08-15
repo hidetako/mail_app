@@ -1,3 +1,6 @@
 # Windows のバッチファイルは必ず CRLF で取り出す
 # (LF だと goto/ラベルの解釈がおかしくなり、二重起動や即終了の原因になる)
 *.bat text eol=crlf
+
+*.vbs -text
+*.ico -text
