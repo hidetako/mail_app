@@ -32,6 +32,7 @@ jobs:
             Get-Content mailapp-start.log -ErrorAction SilentlyContinue
             exit 1
           }
+          exit 0
       - name: 二度目の起動は静かに終わる
         shell: pwsh
         run: |
@@ -39,13 +40,17 @@ jobs:
           $env:NO_UPDATE = '1'
           node scripts/start.js
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: MailApp-Stop.bat で止まる
+      - name: MailApp-Stop.bat で止まる(自動再起動もされない)
         shell: pwsh
         run: |
           cmd /c MailApp-Stop.bat
-          Start-Sleep -Seconds 2
+          # 見張り役の立ち上げ直し(3秒後)を見逃さないよう、長めに待ってから確かめる
+          Start-Sleep -Seconds 6
           node scripts/port-open.js
           if ($LASTEXITCODE -eq 0) { Write-Host '止まっていません'; exit 1 }
+          # port-open.js の終了コード1は「ポートが閉じている=停止成功」。
+          # そのままステップの結果として漏れると失敗扱いになるため、明示的に成功で終える
+          exit 0
   linux:
     runs-on: ubuntu-latest
     steps:
