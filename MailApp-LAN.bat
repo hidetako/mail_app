@@ -49,6 +49,12 @@ if exist lan-pin.txt set /p LAN_PIN=<lan-pin.txt
 if not "%LAN_PIN%"=="" goto :have_pin
 
 :ask_pin
+rem Started with no visible window? Never wait for input - nobody can type.
+if defined NO_PAUSE (
+  echo No PIN is saved yet, and this window is hidden, so it cannot be typed here.
+  echo Run MailApp-LAN.bat directly once to set the PIN, then use the icon again.
+  exit /b 1
+)
 set "LAN_PIN="
 set /p LAN_PIN=Set a PIN for access from other devices, for example 1234:
 if "%LAN_PIN%"=="" (

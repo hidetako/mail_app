@@ -23,7 +23,9 @@ if errorlevel 1 (echo     NG  Node.js が見つかりません) else (for /f %%v
 for /f "tokens=*" %%c in ('git log -1 --format^=%%h 2^>nul') do echo     コミット %%c
 echo.
 echo [4] いま動いているか（ポート3000）
-netstat -ano | findstr /r /c:"TCP .*:3000 .*LISTENING" || echo     動いていません
+set RUNNING=0
+for /f "tokens=*" %%L in ('netstat -ano ^| findstr /r /c:"TCP .*:3000 .*LISTENING"') do set RUNNING=1
+if "%RUNNING%"=="1" (echo     動いています) else (echo     動いていません)
 echo.
 echo [5] スクリプト実行（wscript）が使えるか
 if exist "%WINDIR%\System32\wscript.exe" (echo     OK  wscript.exe があります) else (echo     NG  wscript.exe がありません)
