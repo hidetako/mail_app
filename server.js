@@ -26,6 +26,41 @@ const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替�
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const CONTACTS_PATH = path.join(DATA_DIR, 'contacts.json');
 
+// ---- 動作ログをファイルにも残す ----
+// 「あのとき同期に失敗した理由」などを後から調べられるように、
+// 画面(コンソール)への出力を日付ごとのファイルにも書き足す。
+// 古いログは起動時に自動で削除する
+const LOG_DIR = path.join(DATA_DIR, 'logs');
+const LOG_KEEP_DAYS = 14;
+
+function appendLogLine(line) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    fs.appendFileSync(path.join(LOG_DIR, `mailapp-${day}.log`), line + '\n');
+  } catch {}
+}
+
+for (const level of ['log', 'error']) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    orig(...args);
+    const text = args
+      .map((a) => (a instanceof Error ? a.stack : typeof a === 'object' ? JSON.stringify(a) : String(a)))
+      .join(' ');
+    appendLogLine(`${new Date().toLocaleString('ja-JP')} ${level === 'error' ? '[エラー] ' : ''}${text}`);
+  };
+}
+
+try {
+  for (const f of fs.readdirSync(LOG_DIR)) {
+    const m = f.match(/^mailapp-(\d{4}-\d{2}-\d{2})\.log$/);
+    if (m && Date.now() - new Date(m[1]).getTime() > LOG_KEEP_DAYS * 86400000) {
+      fs.rmSync(path.join(LOG_DIR, f), { force: true });
+    }
+  }
+} catch {}
+
 const app = express();
 app.use(express.json({ limit: '30mb' }));
 
@@ -356,7 +391,9 @@ async function pop3RefreshInto(account, dir, index) {
   let pendingDirty = false;
   await withPop3(account, async (client) => {
     const list = await client.uidl();
-    const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-100); // 初回は新しい100件まで
+    // 一度に取り込むのは新しい順にこの件数まで(初回のみ時間がかかる。
+    // 積み残しは次回の受信で順に取り込まれる)
+    const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-POP3_FETCH_BATCH);
     for (const e of fresh) {
       const raw = await client.retr(e.num);
       const parsed = await simpleParser(raw);
@@ -792,6 +829,7 @@ function importContacts(parsedContacts) {
       id: crypto.randomUUID(),
       name: (c.name || '').trim() || email,
       email,
+      updatedAt: Date.now(),
     });
     added++;
   }
@@ -1149,6 +1187,65 @@ function applyRemoteDrafts(config, doc) {
   return dirty;
 }
 
+// ---- 連絡先の同期(1件ごとの突き合わせ) ----
+// 以前は「アドレス帳を丸ごと新しい方で置き換え」だったため、2台のPCで
+// ほぼ同時に別の連絡先を編集すると片方の変更が消えた。1件ごとに
+// 「最後に編集した時刻(updatedAt)」の新しい方を残す方式にする。
+// 削除は記録(contactTombstones)を持ち回って全PCへ伝える
+
+const contactTime = (c) => c?.updatedAt || 0;
+
+function addContactTombstones(ids) {
+  const config = loadConfig();
+  const tombs = { ...(config.contactTombstones || {}) };
+  for (const id of ids) tombs[id] = Date.now();
+  config.contactTombstones = capTombstones(tombs);
+  saveConfig(config);
+}
+
+function mergeContactLists(a, b, tombsIn) {
+  const tombs = { ...(tombsIn || {}) };
+  const byId = new Map();
+  const byEmail = new Map();
+  const add = (raw) => {
+    if (!raw?.id || !raw.email) return;
+    const c = { tags: [], memo: '', ...raw };
+    const idHit = byId.get(c.id);
+    if (idHit) {
+      if (contactTime(c) > contactTime(idHit)) Object.assign(idHit, c);
+      return;
+    }
+    const key = c.email.toLowerCase();
+    const eHit = byEmail.get(key);
+    if (eHit) {
+      // 同じ相手を別々のPCで登録していた場合: idの小さい方に寄せて1件に統一
+      // (両方のPCが同じ結論になるよう、選び方を決め打ちにする)
+      const keepId = eHit.id < c.id ? eHit.id : c.id;
+      const dropId = keepId === eHit.id ? c.id : eHit.id;
+      const fields = contactTime(c) > contactTime(eHit) ? c : eHit;
+      tombs[dropId] = Math.max(tombs[dropId] || 0, Math.max(contactTime(c), contactTime(eHit)) + 1);
+      byId.delete(eHit.id);
+      Object.assign(eHit, fields, { id: keepId });
+      byId.set(keepId, eHit);
+      return;
+    }
+    const copy = { ...c };
+    byId.set(copy.id, copy);
+    byEmail.set(key, copy);
+  };
+  for (const c of a || []) add(c);
+  for (const c of b || []) add(c);
+  // 削除の適用。削除の記録より後に編集されていれば、編集の方を残す
+  for (const [id, ts] of Object.entries(tombs)) {
+    const c = byId.get(id);
+    if (c && ts >= contactTime(c)) {
+      byId.delete(id);
+      byEmail.delete(c.email.toLowerCase());
+    }
+  }
+  return { contacts: sortContacts([...byId.values()]), tombs: capTombstones(tombs) };
+}
+
 // ---- パスワードの同期(暗号化) ----
 // パスワードはそのままでは同期文書に載せない。「共通アカウントのパスワードを
 // 知っているPCだけが復号できる」ように、同期経由アカウント自身のパスワードを
@@ -1310,10 +1407,24 @@ async function pullFromClient(client, viaAccount) {
         changed = true;
       }
     }
-    if ((remote.contacts || 0) > stamps.contacts && Array.isArray(doc.contacts)) {
-      saveContacts(sortContacts(doc.contacts.map((c) => ({ tags: [], memo: '', ...c }))));
-      stamps.contacts = remote.contacts;
-      changed = true;
+    if (Array.isArray(doc.contacts)) {
+      const beforeJson = JSON.stringify(loadContacts());
+      const merged = mergeContactLists(loadContacts(), doc.contacts, {
+        ...(doc.contactsDeleted || {}),
+        ...(config.contactTombstones || {}),
+      });
+      if (JSON.stringify(merged.contacts) !== beforeJson) {
+        saveContacts(merged.contacts);
+        changed = true;
+      }
+      if (JSON.stringify(merged.tombs) !== JSON.stringify(config.contactTombstones || {})) {
+        config.contactTombstones = merged.tombs;
+        changed = true;
+      }
+      if ((remote.contacts || 0) > stamps.contacts) {
+        stamps.contacts = remote.contacts;
+        changed = true;
+      }
     }
     if ((remote.ai || 0) > stamps.ai && Array.isArray(doc.aiPatterns) && doc.aiPatterns.length) {
       if (!config.ai) config.ai = {};
@@ -1432,10 +1543,15 @@ async function pushToClient(client, account) {
           : localStamps.signatures || 0,
       },
       accounts: [...localDefs, ...remoteOnlyDefs],
-      contacts:
-        remoteNewer('contacts') && Array.isArray(remoteDoc?.contacts)
-          ? remoteDoc.contacts
-          : loadContacts(),
+      // 連絡先は丸ごと置き換えず、サーバー上の一覧と1件ごとに突き合わせる
+      contacts: mergeContactLists(loadContacts(), remoteDoc?.contacts, {
+        ...(remoteDoc?.contactsDeleted || {}),
+        ...(config.contactTombstones || {}),
+      }).contacts,
+      contactsDeleted: mergeContactLists(loadContacts(), remoteDoc?.contacts, {
+        ...(remoteDoc?.contactsDeleted || {}),
+        ...(config.contactTombstones || {}),
+      }).tombs,
       aiPatterns:
         remoteNewer('ai') && Array.isArray(remoteDoc?.aiPatterns) && remoteDoc.aiPatterns.length
           ? remoteDoc.aiPatterns
@@ -1802,6 +1918,22 @@ app.get('/api/contacts', (req, res) => {
   res.json(loadContacts());
 });
 
+// アドレス帳のCSV書き出し(バックアップ用。Excelでそのまま開ける)
+app.get('/api/contacts/export.csv', (req, res) => {
+  const rows = [['名前', 'メールアドレス', 'グループ', 'メモ']];
+  for (const c of loadContacts()) {
+    rows.push([c.name || '', c.email || '', (c.tags || []).join('; '), c.memo || '']);
+  }
+  const esc = (v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+  const csv = '\uFEFF' + rows.map((r) => r.map(esc).join(',')).join('\r\n');
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set(
+    'Content-Disposition',
+    contentDisposition(`アドレス帳-${new Date().toISOString().slice(0, 10)}.csv`)
+  );
+  res.send(csv);
+});
+
 function normalizePhoto(photo) {
   const p = String(photo || '');
   // dataURL形式の小さな画像のみ許可(~300KB)
@@ -1828,6 +1960,7 @@ app.post('/api/contacts', (req, res) => {
     tags: normalizeTags(tags),
     memo: String(memo || '').trim(),
     photo: normalizePhoto(photo),
+    updatedAt: Date.now(),
   };
   contacts.push(contact);
   saveContacts(sortContacts(contacts));
@@ -1855,6 +1988,7 @@ app.put('/api/contacts/:id', (req, res) => {
   contact.tags = normalizeTags(tags);
   contact.memo = String(memo || '').trim();
   if (photo !== undefined) contact.photo = normalizePhoto(photo);
+  contact.updatedAt = Date.now();
   saveContacts(sortContacts(contacts));
   markSync('contacts');
   res.json(contact);
@@ -1870,6 +2004,7 @@ app.post('/api/contacts/bulk', (req, res) => {
   const idSet = new Set(ids);
   if (action === 'delete') {
     contacts = contacts.filter((c) => !idSet.has(c.id));
+    addContactTombstones(ids); // 同期で復活しないように削除を記録
   } else if (action === 'tag-add' || action === 'tag-remove') {
     const t = String(tag || '').trim();
     if (!t) return res.status(400).json({ error: 'タグ名を入力してください' });
@@ -1878,6 +2013,7 @@ app.post('/api/contacts/bulk', (req, res) => {
       c.tags = action === 'tag-add'
         ? normalizeTags([...(c.tags || []), t])
         : (c.tags || []).filter((x) => x !== t);
+      c.updatedAt = Date.now();
     }
   } else {
     return res.status(400).json({ error: '不明な操作です' });
@@ -1893,6 +2029,7 @@ app.delete('/api/contacts/:id', (req, res) => {
   if (filtered.length === contacts.length) {
     return res.status(404).json({ error: '連絡先が見つかりません' });
   }
+  addContactTombstones([req.params.id]); // 同期で復活しないように削除を記録
   saveContacts(filtered);
   markSync('contacts');
   res.json({ ok: true });
@@ -2066,6 +2203,8 @@ const POP3_FOLDERS = [
   { path: 'Sent', name: '送信済み', delimiter: '/', specialUse: '\\Sent' },
   { path: 'Trash', name: 'ゴミ箱', delimiter: '/', specialUse: '\\Trash' },
 ];
+
+const POP3_FETCH_BATCH = Number(process.env.POP3_FETCH_BATCH) || 1000;
 
 function pop3Folder(entry) {
   return entry.folder || 'INBOX';
@@ -3360,6 +3499,88 @@ app.get('/api/needs-reply', async (req, res, next) => {
   }
 });
 
+// ---- 全アカウント横断の検索 ----
+// すべてのアカウントの受信トレイと送信済みを一度に検索する。
+// アカウントごとに並列で問い合わせ、失敗したアカウントは飛ばして続ける
+
+async function searchAccountAll(account, q, unseenOnly) {
+  const summary = accountSummary(account);
+  if (isPop3(account)) {
+    // POP3 は取り込み済みのメールから探す(全フォルダ)
+    const index = loadPop3Index(account.id);
+    const out = [];
+    for (const folder of ['INBOX', 'Sent', 'Trash']) {
+      for (const m of filterPop3Entries(account, index, q, unseenOnly, folder)) {
+        out.push({
+          uid: m.uid,
+          subject: m.subject,
+          from: m.from,
+          to: m.to,
+          date: m.date,
+          seen: Boolean(m.seen),
+          flagged: Boolean(m.flagged),
+          needsReply: Boolean(m.needsReply),
+          hasAttachment: Boolean(m.hasAttachment),
+          mailbox: folder,
+          account: summary,
+        });
+      }
+    }
+    return out;
+  }
+  return withImapAccount(account, async (client) => {
+    const out = [];
+    const boxes = ['INBOX'];
+    const list = await client.list();
+    const sent =
+      list.find((b) => b.specialUse === '\\Sent') || list.find((b) => /sent/i.test(b.path));
+    if (sent) boxes.push(sent.path);
+    for (const box of boxes) {
+      const lock = await client.getMailboxLock(box);
+      try {
+        let found = await searchImapUids(client, q, unseenOnly);
+        if (q) {
+          const attUids = await searchAttachmentUids(client, q);
+          found = [...new Set([...found, ...attUids])];
+        }
+        const uids = found.slice(-100); // アカウント×フォルダごとに新しい100件まで
+        if (uids.length) {
+          const rows = await fetchListMessages(client, account.id, box, uids.join(','), true);
+          out.push(...rows.map((m) => ({ ...m, mailbox: box, account: summary })));
+        }
+      } finally {
+        lock.release();
+      }
+    }
+    return out;
+  });
+}
+
+app.get('/api/search-all', async (req, res, next) => {
+  const q = String(req.query.q || '').trim();
+  const unseenOnly = req.query.unseen === '1';
+  try {
+    if (!q && !unseenOnly) return res.json({ total: 0, page: 1, pageSize: 300, messages: [] });
+    const config = loadConfig();
+    const targets = config.accounts.filter((a) => a.pass);
+    const results = await Promise.all(
+      targets.map((a) =>
+        searchAccountAll(a, q, unseenOnly).catch((err) => {
+          console.log(`横断検索に失敗 (${a.email || a.user}): ${err.message}`);
+          return [];
+        })
+      )
+    );
+    const messages = results
+      .flat()
+      .sort((a, b) => new Date(b.date) - new Date(a.date))
+      .slice(0, 300);
+    res.json({ total: messages.length, page: 1, pageSize: 300, messages });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---- 未読件数 ----
 
 app.get('/api/unread-counts', async (req, res) => {
@@ -3404,6 +3625,17 @@ app.use((err, req, res, next) => {
 
 // 既定のブラウザでURLを開く(NO_BROWSER=1 で抑止)
 const { openBrowser } = require('./lib/open-browser');
+
+// 予期しないエラーの扱い: 非同期の取りこぼしは記録して動作を続け、
+// 本当に続行できないエラーは記録してから終了する
+// (起動用スクリプト(scripts/start.js)経由なら自動で立ち上げ直される)
+process.on('unhandledRejection', (err) => {
+  console.error('処理されなかったエラー(動作は継続します):', err?.stack || err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('致命的なエラーのため終了します:', err?.stack || err);
+  process.exit(1);
+});
 
 const HOST = process.env.HOST || '127.0.0.1';
 

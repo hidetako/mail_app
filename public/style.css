@@ -1341,4 +1341,24 @@ body.dark .thread-count { background: #2c2c34; border-color: var(--border); }
   pointer-events: none;
   z-index: 100;
 }
-#toast.show { opacity: 1; }
+#toast.show { opacity: 1; pointer-events: auto; }
+#toast .toast-action {
+  margin-left: 12px;
+  padding: 3px 12px;
+  border: 1px solid #ffffff66;
+  border-radius: 6px;
+  background: transparent;
+  color: #7fc0ff;
+  font-weight: 600;
+  cursor: pointer;
+}
+#toast .toast-action:hover { background: #ffffff22; }
+#search-scope {
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12px;
+}
+body.dark #search-scope { background: var(--bg-pane); }

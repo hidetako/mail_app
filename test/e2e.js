@@ -388,6 +388,11 @@ async function imapCheck(fn) {
     executablePath: chromiumExecutable(),
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  // 削除の「元に戻す」猶予はテストでは無効にする(各テストが即時削除を前提のため)。
+  // 猶予つきの動きはセクション56で明示的に有効化して検証する
+  await page.context().addInitScript(() => {
+    window.undoDelayMs = 0;
+  });
   page.on('dialog', (d) => d.accept()); // confirm() は常に OK
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -4075,6 +4080,221 @@ async function imapCheck(fn) {
     assert(
       startCode === 0 && startOut.includes('すでに起動しています'),
       `起動口も二度目は画面を開くだけで終わる (終了コード: ${startCode})`
+    );
+
+    console.log('== 56. 削除の「元に戻す」 ==');
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: ayamari@example.co.jp',
+          `To: ${USER}`,
+          'Subject: UndoTarget mail',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          '誤って削除しても戻せる',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    await page.fill('#mail-search', 'UndoTarget');
+    await page.waitForSelector('#list-items tr:has-text("UndoTarget mail")', { timeout: 15000 });
+    await page.evaluate(() => {
+      window.undoDelayMs = 6000;
+    });
+    await page.click('#list-items tr:has-text("UndoTarget mail")');
+    await page.waitForSelector('#delete-btn', { timeout: 10000 });
+    await page.click('#delete-btn');
+    await page.waitForFunction(
+      () => !document.querySelector('#list-items tr[data-uid]'),
+      null,
+      { timeout: 5000 }
+    );
+    assert(true, '削除すると確認なしですぐ一覧から消える');
+    const undoVisible = await page.evaluate(() => {
+      const btn = document.querySelector('#toast .toast-action');
+      return btn ? btn.textContent : '';
+    });
+    assert(undoVisible.includes('元に戻す'), `「元に戻す」ボタンが出る (実際: ${undoVisible})`);
+    const onServerDuringUndo = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        return ((await client.search({ subject: 'UndoTarget' })) || []).length;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(onServerDuringUndo === 1, '猶予の間はサーバーからまだ消えていない');
+    await page.click('#toast .toast-action');
+    await page.waitForSelector('#list-items tr:has-text("UndoTarget mail")', { timeout: 10000 });
+    assert(true, '「元に戻す」でメールが一覧に戻る');
+    // 今度は取り消さずに、短い猶予で本当に削除されるのを確かめる
+    await page.evaluate(() => {
+      window.undoDelayMs = 700;
+    });
+    await page.click('#list-items tr:has-text("UndoTarget mail")');
+    await page.waitForSelector('#delete-btn', { timeout: 10000 });
+    await page.click('#delete-btn');
+    await page.waitForFunction(
+      () => !document.querySelector('#list-items tr[data-uid]'),
+      null,
+      { timeout: 5000 }
+    );
+    await page.waitForTimeout(2500);
+    const onServerAfter = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        return ((await client.search({ subject: 'UndoTarget' })) || []).length;
+      } finally {
+        lock.release();
+      }
+    });
+    assert(onServerAfter === 0, '猶予が過ぎると実際に削除される(ゴミ箱へ)');
+    await page.evaluate(() => {
+      window.undoDelayMs = 0;
+    });
+    await page.fill('#mail-search', '');
+
+    console.log('== 57. 全アカウント横断の検索 ==');
+    // 2つのアカウントの受信トレイと、送信済みフォルダに同じ言葉のメールを用意
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: a@example.co.jp',
+          `To: ${USER}`,
+          'Subject: CrossSearch alpha inbox1',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'first',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+      await client.append(
+        'Sent',
+        [
+          `From: ${USER}`,
+          'To: b@example.co.jp',
+          'Subject: CrossSearch alpha sentbox',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'sent one',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    {
+      const c2 = new ImapFlow({
+        host: '127.0.0.1',
+        port: 3141,
+        secure: false,
+        auth: { user: 'user2@example.org', pass: 'pass2' },
+        logger: false,
+      });
+      await c2.connect();
+      await c2.append(
+        'INBOX',
+        [
+          'From: c@example.co.jp',
+          'To: user2@example.org',
+          'Subject: CrossSearch alpha inbox2',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'second account',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+      await c2.logout();
+    }
+    await page.selectOption('#search-scope', 'all');
+    await page.fill('#mail-search', 'CrossSearch alpha');
+    await page.waitForFunction(
+      () =>
+        [...document.querySelectorAll('#list-items tr[data-uid]')].filter((r) =>
+          r.textContent.includes('CrossSearch alpha')
+        ).length >= 3,
+      null,
+      { timeout: 20000 }
+    );
+    const crossInfo = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('#list-items tr[data-uid]')];
+      return {
+        subjects: rows.map((r) => r.children[4].textContent.trim()),
+        accounts: [...new Set((state.loadedMessages || []).map((m) => m.account?.email))],
+        mailboxes: [...new Set((state.loadedMessages || []).map((m) => m.mailbox))],
+      };
+    });
+    assert(
+      crossInfo.accounts.includes(USER) && crossInfo.accounts.includes('user2@example.org'),
+      `複数アカウントの結果がまとめて出る (実際: ${crossInfo.accounts.join(', ')})`
+    );
+    assert(
+      crossInfo.subjects.some((s) => s.includes('sentbox')),
+      `送信済みフォルダのメールも見つかる (実際: ${crossInfo.subjects.join(' / ')})`
+    );
+    // 開けることも確認(アカウント・フォルダをまたいでも本文が出る)
+    await page.click('#list-items tr:has-text("CrossSearch alpha inbox2")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 15000 });
+    const crossBody = await page.textContent('#preview-pane');
+    assert(crossBody.includes('second account'), '横断検索の結果からメールを開ける');
+    await page.selectOption('#search-scope', 'folder');
+    await page.fill('#mail-search', '');
+
+    console.log('== 58. 連絡先は1件ごとに同期される(同時編集・削除の伝播) ==');
+    // PC-A と PC-B で別々の連絡先をほぼ同時に編集しても、両方の変更が残る
+    const contactsA58 = await httpJson(APP_PORT, '/api/contacts');
+    const hanako58 = contactsA58.find((c) => c.email === 'hanako@example.jp');
+    await httpJson(APP_PORT, `/api/contacts/${hanako58.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...hanako58, memo: 'PC-Aで書いたメモ' }),
+    });
+    const contactsB58 = await httpJson(3998, '/api/contacts');
+    const ichiroOnB = contactsB58.find((c) => c.email === 'ichiro@example.jp');
+    await httpJson(3998, `/api/contacts/${ichiroOnB.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...ichiroOnB, name: '一郎(PC-B改名)' }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const afterA58 = await httpJson(APP_PORT, '/api/contacts');
+    const afterB58 = await httpJson(3998, '/api/contacts');
+    assert(
+      afterA58.find((c) => c.email === 'hanako@example.jp')?.memo === 'PC-Aで書いたメモ' &&
+        afterA58.find((c) => c.email === 'ichiro@example.jp')?.name === '一郎(PC-B改名)',
+      'ほぼ同時の編集でも両方の変更が PC-A に残る'
+    );
+    assert(
+      afterB58.find((c) => c.email === 'hanako@example.jp')?.memo === 'PC-Aで書いたメモ' &&
+        afterB58.find((c) => c.email === 'ichiro@example.jp')?.name === '一郎(PC-B改名)',
+      'ほぼ同時の編集でも両方の変更が PC-B に残る'
+    );
+    // 削除も全PCへ伝わる(以前は各PCで削除が必要だった)
+    const delTarget58 = afterB58.find((c) => c.email === 'sync@example.com');
+    if (delTarget58) {
+      await fetch(`http://localhost:3998/api/contacts/${delTarget58.id}`, { method: 'DELETE' });
+    }
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const afterDel58 = await httpJson(APP_PORT, '/api/contacts');
+    assert(
+      !afterDel58.some((c) => c.email === 'sync@example.com'),
+      'PC-B で削除した連絡先が PC-A からも消える(削除の同期)'
+    );
+
+    console.log('== 59. アドレス帳のCSVエクスポート ==');
+    const csvRes = await fetch(`http://localhost:${APP_PORT}/api/contacts/export.csv`);
+    const csvBuf = Buffer.from(await csvRes.arrayBuffer());
+    const csvText = csvBuf.toString('utf8').replace(/^\uFEFF/, '');
+    assert(
+      csvRes.status === 200 &&
+        csvBuf[0] === 0xef &&
+        csvBuf[1] === 0xbb &&
+        csvBuf[2] === 0xbf &&
+        csvText.startsWith('名前,メールアドレス,グループ,メモ') &&
+        csvText.includes('hanako@example.jp') &&
+        csvText.includes('PC-Aで書いたメモ'),
+      `全連絡先がCSVで書き出される (${csvText.split('\n').length - 1}行)`
     );
 
     // バージョン表示(更新の反映確認用)

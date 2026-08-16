@@ -137,5 +137,32 @@ function ask(question) {
   update();
   ensureDeps();
   if (lan) await prepareLan();
-  require(path.join(root, 'server.js')); // 更新後の内容で起動する
+  supervise();
 })();
+
+// 本体を子プロセスとして起動し、不意に落ちたら自動で立ち上げ直す。
+// 意図的な停止(終了コード0)や外部からの停止(シグナル)ではそのまま終わる
+function supervise() {
+  const { spawn } = require('child_process');
+  let recentCrashes = [];
+  const launch = () => {
+    const child = spawn(process.execPath, [path.join(root, 'server.js')], {
+      cwd: root,
+      stdio: 'inherit',
+      env: process.env, // prepareLan で設定した HOST / LAN_PIN も引き継ぐ
+    });
+    child.on('exit', (code, signal) => {
+      if (code === 0 || signal) process.exit(code || 0);
+      const now = Date.now();
+      recentCrashes = recentCrashes.filter((ts) => now - ts < 10 * 60 * 1000);
+      recentCrashes.push(now);
+      if (recentCrashes.length > 5) {
+        console.log('短時間に何度も停止したため、自動での立ち上げ直しをやめます。');
+        process.exit(1);
+      }
+      console.log('アプリが停止しました。3秒後に立ち上げ直します…');
+      setTimeout(launch, 3000);
+    });
+  };
+  launch();
+}

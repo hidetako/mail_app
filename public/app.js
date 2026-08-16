@@ -60,6 +60,7 @@ function loadUi() {
     mailCols: {}, // 一覧の列幅 {subject, corr, date}(px)。未設定は自動
     smartViews: { needsReply: true }, // 表示する統合ビュー(全アカウント横断)
     smartCollapsed: false, // 統合トレイの下のビューを折りたたむか
+    searchScope: 'folder', // 検索の範囲: このフォルダ / 全アカウント
     ...ui,
   };
   if (!state.ui.mailCols || typeof state.ui.mailCols !== 'object') state.ui.mailCols = {};
@@ -89,6 +90,8 @@ function applyTheme() {
   // ステータスバーの下に空白が出る(拡大時ははみ出す)。高さを逆数で補正する
   document.body.style.height = z === 1 ? '' : `calc(100vh / ${z})`;
   $('#thread-btn').classList.toggle('filter-on', Boolean(state.ui.threading));
+  const scopeSel = $('#search-scope');
+  if (scopeSel) scopeSel.value = state.ui.searchScope || 'folder';
 }
 
 function saveUi() {
@@ -223,7 +226,7 @@ async function api(path, options = {}) {
   return data;
 }
 
-function toast(message) {
+function toast(message, opts = {}) {
   let el = $('#toast');
   if (!el) {
     el = document.createElement('div');
@@ -231,8 +234,20 @@ function toast(message) {
     document.body.appendChild(el);
   }
   el.textContent = message;
+  if (opts.actionLabel) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action';
+    btn.textContent = opts.actionLabel;
+    btn.onclick = () => {
+      el.classList.remove('show');
+      if (opts.onAction) opts.onAction();
+    };
+    el.appendChild(btn);
+  }
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2500);
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => el.classList.remove('show'), opts.ms || 2500);
 }
 
 function setStatus(text) {
@@ -1177,6 +1192,90 @@ function renderAttachments(container, msg, accId, mailbox) {
   container.appendChild(box);
 }
 
+// ---- 削除の「元に戻す」 ----
+// 削除はすぐにはサーバーへ送らず、画面から消すだけにして数秒待つ。
+// その間に「元に戻す」を押せば取り消せる。時間が過ぎたら実際に削除する
+
+let pendingDelete = null; // { groups, keys(Set), timer }
+if (window.undoDelayMs === undefined) window.undoDelayMs = 6000;
+
+async function executeDelete(groups) {
+  let mode = 'trash';
+  await Promise.all(
+    groups.map(({ accId, mailbox, uids }) =>
+      api('/api/messages/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ account: accId, mailbox, uids }),
+      })
+        .then((r) => {
+          if (r.mode === 'purge') mode = 'purge';
+        })
+        .catch((err) => toast(`⚠️ ${err.message}`))
+    )
+  );
+  invalidateListCache();
+  refreshBadges();
+  return mode;
+}
+
+function flushPendingDelete() {
+  if (!pendingDelete) return Promise.resolve();
+  const pending = pendingDelete;
+  pendingDelete = null;
+  clearTimeout(pending.timer);
+  return executeDelete(pending.groups).then(() => {
+    state.loadedMessages = (state.loadedMessages || []).filter(
+      (m) => !pending.keys.has(`${msgAccountId(m)}:${m.uid}`)
+    );
+  });
+}
+
+async function requestDelete(groups, count) {
+  clearPreview();
+  if (!window.undoDelayMs) {
+    // 猶予なし(テスト用): 従来どおり先にサーバーへ反映してから描き直す
+    const mode = await executeDelete(groups);
+    toast(mode === 'trash' ? 'ゴミ箱に移動しました' : '完全に削除しました');
+    await loadMessages();
+    return;
+  }
+  await flushPendingDelete(); // 前の削除が保留中なら先に確定させる
+  const keys = new Set();
+  for (const g of groups) for (const uid of g.uids) keys.add(`${g.accId}:${uid}`);
+  pendingDelete = {
+    groups,
+    keys,
+    timer: setTimeout(() => flushPendingDelete(), window.undoDelayMs),
+  };
+  renderList();
+  updateMailBulkbar();
+  toast(`${count} 件を削除しました`, {
+    actionLabel: '元に戻す',
+    ms: window.undoDelayMs,
+    onAction: () => {
+      if (!pendingDelete) return;
+      clearTimeout(pendingDelete.timer);
+      pendingDelete = null;
+      renderList();
+      toast('元に戻しました');
+    },
+  });
+}
+
+// 画面を閉じるときに保留中の削除が消えないよう、確実に送ってから閉じる
+window.addEventListener('beforeunload', () => {
+  if (!pendingDelete) return;
+  for (const g of pendingDelete.groups) {
+    navigator.sendBeacon(
+      '/api/messages/bulk-delete',
+      new Blob([JSON.stringify({ account: g.accId, mailbox: g.mailbox, uids: g.uids })], {
+        type: 'application/json',
+      })
+    );
+  }
+  pendingDelete = null;
+});
+
 // ---- 直前の操作を一覧の再描画から守る ----
 // ★・↩・既読/未読を切り替えた直後に、それより前から取得中だった一覧が届くと、
 // 古い内容で上書きされてマークが消えたように見える。操作内容を覚えておき、
@@ -1435,7 +1534,9 @@ function threadKey(subject) {
 function renderList() {
   const tbody = $('#list-items');
   tbody.innerHTML = '';
-  const msgs = applyFlagOverrides(state.loadedMessages || []);
+  const msgs = applyFlagOverrides(state.loadedMessages || []).filter(
+    (m) => !pendingDelete || !pendingDelete.keys.has(`${msgAccountId(m)}:${m.uid}`)
+  );
   if (!msgs.length) {
     tbody.innerHTML = '<tr><td colspan="7" class="dim">メッセージはありません</td></tr>';
     return;
@@ -1495,7 +1596,7 @@ function listCacheKey() {
     : state.unified
       ? 'unified'
       : `${state.accountId}:${state.mailbox}`;
-  return `mailapp-list-${view}:${state.searchQ || ''}:${state.unreadOnly ? 1 : 0}`;
+  return `mailapp-list-${view}:${state.searchQ || ''}:${state.unreadOnly ? 1 : 0}:${state.ui.searchScope || 'folder'}`;
 }
 
 function saveListCache(messages, total) {
@@ -1551,7 +1652,13 @@ async function loadMessages(append = false) {
     setStatus('メッセージを受信中…');
   }
   try {
-    const data = state.special
+    const scopeAll =
+      state.ui.searchScope === 'all' && Boolean(state.searchQ || state.unreadOnly);
+    const data = scopeAll
+      ? await api(
+          `/api/search-all?q=${encodeURIComponent(state.searchQ)}${state.unreadOnly ? '&unseen=1' : ''}`
+        )
+      : state.special
       ? await api(`/api/smart/${encodeURIComponent(state.special)}`)
       : state.unified
         ? await api(`/api/unified?dummy=1${listQueryParams()}`)
@@ -1582,11 +1689,13 @@ async function loadMessages(append = false) {
       state.loadedCount < state.total
         ? `${state.loadedCount} / ${state.total} 件(スクロールで続きを読み込み)`
         : `全 ${state.total} 件`;
-    const viewLabel = state.special
-      ? SMART_VIEWS.find((v) => v.key === state.special)?.label || state.special
-      : state.unified
-        ? 'すべての受信トレイ'
-        : folderLabel();
+    const viewLabel = scopeAll
+      ? '全アカウントから検索'
+      : state.special
+        ? SMART_VIEWS.find((v) => v.key === state.special)?.label || state.special
+        : state.unified
+          ? 'すべての受信トレイ'
+          : folderLabel();
     setStatus(`${viewLabel}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`);
   } catch (err) {
     if (!append) {
@@ -1683,28 +1792,11 @@ $('#mail-bulk-unread').onclick = () => {
 $('#mail-bulk-delete').onclick = async () => {
   const n = state.selectedMsgs.size;
   if (mailBulkBusy) return;
-  if (!confirm(`選択した ${n} 件のメールを削除しますか?(通常はゴミ箱へ移動します)`)) return;
-  let mode = 'trash';
-  const ok = await runMailBulk(`${n} 件を削除中…`, async () => {
-    await Promise.all(
-      selectedUidsByAccount().map(({ accId, mailbox, uids }) =>
-        api('/api/messages/bulk-delete', {
-          method: 'POST',
-          body: JSON.stringify({ account: accId, mailbox, uids }),
-        })
-          .then((r) => {
-            if (r.mode === 'purge') mode = 'purge';
-          })
-          .catch((err) => toast(`⚠️ ${err.message}`))
-      )
-    );
+  const groups = selectedUidsByAccount();
+  await runMailBulk(`${n} 件を削除中…`, async () => {
     state.selectedMsgs.clear();
-    clearPreview();
-    invalidateListCache();
-    await loadMessages();
-    refreshBadges();
+    await requestDelete(groups, n);
   });
-  if (ok) toast(mode === 'trash' ? `${n} 件をゴミ箱に移動しました` : `${n} 件を完全に削除しました`);
 };
 
 // スクロールで過去のメールを追加読み込み(無限スクロール)
@@ -1715,6 +1807,13 @@ $('#list-scroll').addEventListener('scroll', () => {
   state.page++;
   loadMessages(true);
 });
+
+// 検索の範囲(このフォルダ / 全アカウント)
+$('#search-scope').onchange = () => {
+  state.ui.searchScope = $('#search-scope').value;
+  saveUi();
+  if (state.searchQ || state.unreadOnly) loadMessages();
+};
 
 // 検索(入力後少し待ってから実行)
 let searchTimer = null;
@@ -1894,18 +1993,8 @@ async function openMessage(msgMeta, rowEl) {
       refreshRowFlags(msgMeta);
       toast('未読にしました(他のPCにも同期されます)');
     };
-    $('#delete-btn').onclick = async () => {
-      if (!confirm('このメッセージを削除しますか?(通常はゴミ箱へ移動します)')) return;
-      const r = await api(
-        `/api/messages/${msg.uid}?account=${encodeURIComponent(accId)}` +
-          `&mailbox=${encodeURIComponent(mailbox)}`,
-        { method: 'DELETE' }
-      );
-      clearPreview();
-      toast(r.mode === 'trash' ? 'ゴミ箱に移動しました' : '完全に削除しました');
-      invalidateListCache();
-      loadMessages();
-    };
+    $('#delete-btn').onclick = () =>
+      requestDelete([{ accId, mailbox, uids: [msg.uid] }], 1);
   } catch (err) {
     view.innerHTML = `<div class="placeholder">⚠️ ${escapeHtml(err.message)}</div>`;
   }
@@ -3916,6 +4005,12 @@ async function afterImport(r) {
 $('#refresh-btn').onclick = () => loadMessages();
 $('#compose-btn').onclick = () => openCompose();
 $('#settings-btn').onclick = () => openSettings();
+$('#export-contacts-btn').onclick = () =>
+  saveAttachment(
+    '/api/contacts/export.csv',
+    `アドレス帳-${new Date().toISOString().slice(0, 10)}.csv`,
+    null
+  );
 
 $('#notify-toggle').onchange = async (e) => {
   if (e.target.checked) {

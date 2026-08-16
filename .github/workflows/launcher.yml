@@ -1,0 +1,67 @@
+# 起動まわりの確認を Windows と Linux の両方で行う。
+# (バッチ・起動スクリプトはこれまで自動テストの対象外で、
+#  Windows でだけ起きる不具合を見逃していたため)
+# ブラウザを使う本体のE2E(test/e2e.js)は各PCでの実行を前提としており、
+# ここでは「起動して応答すること」「二度目は静かに終わること」だけを見る。
+name: launcher
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: MailApp.bat で起動できる
+        shell: pwsh
+        run: |
+          $env:NO_PAUSE = '1'
+          $env:NO_BROWSER = '1'
+          $env:NO_UPDATE = '1'
+          $env:SYNC_DISABLED = '1'
+          Start-Process cmd -ArgumentList '/c','MailApp.bat' -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..60) {
+            Start-Sleep -Seconds 2
+            node scripts/port-open.js
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+          }
+          if (-not $ok) {
+            Get-Content mailapp-start.log -ErrorAction SilentlyContinue
+            exit 1
+          }
+      - name: 二度目の起動は静かに終わる
+        shell: pwsh
+        run: |
+          $env:NO_BROWSER = '1'
+          $env:NO_UPDATE = '1'
+          node scripts/start.js
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: MailApp-Stop.bat で止まる
+        shell: pwsh
+        run: |
+          cmd /c MailApp-Stop.bat
+          Start-Sleep -Seconds 2
+          node scripts/port-open.js
+          if ($LASTEXITCODE -eq 0) { Write-Host '止まっていません'; exit 1 }
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: 起動スクリプトで起動・応答・停止
+        run: |
+          NO_UPDATE=1 NO_BROWSER=1 SYNC_DISABLED=1 node scripts/start.js &
+          for i in $(seq 1 60); do
+            sleep 2
+            if node scripts/port-open.js; then ok=1; break; fi
+          done
+          test "$ok" = 1
+          NO_BROWSER=1 node scripts/start.js  # 二度目は「すでに起動しています」で終わる
+          kill %1 || true
+          pkill -f 'server\.js' || true

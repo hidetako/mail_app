@@ -31,6 +31,10 @@
     </button>
     <input type="search" id="mail-search" class="mail-only"
            placeholder="🔍 検索(件名・差出人・本文)">
+    <select id="search-scope" class="mail-only" title="検索する範囲">
+      <option value="folder">このフォルダ</option>
+      <option value="all">全アカウント</option>
+    </select>
     <button id="filter-unread" class="tool mail-only" title="未読メールだけを表示">
       <span class="icon">●</span>未読のみ
     </button>
@@ -45,6 +49,10 @@
     </button>
     <button id="new-contact-btn" class="tool abook-only">
       <span class="icon">👤</span>新しい連絡先
+    </button>
+    <button id="export-contacts-btn" class="tool abook-only"
+      title="アドレス帳全体をCSVファイルに保存します(Excelで開けます)">
+      <span class="icon">⬇</span>エクスポート
     </button>
     <input type="search" id="contact-search" class="abook-only" placeholder="連絡先を検索…">
     <div class="spacer"></div>
