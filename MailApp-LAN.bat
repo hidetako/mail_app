@@ -26,6 +26,9 @@ rem Auto-update to the latest version on every launch (skipped if git is missing
 where git >nul 2>nul
 if errorlevel 1 goto :skip_update
 if not exist .git goto :skip_update
+rem Never let git wait for a password prompt (it would hang a hidden window)
+set GIT_TERMINAL_PROMPT=0
+set GCM_INTERACTIVE=never
 echo Checking for updates...
 rem npm install rewrites package-lock.json, which blocks git pull.
 rem Drop that local change so updates never get stuck.
