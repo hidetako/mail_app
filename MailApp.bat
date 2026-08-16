@@ -19,6 +19,14 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem If the app is already running, just open the window and quit.
+rem (No update, no second server - clicking the icon twice is safe.)
+netstat -ano | findstr /r /c:"TCP .*:3000 .*LISTENING" >nul 2>nul
+if not errorlevel 1 (
+  node scripts\open-window.js
+  exit /b
+)
+
 rem Auto-update to the latest version on every launch (skipped if git is missing)
 where git >nul 2>nul
 if not errorlevel 1 if exist .git (

@@ -4014,6 +4014,44 @@ async function imapCheck(fn) {
       meanProxy.close();
     }
 
+    console.log('== 55. アイコンの二度押しでも固まらない ==');
+    // すでに動いている状態でもう一度起動しても、エラーで止まらず、
+    // 画面を開くだけで静かに終わること(先に動いている方は止まらない)
+    const dupDir = path.join(tmp, 'dataDup');
+    fs.mkdirSync(dupDir, { recursive: true });
+    const dupStart = Date.now();
+    const dup = spawn('node', [path.join(ROOT, 'server.js')], {
+      env: {
+        ...process.env,
+        PORT: String(APP_PORT),
+        DATA_DIR: dupDir,
+        HOME: dupDir,
+        NO_BROWSER: '1',
+        SYNC_DISABLED: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let dupOut = '';
+    dup.stdout.on('data', (d) => (dupOut += d));
+    const dupCode = await new Promise((resolve) => {
+      dup.on('exit', resolve);
+      setTimeout(() => {
+        dup.kill();
+        resolve('timeout');
+      }, 20000);
+    });
+    const dupMs = Date.now() - dupStart;
+    assert(
+      dupCode === 0 && dupOut.includes('すでに起動しています'),
+      `2回目の起動は「すでに起動しています」で静かに終わる (終了コード: ${dupCode})`
+    );
+    assert(dupMs < 15000, `待たされずに終わる (実際: ${dupMs}ms)`);
+    const aliveAfterDup = await httpJson(APP_PORT, '/api/config');
+    assert(
+      Array.isArray(aliveAfterDup.accounts),
+      '先に動いているアプリは止まらない(二重起動で壊れない)'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

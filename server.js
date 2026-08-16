@@ -3403,17 +3403,7 @@ app.use((err, req, res, next) => {
 });
 
 // 既定のブラウザでURLを開く(NO_BROWSER=1 で抑止)
-function openBrowser(url) {
-  if (process.env.NO_BROWSER) return;
-  const { exec } = require('child_process');
-  const cmd =
-    process.platform === 'win32'
-      ? `start "" "${url}"`
-      : process.platform === 'darwin'
-        ? `open "${url}"`
-        : `xdg-open "${url}"`;
-  exec(cmd, () => {});
-}
+const { openBrowser } = require('./lib/open-browser');
 
 const HOST = process.env.HOST || '127.0.0.1';
 
@@ -3469,12 +3459,14 @@ server.listen(PORT, HOST, () => {
   }
 });
 
-// すでに起動済みの場合はブラウザだけ開いて終了
+// すでに起動済みの場合(アイコンの二度押しなど)は、エラーで止まらずに
+// 画面を開くだけにして静かに終わる
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
     console.log(`すでに起動しています → http://localhost:${PORT} を開きます`);
     openBrowser(`http://localhost:${PORT}`);
-    process.exit(0);
+    setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
+    return;
   }
   throw err;
 });
