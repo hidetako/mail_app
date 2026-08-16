@@ -8,3 +8,5 @@ npm-debug.log
 sessions.json
 drafts.json
 cache/
+mailapp-start.log
+mailapp-app.log
