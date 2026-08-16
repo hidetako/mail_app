@@ -10,4 +10,5 @@ drafts.json
 cache/
 mailapp-start.log
 mailapp-app.log
+mailapp-supervisor.pid
 logs/

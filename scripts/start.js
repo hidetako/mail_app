@@ -141,11 +141,33 @@ function ask(question) {
 })();
 
 // 本体を子プロセスとして起動し、不意に落ちたら自動で立ち上げ直す。
-// 意図的な停止(終了コード0)や外部からの停止(シグナル)ではそのまま終わる
+// 意図的な停止(終了コード0)や外部からの停止(シグナル)ではそのまま終わる。
+//
+// 自分の PID を mailapp-supervisor.pid に書いておき、MailApp-Stop.bat は
+// このファイルを消してから止める。Windows では taskkill による停止と
+// 本体のクラッシュが終了コードで見分けられないため、ファイルの有無を
+// 「停止の意思表示」として使う(ファイルが無ければ立ち上げ直さない)
 function supervise() {
   const { spawn } = require('child_process');
+  const pidPath = path.join(root, 'mailapp-supervisor.pid');
+  const stillMine = () => {
+    try {
+      return fs.readFileSync(pidPath, 'utf8').trim() === String(process.pid);
+    } catch {
+      return false;
+    }
+  };
+  try {
+    fs.writeFileSync(pidPath, String(process.pid) + '\n');
+  } catch {}
+  process.on('exit', () => {
+    try {
+      if (stillMine()) fs.rmSync(pidPath, { force: true });
+    } catch {}
+  });
   let recentCrashes = [];
   const launch = () => {
+    if (!stillMine()) process.exit(0); // MailApp-Stop で止められた
     const child = spawn(process.execPath, [path.join(root, 'server.js')], {
       cwd: root,
       stdio: 'inherit',
@@ -153,6 +175,7 @@ function supervise() {
     });
     child.on('exit', (code, signal) => {
       if (code === 0 || signal) process.exit(code || 0);
+      if (!stillMine()) process.exit(0); // 停止操作による終了は立ち上げ直さない
       const now = Date.now();
       recentCrashes = recentCrashes.filter((ts) => now - ts < 10 * 60 * 1000);
       recentCrashes.push(now);
