@@ -77,6 +77,22 @@ function update() {
   }
 }
 
+// 初回起動(まだ node_modules が無い)なら、必要な部品を取り込む。
+// 以前のバッチにはあった確認で、Node 化のときに抜けていた
+function ensureDeps() {
+  if (fs.existsSync(path.join(root, 'node_modules'))) return;
+  console.log('初回起動の準備をしています(1分ほどかかります)…');
+  const r = spawnSync('npm', ['install', '--no-fund', '--no-audit'], {
+    cwd: root,
+    stdio: 'inherit',
+    shell: true,
+  });
+  if (r.status !== 0 || !fs.existsSync(path.join(root, 'node_modules'))) {
+    console.log('必要な部品を取り込めませんでした。ネットワークを確認してから、もう一度お試しください。');
+    process.exit(1);
+  }
+}
+
 // LAN モード(iPad などから使う)。暗証番号(PIN)が要る
 async function prepareLan() {
   process.env.HOST = '0.0.0.0';
@@ -119,6 +135,7 @@ function ask(question) {
     return;
   }
   update();
+  ensureDeps();
   if (lan) await prepareLan();
   require(path.join(root, 'server.js')); // 更新後の内容で起動する
 })();
