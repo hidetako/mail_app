@@ -1,0 +1,124 @@
+// アプリの起動口。更新の取り込みから起動までを Node で行う。
+//
+// なぜバッチではなく Node でやるのか:
+//   git pull は実行中のバッチファイル自身を書き換えることがある。
+//   cmd は読み込み位置を覚えたままなので、書き換わると文の途中から
+//   実行を再開してしまい、起動に失敗する(原因の分かりにくい不具合になる)。
+//   Node は起動時にスクリプトを読み込み切るため、この問題が起きない。
+//
+// 使い方: node scripts/start.js [--lan]
+
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const readline = require('readline');
+const { execFileSync, spawnSync } = require('child_process');
+const { openBrowser } = require('../lib/open-browser');
+
+const root = path.join(__dirname, '..');
+const lan = process.argv.includes('--lan');
+const port = Number(process.env.PORT) || 3000;
+const url = `http://localhost:${port}`;
+
+process.chdir(root);
+
+// すでに動いているか(接続できるかどうかだけを短時間で確認する)
+function isRunning() {
+  return new Promise((resolve) => {
+    const sock = net.connect({ port, host: '127.0.0.1' });
+    const done = (result) => {
+      sock.destroy();
+      resolve(result);
+    };
+    sock.setTimeout(1000);
+    sock.on('connect', () => done(true));
+    sock.on('timeout', () => done(false));
+    sock.on('error', () => done(false));
+  });
+}
+
+function git(args) {
+  return execFileSync('git', args, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    // 認証を求められても待たない(画面が見えない起動で止まらないように)
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+  }).trim();
+}
+
+// 最新版に更新する。失敗しても起動は続ける
+function update() {
+  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return;
+  let before = '';
+  try {
+    before = git(['rev-parse', 'HEAD']);
+  } catch {
+    return; // git が無い・リポジトリでない
+  }
+  console.log('更新を確認しています…');
+  try {
+    // npm install が書き換える package-lock.json は更新の邪魔になるので戻す
+    git(['checkout', '--', 'package-lock.json']);
+  } catch {}
+  try {
+    git(['pull', '--ff-only']);
+  } catch (err) {
+    console.log(`更新はスキップしました(このまま起動します): ${String(err.message).split('\n')[0]}`);
+    return;
+  }
+  let after = before;
+  try {
+    after = git(['rev-parse', 'HEAD']);
+  } catch {}
+  if (after !== before) {
+    console.log('最新版に更新しました。必要な部品を確認しています…');
+    spawnSync('npm', ['install', '--no-fund', '--no-audit'], { cwd: root, stdio: 'inherit', shell: true });
+  }
+}
+
+// LAN モード(iPad などから使う)。暗証番号(PIN)が要る
+async function prepareLan() {
+  process.env.HOST = '0.0.0.0';
+  const pinPath = path.join(root, 'lan-pin.txt');
+  let pin = '';
+  try {
+    pin = fs.readFileSync(pinPath, 'utf8').split(/\r?\n/)[0].trim();
+  } catch {}
+  if (!pin) {
+    if (!process.stdin.isTTY) {
+      console.log('LANモードには暗証番号(PIN)が必要ですが、まだ決まっていません。');
+      console.log('MailApp-LAN.bat を直接実行して PIN を決めてから、もう一度お試しください。');
+      process.exit(1);
+    }
+    pin = await ask('他の端末から接続するときの暗証番号(PIN)を決めてください(例: 1234): ');
+    pin = pin.trim();
+    if (!pin) {
+      console.log('PIN が入力されなかったので終了します。');
+      process.exit(1);
+    }
+    fs.writeFileSync(pinPath, pin + '\n');
+    console.log('lan-pin.txt に保存しました。次回からは聞かれません。');
+  }
+  process.env.LAN_PIN = pin;
+}
+
+function ask(question) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => rl.question(question, (answer) => {
+    rl.close();
+    resolve(answer);
+  }));
+}
+
+(async () => {
+  if (await isRunning()) {
+    console.log(`すでに起動しています → ${url} を開きます`);
+    openBrowser(url);
+    setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
+    return;
+  }
+  update();
+  if (lan) await prepareLan();
+  require(path.join(root, 'server.js')); // 更新後の内容で起動する
+})();

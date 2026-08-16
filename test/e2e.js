@@ -4052,6 +4052,31 @@ async function imapCheck(fn) {
       '先に動いているアプリは止まらない(二重起動で壊れない)'
     );
 
+    // 起動口(アイコン・バッチが呼ぶ入口)も、すでに動いていれば静かに終わる
+    const starter = spawn('node', [path.join(ROOT, 'scripts', 'start.js')], {
+      env: {
+        ...process.env,
+        PORT: String(APP_PORT),
+        NO_UPDATE: '1', // テストでは git pull を走らせない
+        NO_BROWSER: '1',
+        SYNC_DISABLED: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let startOut = '';
+    starter.stdout.on('data', (d) => (startOut += d));
+    const startCode = await new Promise((resolve) => {
+      starter.on('exit', resolve);
+      setTimeout(() => {
+        starter.kill();
+        resolve('timeout');
+      }, 20000);
+    });
+    assert(
+      startCode === 0 && startOut.includes('すでに起動しています'),
+      `起動口も二度目は画面を開くだけで終わる (終了コード: ${startCode})`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
