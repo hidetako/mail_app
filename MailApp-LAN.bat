@@ -19,7 +19,11 @@ where git >nul 2>nul
 if errorlevel 1 goto :skip_update
 if not exist .git goto :skip_update
 echo Checking for updates...
+rem npm install rewrites package-lock.json, which blocks git pull.
+rem Drop that local change so updates never get stuck.
+git checkout -- package-lock.json 2>nul
 git pull --ff-only
+if errorlevel 1 echo Update skipped - starting with the current version.
 if exist node_modules call npm install --no-fund --no-audit >nul 2>nul
 :skip_update
 
