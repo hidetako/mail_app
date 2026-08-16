@@ -253,6 +253,17 @@ git clone <このリポジトリのURL>
 wscript.exe "C:\dev\mail_app\MailApp-App.vbs" lan
 ```
 
+※ PC起動時から動かしておきたい場合は、スタートアップ
+(`Win + R` → `shell:startup`)に **`quiet` を付けた**ショートカットを入れます。
+サーバーだけが静かに立ち上がり、画面は出ません:
+
+```
+wscript.exe "C:\dev\mail_app\MailApp-App.vbs" lan quiet
+```
+
+デスクトップのアイコン(`quiet` 無し)は、すでに動いているサーバーに
+つないで画面を開くだけになるので、待ち時間なしで開きます。
+
 ※ 黒い画面は見えていてほしいが前面に出したくない、という場合は、
 `MailApp.bat` のショートカットのプロパティで「実行時の大きさ」を
 **「最小化」**にしてください。
@@ -264,8 +275,16 @@ wscript.exe "C:\dev\mail_app\MailApp-App.vbs" lan
 
 1. その常時起動PCに一度だけセットアップ(git clone → `MailApp-LAN.bat` 起動)
 2. 初回にPINを決める(2回目からは `lan-pin.txt` に保存され、聞かれません)
-3. `MailApp-LAN.bat` のショートカットをスタートアップ(`Win + R` → `shell:startup`)に
-   入れておくと、PCの再起動後も自動で立ち上がります
+3. スタートアップ(`Win + R` → `shell:startup`)に、リンク先を次のようにした
+   ショートカットを入れておくと、PCの再起動後も自動で立ち上がります。
+   **黒い画面もブラウザも出ず、サーバーだけが静かに動きます**
+
+   ```
+   wscript.exe "C:\dev\mail_app\MailApp-App.vbs" lan quiet
+   ```
+
+   (以前 `MailApp-LAN.bat` のショートカットを入れていた場合は削除してください。
+   両方あると起動時に二重に立ち上げようとしてエラーになります)
 4. 他の端末からは `http://192.168.x.x:3000` をブックマーク(iPadは「ホーム画面に追加」)
 
 この運用なら設定・アドレス帳もサーバーPC上の1か所だけになり、最もシンプルです。
