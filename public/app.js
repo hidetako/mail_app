@@ -89,6 +89,9 @@ function applyTheme() {
   // Chrome では zoom が 100vh にも掛かるため、縮小時は本体が窓より低くなって
   // ステータスバーの下に空白が出る(拡大時ははみ出す)。高さを逆数で補正する
   document.body.style.height = z === 1 ? '' : `calc(100vh / ${z})`;
+  // ダイアログの vh/vw 指定(作成ウィンドウの高さなど)も同じ補正が要るので、
+  // 倍率を CSS 変数で渡す(style.css 側で calc(◯vh / var(--z)) と割って使う)
+  document.body.style.setProperty('--z', z);
   $('#thread-btn').classList.toggle('filter-on', Boolean(state.ui.threading));
   const scopeSel = $('#search-scope');
   if (scopeSel) scopeSel.value = state.ui.searchScope || 'folder';

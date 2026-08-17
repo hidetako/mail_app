@@ -484,13 +484,13 @@ body.dark #ctx-menu { background: #2c2c34; }
 .att-clip { margin-right: 4px; font-size: 12px; }
 
 /* 生ヘッダー表示 */
-#headers-dialog { width: min(760px, 92vw); }
+#headers-dialog { width: min(760px, calc(92vw / var(--z, 1))); }
 #headers-text {
   background: var(--bg-pane);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 10px;
-  max-height: 55vh;
+  max-height: calc(55vh / var(--z, 1));
   overflow: auto;
   font-family: ui-monospace, "SFMono-Regular", Consolas, "MS Gothic", monospace;
   font-size: 12px;
@@ -697,8 +697,10 @@ dialog {
   box-shadow: 0 8px 30px rgba(0,0,0,0.25);
   padding: 22px;
   width: 520px;
-  max-width: 95vw;
-  max-height: 90vh;
+  /* 文字サイズ(zoom)適用時は vh/vw が実寸より大きく効いてはみ出すため、
+     倍率(--z)で割って「見えている窓に収まる寸法」に補正する */
+  max-width: calc(95vw / var(--z, 1));
+  max-height: calc(90vh / var(--z, 1));
   overflow-y: auto;
   font-size: 13px;
 }
@@ -822,7 +824,7 @@ dialog .row label.narrow { flex: 0 0 100px; }
 .pw-toggle:hover { background: var(--hover); border-radius: 4px; }
 
 /* ---- 作成ダイアログ: PCでは横に広く、縦はウィンドウに収める ---- */
-#compose-dialog { width: min(1000px, 96vw); padding: 14px 22px 16px; }
+#compose-dialog { width: min(1000px, calc(96vw / var(--z, 1))); padding: 14px 22px 16px; }
 #compose-dialog h2 { margin: 0 0 10px; }
 #compose-dialog form { display: flex; flex-direction: column; }
 #compose-dialog label { margin-bottom: 6px; }
@@ -845,17 +847,28 @@ dialog .row label.narrow { flex: 0 0 100px; }
 /* 作成専用ウィンドウではほぼ全面を使う(本文が残りの高さいっぱいに広がる)。
    display は必ず [open] に限定する(閉じたダイアログが画面を覆ってしまうため) */
 body.standalone #compose-dialog[open] {
-  width: 97vw;
+  width: calc(97vw / var(--z, 1));
   max-width: none;
-  height: 95vh;
-  max-height: 95vh;
+  height: calc(95vh / var(--z, 1));
+  max-height: calc(95vh / var(--z, 1));
   display: flex;
   flex-direction: column;
 }
 body.standalone #compose-dialog form {
   flex: 1;
   min-height: 0;
+  /* 文字サイズ拡大などで中身が収まらないときはフォーム側をスクロールさせる */
+  overflow-y: auto;
 }
+/* 送信ボタンの行は下に張り付かせて、スクロールしなくても常に見える・押せる */
+body.standalone #compose-dialog .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  background: #fff;
+  padding: 8px 0 2px;
+  margin-top: auto;
+}
+body.dark.standalone #compose-dialog .dialog-actions { background: #26262e; }
 
 /* AI返信アシスト */
 #ai-panel {

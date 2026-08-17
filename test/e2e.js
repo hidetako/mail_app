@@ -4297,6 +4297,42 @@ async function imapCheck(fn) {
       `全連絡先がCSVで書き出される (${csvText.split('\n').length - 1}行)`
     );
 
+    console.log('== 60. 文字サイズを大きくしても作成ウィンドウが収まる ==');
+    // 文字サイズ125%にして作成ウィンドウを開き、送信ボタンまで画面内に収まることを確認
+    await page.evaluate(() => {
+      state.ui.zoom = 125;
+      saveUi();
+      applyTheme();
+    });
+    const cw60 = await composeWin(() => page.click('#compose-btn'));
+    const fit60 = await cw60.evaluate(() => {
+      // getBoundingClientRect は zoom 適用後の見た目の座標を返すので、そのまま窓の高さと比べられる
+      const btn = document.querySelector('#compose-dialog button[type="submit"]');
+      const r = btn.getBoundingClientRect();
+      return {
+        btnBottom: Math.round(r.bottom),
+        winH: window.innerHeight,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert(
+      fit60.btnBottom <= fit60.winH,
+      `125%でも送信ボタンが画面内に収まる (ボタン下端: ${fit60.btnBottom}px / 窓: ${fit60.winH}px)`
+    );
+    assert(
+      fit60.overflowX <= 1,
+      `125%でも横にはみ出さない (はみ出し: ${fit60.overflowX}px)`
+    );
+    await closeWin(cw60, () => cw60.click('#compose-dialog .cancel'));
+    for (const d of await httpJson(APP_PORT, '/api/drafts')) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
+    await page.evaluate(() => {
+      state.ui.zoom = 100;
+      saveUi();
+      applyTheme();
+    });
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
