@@ -4333,6 +4333,43 @@ async function imapCheck(fn) {
       applyTheme();
     });
 
+    console.log('== 61. 読んだ瞬間に未読バッジが減る ==');
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: badge@example.co.jp',
+          `To: ${USER}`,
+          'Subject: BadgeTest 未読バッジ',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'unread badge test',
+        ].join('\r\n')
+      ); // \Seen を付けない=未読のまま
+    });
+    const badge61 = await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+      await refreshBadges();
+      return { accId: acc.id, before: state.unreadCounts[acc.id] };
+    });
+    assert(badge61.before >= 1, `未読メールがバッジに数えられる (実際: ${badge61.before}件)`);
+    // メールを開く(=既読)。3分ごとの自動更新を待たずにバッジが減ることを確かめる
+    await page.click('#list-items tr:has-text("BadgeTest") >> nth=0');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    const after61 = await page.evaluate((accId) => state.unreadCounts[accId], badge61.accId);
+    assert(
+      after61 === badge61.before - 1,
+      `開いた瞬間にバッジが減る(自動更新を待たない) (${badge61.before}→${after61})`
+    );
+    await page.click('#unread-btn');
+    await page.waitForFunction(
+      (arg) => state.unreadCounts[arg.accId] === arg.n,
+      { accId: badge61.accId, n: badge61.before },
+      { timeout: 10000 }
+    );
+    assert(true, '「未読にする」でバッジも即座に元に戻る');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

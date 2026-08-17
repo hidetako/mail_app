@@ -3603,7 +3603,19 @@ app.get('/api/unread-counts', async (req, res) => {
               const lock = await client.getMailboxLock('INBOX');
               try {
                 const unseen = await client.search({ seen: false }, { uid: true });
-                return unseen ? unseen.length : 0;
+                if (!unseen?.length) return 0;
+                // 別のPCで削除・既読にされたメールが、使い回し中の接続には
+                // 「まだ未読で存在する」ように見えることがある(幽霊)。
+                // 一覧と同じ FETCH で実在と今のフラグを確かめてから数える
+                let n = 0;
+                for await (const m of client.fetch(
+                  unseen.join(','),
+                  { uid: true, flags: true },
+                  { uid: true }
+                )) {
+                  if (!m.flags?.has('\\Seen')) n++;
+                }
+                return n;
               } finally {
                 lock.release();
               }

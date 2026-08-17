@@ -1286,7 +1286,20 @@ window.addEventListener('beforeunload', () => {
 
 const flagOverrides = new Map();
 
+// 未読バッジを操作の瞬間に増減させる(サーバーの数え直しは3分ごとの
+// 自動更新に任せると「読んだのにバッジが減らない」時間差が生まれるため)
+function bumpUnread(accId, delta) {
+  const cur = state.unreadCounts?.[accId];
+  if (typeof cur !== 'number') return;
+  state.unreadCounts[accId] = Math.max(0, cur + delta);
+  renderFolderPane();
+}
+
 function rememberFlag(msg, patch) {
+  // 既読/未読が変わったら、受信トレイのメールに限りバッジへ即反映
+  if (patch.seen !== undefined && Boolean(msg.seen) !== Boolean(patch.seen) && msgMailbox(msg) === 'INBOX') {
+    bumpUnread(msgAccountId(msg), patch.seen ? -1 : 1);
+  }
   flagOverrides.set(`${msgAccountId(msg)}:${msg.uid}`, {
     ...(flagOverrides.get(`${msgAccountId(msg)}:${msg.uid}`) || {}),
     ...patch,
