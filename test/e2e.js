@@ -4370,6 +4370,103 @@ async function imapCheck(fn) {
     );
     assert(true, '「未読にする」でバッジも即座に元に戻る');
 
+    console.log('== 62. 本文が空で添付が重いメールも一瞬で開ける ==');
+    // スキャナ・FAX複合機からのメールによくある「本文なし+重いPDF」を再現し、
+    // 開くときに添付の分までダウンロードしていない(通信量が少ない)ことを確かめる
+    const bigB64 = Buffer.alloc(1024 * 1024, 'A').toString('base64');
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          'From: scanner@example-hosp.jp',
+          `To: ${USER}`,
+          'Subject: EmptyBody scan',
+          `Date: ${new Date().toUTCString()}`,
+          'Content-Type: multipart/mixed; boundary="b62"',
+          '',
+          '--b62',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          '',
+          '--b62',
+          'Content-Type: application/pdf; name="scan.pdf"',
+          'Content-Disposition: attachment; filename="scan.pdf"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          bigB64,
+          '--b62--',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    // 通信量を数える中継サーバー越しに開く
+    let bytes62 = 0;
+    const countProxy = net.createServer((client) => {
+      const up = net.connect(IMAP_PORT, '127.0.0.1');
+      client.on('data', (d) => up.write(d));
+      up.on('data', (d) => {
+        bytes62 += d.length;
+        client.write(d);
+      });
+      up.on('end', () => client.end());
+      client.on('error', () => {});
+      up.on('error', () => {});
+    });
+    await new Promise((r) => countProxy.listen(3964, '127.0.0.1', r));
+    const cntDir = path.join(tmp, 'dataCount');
+    fs.mkdirSync(cntDir, { recursive: true });
+    const appCnt = await startApp({
+      PORT: '3963',
+      DATA_DIR: cntDir,
+      HOME: cntDir,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+    });
+    try {
+      const accCnt = await httpJson(3963, '/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'スキャナ確認',
+          email: USER,
+          user: USER,
+          pass: PASS,
+          imap: { host: '127.0.0.1', port: 3964, secure: false },
+          smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+        }),
+      });
+      const listCnt = await httpJson(
+        3963,
+        `/api/messages?account=${accCnt.account.id}&mailbox=INBOX&q=EmptyBody`
+      );
+      const target62 = listCnt.messages.find((m) => m.subject === 'EmptyBody scan');
+      const beforeBytes62 = bytes62;
+      const opened62 = await httpJson(
+        3963,
+        `/api/messages/${target62.uid}?account=${accCnt.account.id}&mailbox=INBOX`
+      );
+      const usedBytes62 = bytes62 - beforeBytes62;
+      assert(
+        opened62.attachments.length === 1 && /scan\.pdf/.test(opened62.attachments[0].filename),
+        `本文なしでも添付の一覧は出る (実際: ${JSON.stringify(opened62.attachments?.map((a) => a.filename))})`
+      );
+      assert(
+        usedBytes62 < 200 * 1024,
+        `開くときに添付(1MB)をダウンロードしない (通信量: ${Math.round(usedBytes62 / 1024)}KB)`
+      );
+      const att62 = await fetch(
+        `http://localhost:3963/api/messages/${target62.uid}/attachment/0` +
+          `?account=${accCnt.account.id}&mailbox=INBOX`
+      );
+      const att62Buf = Buffer.from(await att62.arrayBuffer());
+      assert(
+        att62.status === 200 && att62Buf.length === 1024 * 1024,
+        `添付は必要になったときに取り出せる (実際: ${att62.status} / ${att62Buf.length} bytes)`
+      );
+    } finally {
+      appCnt.kill();
+      countProxy.close();
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

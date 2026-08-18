@@ -2372,6 +2372,11 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         const text = await downloadPartText(client, uid, st.text);
         const html = await downloadPartText(client, uid, st.html);
         await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+        // 全体取得(重い)に切り替えるのは「取得に失敗した」ときだけ。
+        // 本文がもともと空のメール(スキャナ・FAXからのPDF添付など)まで
+        // 全体を落とすと、添付の分だけ毎回待たされてしまう
+        const partFailed =
+          text === null || html === null || (!st.text && !st.html && !st.attachments.length);
         return {
           uid,
           subject: meta.envelope?.subject || '(件名なし)',
@@ -2379,8 +2384,9 @@ app.get('/api/messages/:uid', async (req, res, next) => {
           to: addressToText(meta.envelope?.to),
           cc: addressToText(meta.envelope?.cc),
           date: meta.envelope?.date,
-          text,
+          text: text || '',
           html: html || null,
+          partFailed,
           attachments: st.attachments.map((a) => ({
             filename: a.filename,
             size: a.size,
@@ -2393,7 +2399,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
     });
     // 本文が取り出せなかったメール(サーバーがパート指定に応じない場合など)は、
     // 従来どおりメール全体を取得して読めるようにする
-    if (!message.text && !message.html) {
+    if (message.partFailed) {
       try {
         const parsed = await parseFullMessage(account, req.params.uid, mailbox);
         message.text = parsed.text || '';
@@ -2409,6 +2415,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         console.log(`本文の取得に失敗(全体取得も不可): ${err.message}`);
       }
     }
+    delete message.partFailed; // 内部判定用(画面には返さない)
     res.json(message);
   } catch (err) {
     next(err);
@@ -2453,7 +2460,7 @@ function scanStructure(node, out = { text: null, html: null, attachments: [] }) 
     !filename &&
     ((type === 'text/plain' && !out.text) || (type === 'text/html' && !out.html));
   if (isBody) {
-    const info = { part, charset: node.parameters?.charset };
+    const info = { part, charset: node.parameters?.charset, size: node.size || 0 };
     if (type === 'text/plain') out.text = info;
     else out.html = info;
     return out;
@@ -2492,23 +2499,31 @@ function attachmentType(att) {
 }
 
 async function downloadPart(client, uid, part) {
-  // サーバーによっては指定のパートを返さないことがある。その場合は空で返し、
+  // サーバーによっては指定のパートを返さないことがある。その場合は null を返し、
   // 呼び出し側が「メール全体から取り出す」方法に切り替えられるようにする
+  // (本当に空のパートは空バッファで返し、失敗と区別する)
   let dl = null;
   try {
     dl = await client.download(String(uid), part, { uid: true });
   } catch (err) {
     console.log(`パート取得に失敗 (uid=${uid} part=${part}): ${err.message}`);
   }
-  if (!dl?.content) return { buffer: Buffer.alloc(0), meta: {} };
+  if (!dl?.content) return null;
   const chunks = [];
   for await (const chunk of dl.content) chunks.push(chunk);
   return { buffer: Buffer.concat(chunks), meta: dl.meta || {} };
 }
 
+// 本文パートを文字列で取り出す。パートが無い/空なら ''、取得に失敗したら null
+// (呼び出し側はこの区別で「メール全体の取得」に切り替えるかを決める)
 async function downloadPartText(client, uid, info) {
   if (!info) return '';
-  const { buffer, meta } = await downloadPart(client, uid, info.part);
+  // 大きさ0のパート(本文なしのスキャナ・FAXメールなど)は取得自体を省く。
+  // サーバーによっては空パートの応答が「失敗」と見分けられないため
+  if (!info.size) return '';
+  const dl = await downloadPart(client, uid, info.part);
+  if (dl === null) return null;
+  const { buffer, meta } = dl;
   if (!buffer.length) return '';
   const charset = String(meta.charset || info.charset || 'utf-8').toLowerCase();
   try {
