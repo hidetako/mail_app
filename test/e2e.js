@@ -4467,6 +4467,48 @@ async function imapCheck(fn) {
       countProxy.close();
     }
 
+    console.log('== 63. POP3の大量の積み残しで画面が待たされない ==');
+    // サーバーに40通の未取り込みメールがある状態を作る。受信は「新しい30通だけ
+    // すぐ」返し、残りは裏で取り込まれる(その間も画面の操作は待たされない)
+    const popAcc63 = (await httpJson(APP_PORT, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    const before63 = (
+      await httpJson(APP_PORT, `/api/messages?account=${popAcc63.id}&mailbox=INBOX`)
+    ).total;
+    const unread63Base = (await httpJson(APP_PORT, '/api/unread-counts'))[popAcc63.id];
+    for (let i = 1; i <= 40; i++) {
+      pop3Messages.push({
+        uid: `bulk63-${i}`,
+        raw:
+          'From: houkoku@example-hosp.jp\r\nTo: popuser@example.com\r\n' +
+          `Subject: Backlog63 mail ${i}\r\n` +
+          `Date: ${new Date(Date.UTC(2026, 6, 1, 0, i)).toUTCString()}\r\n\r\n` +
+          `backlog body ${i}`,
+      });
+    }
+    const list63 = await httpJson(APP_PORT, `/api/messages?account=${popAcc63.id}&mailbox=INBOX`);
+    assert(
+      list63.total === before63 + 30,
+      `受信の応答は新しい30通だけをすぐ取り込んで返す (実際: +${list63.total - before63}通)`
+    );
+    assert(
+      (list63.messages || []).some((m) => m.subject === 'Backlog63 mail 40'),
+      '一番新しいメールが最初の取り込みに含まれる'
+    );
+    // 残り10通は裏で取り込まれる。受信を伴わない未読数(ローカルの索引を
+    // 数えるだけ)で確かめる=裏取り込みそのものの動作確認になる
+    const unread63Goal = unread63Base + 40; // 40通すべて未読で取り込まれるはず
+    let unread63 = 0;
+    for (let i = 0; i < 40 && unread63 < unread63Goal; i++) {
+      unread63 = (await httpJson(APP_PORT, '/api/unread-counts'))[popAcc63.id];
+      if (unread63 < unread63Goal) await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(
+      unread63 === unread63Goal,
+      `積み残しも裏で全部取り込まれる (未読: ${unread63Base}→${unread63}通)`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

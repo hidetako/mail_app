@@ -372,16 +372,53 @@ function withPop3Index(accountId, fn) {
 }
 
 // サーバーから新着を取り込む(既存はスキップ)。失敗時は呼び出し側でキャッシュにフォールバック
-async function pop3Refresh(account) {
+//
+// 大量の積み残し(初回取り込みなど)を画面のリクエストの中で全部落とすと、
+// その間このアカウントの処理が数分単位で塞がってしまう。新しい分だけを
+// すぐ取り込み、残りは裏で少しずつ取り込む(合間に他の処理を通す)
+const POP3_FOREGROUND_BATCH = 30; // 画面を待たせてよい件数
+const pop3RefreshInflight = new Map(); // 同じアカウントの受信の相乗り用
+const pop3BackfillRunning = new Set();
+
+function pop3Refresh(account) {
+  // すでに同じアカウントの受信が動いていれば、それに相乗りする
+  // (3分ごとの自動更新が積み重なって順番待ちが伸びるのを防ぐ)
+  const running = pop3RefreshInflight.get(account.id);
+  if (running) return running;
   const { dir } = pop3Paths(account.id);
   fs.mkdirSync(dir, { recursive: true });
-  return withPop3Index(account.id, async (index) => {
-    await pop3RefreshInto(account, dir, index);
+  const p = withPop3Index(account.id, async (index) => {
+    const { remaining } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
+    if (remaining > 0) schedulePop3Backfill(account);
     return index;
-  });
+  }).finally(() => pop3RefreshInflight.delete(account.id));
+  pop3RefreshInflight.set(account.id, p);
+  return p;
 }
 
-async function pop3RefreshInto(account, dir, index) {
+// 積み残しを裏で順に取り込む。1回の塊を小さくして、塊の合間に
+// 既読マークなど他の処理が割り込めるようにする
+function schedulePop3Backfill(account) {
+  if (pop3BackfillRunning.has(account.id)) return;
+  pop3BackfillRunning.add(account.id);
+  (async () => {
+    const { dir } = pop3Paths(account.id);
+    let imported = 0;
+    while (imported < POP3_FETCH_BATCH) {
+      const r = await withPop3Index(account.id, (index) =>
+        pop3RefreshInto(account, dir, index, 50)
+      );
+      imported += r.imported;
+      if (r.imported === 0 || r.remaining === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    if (imported > 0) console.log(`POP3の積み残しを取り込みました: ${account.email} ${imported}件`);
+  })()
+    .catch((err) => console.log(`POP3の裏取り込みに失敗(次回の受信で再開): ${err.message}`))
+    .finally(() => pop3BackfillRunning.delete(account.id));
+}
+
+async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
   // 他のPCから同期済みの既読・★・↩(まだ取り込んでいなかったメール分)
   const pendingPath = path.join(dir, 'pending-flags.json');
   let pending = {};
@@ -389,11 +426,14 @@ async function pop3RefreshInto(account, dir, index) {
     pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
   } catch {}
   let pendingDirty = false;
+  let imported = 0;
+  let remaining = 0;
   await withPop3(account, async (client) => {
     const list = await client.uidl();
-    // 一度に取り込むのは新しい順にこの件数まで(初回のみ時間がかかる。
-    // 積み残しは次回の受信で順に取り込まれる)
-    const fresh = list.filter((e) => !index[md5(e.uid)]).slice(-POP3_FETCH_BATCH);
+    // 新しい順に limit 件まで取り込む。積み残しは裏取り込み・次回の受信で順に
+    const missing = list.filter((e) => !index[md5(e.uid)]);
+    const fresh = missing.slice(-limit).reverse(); // 新しいメールから先に
+    remaining = missing.length - fresh.length;
     for (const e of fresh) {
       const raw = await client.retr(e.num);
       const parsed = await simpleParser(raw);
@@ -417,6 +457,7 @@ async function pop3RefreshInto(account, dir, index) {
         delete pending[e.uid];
         pendingDirty = true;
       }
+      imported++;
     }
   });
   if (pendingDirty) fs.writeFileSync(pendingPath, JSON.stringify(pending));
@@ -430,6 +471,7 @@ async function pop3RefreshInto(account, dir, index) {
       m.hasAttachment = false;
     }
   }
+  return { imported, remaining };
 }
 
 function addressToText(addr) {
