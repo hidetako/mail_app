@@ -4509,6 +4509,30 @@ async function imapCheck(fn) {
       `積み残しも裏で全部取り込まれる (未読: ${unread63Base}→${unread63}通)`
     );
 
+    console.log('== 64. アカウントの切り替えは待たされない ==');
+    // 一度見たアカウントは、フォルダ構成も前回の一覧も端末が覚えている。
+    // 切り替えた「瞬間」(サーバーの応答前)に両方描かれることを確かめる
+    const swift64 = await page.evaluate(async () => {
+      const pop = state.accounts.find((a) => a.type === 'pop3' && a.hasPass);
+      const imap = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(pop.id); // 一度見て覚えさせる
+      await selectAccount(imap.id);
+      const pending = selectAccount(pop.id); // 切り替え(まだ await しない)
+      const rows = document.querySelectorAll('#list-items tr[data-uid]').length;
+      const tree = [...document.querySelectorAll('#folder-pane .folder')].some(
+        (el) => el.title === 'Sent'
+      );
+      const remembered = Boolean(JSON.parse(localStorage.getItem('mailapp-folders') || '{}')[pop.id]);
+      await pending;
+      return { rows, tree, remembered };
+    });
+    assert(
+      swift64.rows > 0,
+      `切り替えた瞬間に前回の一覧が出る(サーバーを待たない) (実際: ${swift64.rows}行)`
+    );
+    assert(swift64.tree, 'フォルダツリーも記憶からすぐ描かれる');
+    assert(swift64.remembered, 'フォルダ構成は端末に保存され次回起動でも使われる');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

@@ -41,6 +41,24 @@ const state = {
   selectedKey: null, // 選択中メールのキー(追加読み込み後も選択表示を保つ)
 };
 
+// ---- フォルダ構成の記憶 ----
+// フォルダ一覧はめったに変わらないので端末に覚えておき、アカウントを
+// 切り替えた瞬間はこれで描く(サーバーの最新は裏で取り直して描き直す)
+
+function loadFoldersCache() {
+  try {
+    state.foldersByAcc = JSON.parse(localStorage.getItem('mailapp-folders')) || {};
+  } catch {
+    state.foldersByAcc = {};
+  }
+}
+
+function saveFoldersCache() {
+  try {
+    localStorage.setItem('mailapp-folders', JSON.stringify(state.foldersByAcc));
+  } catch {}
+}
+
 // ---- UI設定(レイアウト・ペイン幅)。端末ごとの好みなので localStorage に保存 ----
 
 function loadUi() {
@@ -668,6 +686,7 @@ function renderFolderPane() {
           state.foldersByAcc[acc.id] = await api(
             `/api/mailboxes?account=${encodeURIComponent(acc.id)}`
           );
+          saveFoldersCache();
         } catch (err) {
           state.expandedAccs.delete(acc.id);
           toast(`⚠️ ${err.message}`);
@@ -823,17 +842,30 @@ async function selectAccount(accountId) {
   state.page = 1;
   state.selectedUid = null;
   clearPreview();
-  setStatus(`${acc.email} に接続中…`);
-  try {
-    state.folders = await api(`/api/mailboxes?account=${encodeURIComponent(accountId)}`);
-    state.foldersByAcc[accountId] = state.folders;
-    state.expandedAccs.add(accountId); // 開いたツリーは他のアカウントに移っても閉じない
+  state.expandedAccs.add(accountId); // 開いたツリーは他のアカウントに移っても閉じない
+  // 覚えているフォルダ構成があれば、サーバーを待たずにすぐ描いて
+  // 一覧の読み込みも同時に始める(切り替えの待ち時間をなくす)
+  const cachedFolders = state.foldersByAcc[accountId];
+  if (cachedFolders) {
+    state.folders = cachedFolders;
     renderFolderPane();
-    await loadMessages();
+  } else {
+    setStatus(`${acc.email} に接続中…`);
+  }
+  const listLoading = loadMessages(); // 前回の一覧はここで即表示される
+  try {
+    // フォルダ構成はサーバーの最新で描き直す(一覧の読み込みと並行)
+    const fresh = await api(`/api/mailboxes?account=${encodeURIComponent(accountId)}`);
+    if (state.accountId !== accountId) return; // 待つ間に別へ切り替えた
+    state.folders = fresh;
+    state.foldersByAcc[accountId] = fresh;
+    saveFoldersCache();
+    renderFolderPane();
   } catch (err) {
-    setStatus(`⚠️ ${err.message}`);
+    if (!cachedFolders) setStatus(`⚠️ ${err.message}`);
     if (err.code === 'NO_PASSWORD') openPasswordDialog(acc);
   }
+  await listLoading;
 }
 
 function selectMailbox(box, accId = null) {
@@ -4094,6 +4126,7 @@ async function init() {
   state.standalone = params.get('standalone'); // 'msg' | 'compose' | null
   if (state.standalone) document.body.classList.add('standalone');
   loadUi();
+  loadFoldersCache();
   applyLayout();
   applyTheme();
   initResizers();
