@@ -233,6 +233,13 @@ function createImapClient(account) {
     secure: account.imap.secure !== false,
     auth: { user: account.user, pass: account.pass },
     logger: false,
+    // 応答が来なくなった接続(スリープ復帰後など)をいつまでも待たない。
+    // socketTimeout は「無通信がこの時間続いたら切る」なので、
+    // 大きな添付のダウンロード中(データが流れ続ける)は切られない。
+    // 切れたら withImapAccount が新しい接続で1回だけやり直す
+    connectionTimeout: 15 * 1000, // 接続確立まで
+    greetingTimeout: 15 * 1000, // サーバーの挨拶まで
+    socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT) || 60 * 1000, // 無通信の上限
   });
 }
 
@@ -262,9 +269,33 @@ const imapPool = new Map();
 
 async function pooledImapClient(account, lane = 'main') {
   const poolKey = `${account.id}|${lane}`;
-  const entry = imapPool.get(poolKey);
+  let entry = imapPool.get(poolKey);
   if (entry && entry.pass === account.pass && entry.client.usable) {
-    return entry.client;
+    // しばらく使っていなかった接続は、スリープ復帰後などに「見た目は生きて
+    // いるが返事が来ない」状態になっていることがある。短い生存確認をして、
+    // 返事が無ければ捨てて張り直す(全操作が詰まったままになるのを防ぐ)
+    const idleCheckMs = Number(process.env.IMAP_IDLE_CHECK_MS) || 30 * 1000;
+    if (Date.now() - (entry.lastUsed || 0) < idleCheckMs) {
+      entry.lastUsed = Date.now();
+      return entry.client;
+    }
+    const alive = await Promise.race([
+      entry.client
+        .noop()
+        .then(() => true)
+        .catch(() => false),
+      new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+    ]);
+    if (alive && entry.client.usable) {
+      entry.lastUsed = Date.now();
+      return entry.client;
+    }
+    console.log(`IMAP接続の応答がないため張り直します: ${account.email} (${lane})`);
+    imapPool.delete(poolKey);
+    try {
+      entry.client.close(); // 死んだ接続に logout を待たず、即座に切る
+    } catch {}
+    entry = null;
   }
   if (entry) {
     imapPool.delete(poolKey);
@@ -286,7 +317,7 @@ async function pooledImapClient(account, lane = 'main') {
     } catch {}
     return lock;
   };
-  imapPool.set(poolKey, { client, pass: account.pass });
+  imapPool.set(poolKey, { client, pass: account.pass, lastUsed: Date.now() });
   return client;
 }
 

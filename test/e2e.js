@@ -4533,6 +4533,70 @@ async function imapCheck(fn) {
     assert(swift64.tree, 'フォルダツリーも記憶からすぐ描かれる');
     assert(swift64.remembered, 'フォルダ構成は端末に保存され次回起動でも使われる');
 
+    console.log('== 65. 応答しなくなった接続でも固まらない(自動で張り直す) ==');
+    // スリープ復帰後などに起きる「繋がって見えるが返事が来ない」接続を、
+    // 途中から沈黙する中継サーバーで再現する。詰まった接続は捨てられ、
+    // 新しい接続でリクエストが成功することを確かめる
+    const frozenSockets = [];
+    const freezeProxy = net.createServer((client) => {
+      const up = net.connect(IMAP_PORT, '127.0.0.1');
+      const pair = { client, up };
+      frozenSockets.push(pair);
+      client.on('data', (d) => {
+        if (!pair.frozen) up.write(d);
+      });
+      up.on('data', (d) => {
+        if (!pair.frozen) client.write(d);
+      });
+      up.on('end', () => client.end());
+      client.on('error', () => {});
+      up.on('error', () => {});
+    });
+    await new Promise((r) => freezeProxy.listen(3961, '127.0.0.1', r));
+    const hangDir = path.join(tmp, 'dataHang');
+    fs.mkdirSync(hangDir, { recursive: true });
+    const appHang = await startApp({
+      PORT: '3962',
+      DATA_DIR: hangDir,
+      HOME: hangDir,
+      NO_BROWSER: '1',
+      SYNC_DISABLED: '1',
+      IMAP_SOCKET_TIMEOUT: '3000', // テストを短くするため詰まり判定を早める
+      IMAP_IDLE_CHECK_MS: '1000',
+    });
+    try {
+      const accHang = await httpJson(3962, '/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '回線確認',
+          email: USER,
+          user: USER,
+          pass: PASS,
+          imap: { host: '127.0.0.1', port: 3961, secure: false },
+          smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+        }),
+      });
+      const ok65a = await httpJson(3962, `/api/messages?account=${accHang.account.id}&mailbox=INBOX`);
+      assert(ok65a.total > 0, `中継サーバー経由で普通に受信できる (実際: ${ok65a.total}件)`);
+      // 接続を凍結(以後この接続は一切応答しない。新しい接続は普通に通る)
+      await new Promise((r) => setTimeout(r, 1200)); // 生存確認が働く放置時間を作る
+      for (const p of frozenSockets) p.frozen = true;
+      const t65 = Date.now();
+      const ok65b = await httpJson(3962, `/api/messages?account=${accHang.account.id}&mailbox=INBOX`);
+      const took65 = Date.now() - t65;
+      assert(
+        ok65b.total === ok65a.total && took65 < 15000,
+        `詰まった接続を自動で捨てて新しい接続で応答する (${(took65 / 1000).toFixed(1)}秒)`
+      );
+    } finally {
+      appHang.kill();
+      freezeProxy.close();
+      for (const p of frozenSockets) {
+        p.client.destroy();
+        p.up.destroy();
+      }
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
