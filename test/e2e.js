@@ -699,6 +699,12 @@ async function imapCheck(fn) {
       String(req1.body.system).includes('来週の水曜'),
       '追加指示が system プロンプトに入る'
     );
+    assert(
+      String(req1.body.system).includes('敬語のルール') &&
+        String(req1.body.system).includes('こちらで準備いたします') &&
+        String(req1.body.system).includes('二重敬語'),
+      '敬語の向き(自分の行動に尊敬語を使わない等)のルールが常に指示される'
+    );
     const userMsg1 = req1.body.messages[0].content;
     assert(
       String(userMsg1).includes('お世話になります。添付の件'),
