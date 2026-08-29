@@ -2996,6 +2996,7 @@ $('#ai-generate-btn').onclick = async () => {
   btn.textContent = '⏳ 生成中…';
   try {
     const fromAcc = state.accounts.find((a) => a.id === $('#compose-from').value);
+    const wantSubject = !$('#compose-subject').value.trim(); // 件名が空なら一緒に作る
     const r = await api('/api/ai/reply', {
       method: 'POST',
       body: JSON.stringify({
@@ -3003,8 +3004,12 @@ $('#ai-generate-btn').onclick = async () => {
         instructions: $('#ai-instructions').value.trim(),
         senderName: fromAcc?.name || '',
         original: state.replyContext,
+        wantSubject,
       }),
     });
+    if (wantSubject && r.subject && !$('#compose-subject').value.trim()) {
+      $('#compose-subject').value = r.subject;
+    }
     let text = r.draft;
     const sig = signatureOf($('#compose-from').value);
     if (sig) text += `\n\n${sig}`;

@@ -280,6 +280,9 @@ function startClaudeMock(captured) {
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       captured.push({ headers: req.headers, body });
+      // 件名も頼まれたら、実物と同じく1行目に「件名:」を付けて返す
+      const wantSubject = String(body.system || '').includes('件名: 〜');
+      const text = wantSubject ? `件名: AIが考えた件名\n\n${AI_DRAFT}` : AI_DRAFT;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -287,7 +290,7 @@ function startClaudeMock(captured) {
           type: 'message',
           role: 'assistant',
           model: body.model,
-          content: [{ type: 'text', text: AI_DRAFT }],
+          content: [{ type: 'text', text }],
           stop_reason: 'end_turn',
           stop_sequence: null,
           usage: { input_tokens: 100, output_tokens: 50 },
@@ -4601,6 +4604,32 @@ async function imapCheck(fn) {
         p.client.destroy();
         p.up.destroy();
       }
+    }
+
+    console.log('== 66. AI生成: 件名が空なら件名も作る ==');
+    const cw66 = await composeWin(() => page.click('#compose-btn'));
+    await cw66.fill('#ai-instructions', '面会時間の変更のお知らせ');
+    await cw66.click('#ai-generate-btn');
+    await cw66.waitForFunction(
+      () => document.querySelector('#compose-text').value.includes('お世話になっております'),
+      { timeout: 10000 }
+    );
+    const subj66 = await cw66.inputValue('#compose-subject');
+    const body66 = await cw66.inputValue('#compose-text');
+    assert(subj66 === 'AIが考えた件名', `空の件名にAIの件名が入る (実際: ${JSON.stringify(subj66)})`);
+    assert(!body66.includes('件名:'), '本文に「件名:」の行が混ざらない');
+    // 件名を自分で入れてあるときは上書きしない
+    await cw66.fill('#compose-subject', '自分で決めた件名');
+    await cw66.click('#ai-generate-btn');
+    await cw66.waitForFunction(
+      () => document.querySelector('#ai-generate-btn').textContent.includes('下書きを生成'),
+      { timeout: 10000 }
+    );
+    const subj66b = await cw66.inputValue('#compose-subject');
+    assert(subj66b === '自分で決めた件名', '入力済みの件名は勝手に変えない');
+    await closeWin(cw66, () => cw66.click('#compose-dialog .cancel'));
+    for (const d of await httpJson(APP_PORT, '/api/drafts')) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
 
     // バージョン表示(更新の反映確認用)

@@ -974,7 +974,7 @@ app.post('/api/ai/config', (req, res) => {
 
 // 返信下書きの生成
 app.post('/api/ai/reply', async (req, res) => {
-  const { original, patternId, instructions, senderName } = req.body || {};
+  const { original, patternId, instructions, senderName, wantSubject } = req.body || {};
   const ai = getAiSettings();
   if (!ai.apiKey) {
     return res
@@ -985,7 +985,9 @@ app.post('/api/ai/reply', async (req, res) => {
 
   const system = [
     'あなたは日本語のメール返信を下書きするアシスタントです。',
-    '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
+    wantSubject
+      ? '出力の1行目は「件名: 〜」として簡潔な件名(20文字前後)を書き、空行を1つ挟んでから本文を書いてください。それ以外の前置き・説明・記号による装飾は一切含めないでください。'
+      : '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
     '差出人は「' + (senderName || '') + '」です。末尾は「よろしくお願いいたします。」等の簡単な結びで終えてください。',
     '署名ブロック(氏名・所属・連絡先の羅列)は含めないでください。アプリ側で自動挿入されます。',
     '',
@@ -1029,13 +1031,22 @@ app.post('/api/ai/reply', async (req, res) => {
     if (response.stop_reason === 'refusal') {
       return res.status(400).json({ error: 'AIがこの内容の生成を拒否しました' });
     }
-    const draft = response.content
+    let draft = response.content
       .filter((b) => b.type === 'text')
       .map((b) => b.text)
       .join('\n')
       .trim();
     if (!draft) return res.status(500).json({ error: '下書きを生成できませんでした' });
-    res.json({ draft, pattern: pattern.label });
+    // 件名も頼んだ場合: 1行目の「件名: 〜」を取り出して本文と分ける
+    let subject;
+    if (wantSubject) {
+      const m = draft.match(/^件名[::]\s*(.+)\s*\n+/);
+      if (m) {
+        subject = m[1].trim();
+        draft = draft.slice(m[0].length).trim();
+      }
+    }
+    res.json({ draft, subject, pattern: pattern.label });
   } catch (err) {
     if (err instanceof Anthropic.AuthenticationError) {
       return res.status(400).json({ error: 'Claude APIキーが無効です。「AI設定」を確認してください' });
