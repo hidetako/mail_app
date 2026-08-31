@@ -2417,6 +2417,34 @@ function formatRecipientList(text) {
     .join(', ');
 }
 
+// 返信の冒頭に入れる宛名(企業名+氏名様)を組み立てる。
+// アドレス帳に登録があれば登録名を使い、メモの中に組織名らしい行が
+// あれば1行目に添える。未登録なら差出人の表示名をそのまま使う
+const ORG_PATTERN =
+  /株式会社|有限会社|合同会社|合資会社|法人|病院|クリニック|診療所|医院|薬局|大学|学校|高校|センター|事務所|組合|協会|会議所|役所|役場|銀行|信用金庫|保険|新聞|放送/;
+
+function replyGreeting(fromText) {
+  const email = extractEmail(fromText || '').toLowerCase();
+  if (!email) return '';
+  const contact = (state.contacts || []).find(
+    (c) => (c.email || '').toLowerCase() === email
+  );
+  if (contact?.name) {
+    const orgLine = String(contact.memo || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && l.length <= 40 && ORG_PATTERN.test(l));
+    return (orgLine ? orgLine + '\n' : '') + contact.name + '様';
+  }
+  // 未登録: 差出人の表示名(「名前 <addr>」の名前部分)を使う
+  const display = String(fromText || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/["']/g, '')
+    .trim();
+  if (!display || display.includes('@')) return '';
+  return display + '様';
+}
+
 function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.replyContext = replyContext;
   state.composeDraftId = opts.draftId || null;
@@ -2451,7 +2479,9 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   if (opts.draftId) {
     // 下書きの本文には署名も含まれているので手を加えない
   } else if (replyContext) {
-    text = `\n\n${sig ? sig + '\n\n' : ''}----- ${replyContext.label || '元のメッセージ'} -----\n${replyContext.text}`;
+    // 冒頭に宛名(企業名+氏名様)を入れてから書き始められるようにする
+    const greeting = replyGreeting(replyContext.from);
+    text = `${greeting ? greeting + '\n' : ''}\n\n${sig ? sig + '\n\n' : ''}----- ${replyContext.label || '元のメッセージ'} -----\n${replyContext.text}`;
   } else if (sig) {
     text = `${text}\n\n${sig}`;
   }
@@ -3005,6 +3035,7 @@ $('#ai-generate-btn').onclick = async () => {
         senderName: fromAcc?.name || '',
         original: state.replyContext,
         wantSubject,
+        recipientLine: state.replyContext ? replyGreeting(state.replyContext.from) : '',
       }),
     });
     if (wantSubject && r.subject && !$('#compose-subject').value.trim()) {

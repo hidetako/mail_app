@@ -4664,6 +4664,81 @@ async function imapCheck(fn) {
       '「受信」を押すと他のPCで付けた★・↩が取り込まれる'
     );
 
+    console.log('== 68. 返信の冒頭に相手の宛名(企業名+氏名様)が入る ==');
+    // 登録済みの相手: 名前とメモの組織名から宛名を組み立てる
+    const contacts68 = await httpJson(APP_PORT, '/api/contacts');
+    const hanako68 = contacts68.find((c) => c.email === 'hanako@example.jp');
+    await httpJson(APP_PORT, `/api/contacts/${hanako68.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...hanako68, memo: '山田メディカル株式会社 総務課\n面会は水曜' }),
+    });
+    const encName68 = (s) => `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        [
+          `From: ${encName68('佐藤 花子')} <hanako@example.jp>`,
+          `To: ${USER}`,
+          'Subject: GreetTest one',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'greeting test 1',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+      await client.append(
+        'INBOX',
+        [
+          `From: ${encName68('ミドリ商事 田中')} <midori@example.net>`,
+          `To: ${USER}`,
+          'Subject: GreetTest two',
+          `Date: ${new Date().toUTCString()}`,
+          '',
+          'greeting test 2',
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    await page.evaluate(async () => {
+      await reloadContacts();
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+    });
+    await page.waitForSelector('#list-items tr:has-text("GreetTest one")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("GreetTest one")');
+    await page.waitForSelector('#reply-btn', { timeout: 10000 });
+    const cw68 = await composeWin(() => page.click('#reply-btn'));
+    const body68 = await cw68.inputValue('#compose-text');
+    assert(
+      body68.startsWith('山田メディカル株式会社 総務課\n佐藤 花子様\n'),
+      `登録済みの相手は「組織名+登録名様」で始まる (実際: ${JSON.stringify(body68.split('\n').slice(0, 2))})`
+    );
+    // AI生成でも宛名が指示に含まれる
+    await cw68.click('#ai-generate-btn');
+    await cw68.waitForFunction(
+      () => document.querySelector('#ai-generate-btn').textContent.includes('下書きを生成'),
+      { timeout: 10000 }
+    );
+    const lastReq68 = claudeRequests[claudeRequests.length - 1];
+    assert(
+      String(lastReq68.body.system).includes('佐藤 花子様'),
+      'AI生成にも宛名(〇〇様で始める)が指示される'
+    );
+    await closeWin(cw68, () => cw68.click('#compose-dialog .cancel'));
+    // 未登録の相手: 差出人の表示名をそのまま使う
+    await page.click('#list-items tr:has-text("GreetTest two")');
+    await page.waitForSelector('#reply-btn', { timeout: 10000 });
+    const cw68b = await composeWin(() => page.click('#reply-btn'));
+    const body68b = await cw68b.inputValue('#compose-text');
+    assert(
+      body68b.startsWith('ミドリ商事 田中様\n'),
+      `未登録の相手は差出人の表示名+様で始まる (実際: ${JSON.stringify(body68b.split('\n')[0])})`
+    );
+    await closeWin(cw68b, () => cw68b.click('#compose-dialog .cancel'));
+    for (const d of await httpJson(APP_PORT, '/api/drafts')) {
+      await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
+    }
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

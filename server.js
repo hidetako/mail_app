@@ -974,7 +974,8 @@ app.post('/api/ai/config', (req, res) => {
 
 // 返信下書きの生成
 app.post('/api/ai/reply', async (req, res) => {
-  const { original, patternId, instructions, senderName, wantSubject } = req.body || {};
+  const { original, patternId, instructions, senderName, wantSubject, recipientLine } =
+    req.body || {};
   const ai = getAiSettings();
   if (!ai.apiKey) {
     return res
@@ -989,6 +990,9 @@ app.post('/api/ai/reply', async (req, res) => {
       ? '出力の1行目は「件名: 〜」として簡潔な件名(20文字前後)を書き、空行を1つ挟んでから本文を書いてください。それ以外の前置き・説明・記号による装飾は一切含めないでください。'
       : '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
     '差出人は「' + (senderName || '') + '」です。末尾は「よろしくお願いいたします。」等の簡単な結びで終えてください。',
+    recipientLine
+      ? '本文の書き出しは宛名「' + recipientLine + '」をそのまま書き、その後に挨拶を続けてください。'
+      : '',
     '署名ブロック(氏名・所属・連絡先の羅列)は含めないでください。アプリ側で自動挿入されます。',
     '',
     '## 敬語のルール(必ず守ること)',

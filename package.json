@@ -1,6 +1,6 @@
 {
   "name": "simple-sync-mail",
-  "version": "1.13.11",
+  "version": "1.13.12",
   "description": "複数のPCで使える、IMAP同期のシンプルなメールアプリ",
   "main": "server.js",
   "scripts": {
