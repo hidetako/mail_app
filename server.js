@@ -3810,7 +3810,10 @@ server.listen(PORT, HOST, () => {
         )
       );
     }, 3000);
-    setInterval(() => syncPull().catch(() => {}), SYNC_INTERVAL_MS);
+    // 既読・★・↩(POP3分)は他のPCの操作を取り込まないと反映されないため、
+    // 取り込みは1分間隔で行う(SYNC_INTERVAL_MS 指定時はそちらを優先)
+    const pullInterval = Number(process.env.SYNC_INTERVAL_MS) || 60 * 1000;
+    setInterval(() => syncPull().catch(() => {}), pullInterval);
   }
 });
 

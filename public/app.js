@@ -4055,7 +4055,33 @@ async function afterImport(r) {
 
 // ---- 共通イベント ----
 
-$('#refresh-btn').onclick = () => loadMessages();
+// 他のPCで付けた既読・★・↩(POP3分)を確実に取り込む。
+// 定期取り込み(1分ごと)に加えて、「受信」を押した時と
+// 別の作業からこの画面に戻ってきた時にも同期する
+let lastSyncNowAt = 0;
+function syncNowQuietly() {
+  if (Date.now() - lastSyncNowAt < 30 * 1000) return Promise.resolve();
+  lastSyncNowAt = Date.now();
+  return api('/api/sync/now', { method: 'POST' }).catch(() => {});
+}
+
+$('#refresh-btn').onclick = async () => {
+  const p = syncNowQuietly();
+  await loadMessages();
+  const synced = await p;
+  refreshBadges();
+  if (synced) loadMessages(); // 同期で変わった既読などを反映
+};
+
+window.addEventListener('focus', () => {
+  if (state.standalone) return; // 別ウィンドウ(作成・メール表示)では不要
+  syncNowQuietly().then((r) => {
+    if (r) {
+      refreshBadges();
+      loadMessages();
+    }
+  });
+});
 $('#compose-btn').onclick = () => openCompose();
 $('#settings-btn').onclick = () => openSettings();
 $('#export-contacts-btn').onclick = () =>

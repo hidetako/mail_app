@@ -4632,6 +4632,38 @@ async function imapCheck(fn) {
       await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
 
+    console.log('== 67. 他のPCで付けた★が「受信」ですぐ取り込まれる ==');
+    // PC-B が POP3 メールに★を付けて同期 → PC-A は「受信」ボタンで取り込む
+    const popAccB67 = (await httpJson(3998, '/api/config')).accounts.find(
+      (a) => a.email === POP_USER
+    );
+    const listB67 = await httpJson(3998, `/api/messages?account=${popAccB67.id}&mailbox=INBOX`);
+    const targetB67 = listB67.messages.find((m) => m.subject === 'Backlog63 mail 40');
+    await httpJson(3998, `/api/messages/${targetB67.uid}/flags?account=${popAccB67.id}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ flagged: true, needsReply: true }),
+    });
+    await httpJson(3998, '/api/sync/now', { method: 'POST' });
+    // PC-A: 画面の「受信」ボタン(同期も一緒に行う)
+    await page.evaluate(() => {
+      lastSyncNowAt = 0; // テスト用: 直前の同期による30秒の間引きを解除
+    });
+    await page.click('#refresh-btn');
+    let flagged67 = null;
+    for (let i = 0; i < 20; i++) {
+      const listA67 = await httpJson(
+        APP_PORT,
+        `/api/messages?account=${popAcc63.id}&mailbox=INBOX`
+      );
+      flagged67 = listA67.messages.find((m) => m.subject === 'Backlog63 mail 40');
+      if (flagged67?.flagged && flagged67?.needsReply) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert(
+      Boolean(flagged67?.flagged && flagged67?.needsReply),
+      '「受信」を押すと他のPCで付けた★・↩が取り込まれる'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
