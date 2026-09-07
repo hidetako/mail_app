@@ -163,6 +163,7 @@ function startImap() {
         folders: {
           Sent: { 'special-use': '\\Sent' },
           Trash: { 'special-use': '\\Trash' },
+          Drafts: { 'special-use': '\\Drafts' },
         },
       },
     },
@@ -3569,8 +3570,10 @@ async function imapCheck(fn) {
       }
       renderFolderPane();
     });
-    await page.waitForSelector('#folder-pane .folder:has-text("下書き")', { timeout: 10000 });
-    await page.click('#folder-pane .folder:has-text("下書き")');
+    // IMAP アカウントのサーバー上の「下書き」フォルダと区別し、POP3 の下書き(共有)を選ぶ
+    const popDraftsSel = '#folder-pane .folder[title*="他のPCとも共有"]';
+    await page.waitForSelector(popDraftsSel, { timeout: 10000 });
+    await page.click(popDraftsSel);
     await page.waitForSelector('#drafts-dialog[open]', { timeout: 5000 });
     const title47 = await page.textContent('#drafts-title');
     const rows47 = await page.textContent('#drafts-items');
@@ -4884,6 +4887,86 @@ async function imapCheck(fn) {
       '名前とアドレスが入った登録画面が開く'
     );
     await page.click('#contact-dialog .cancel');
+
+    console.log('== 71. サーバー上の下書き(Gmailなど)を編集・添付して送信 ==');
+    // Gmail などで作った下書きは IMAP の「下書き」フォルダに入る。
+    // 開いて「編集して送信」→ 添付を足して送れ、送信後は下書きが消える
+    await imapCheck(async (client) => {
+      await client.append(
+        'Drafts',
+        [
+          `From: ${USER}`,
+          'To: draftto@example.co.jp',
+          'Subject: DraftEdit test',
+          `Date: ${new Date().toUTCString()}`,
+          'Content-Type: multipart/mixed; boundary="b71"',
+          '',
+          '--b71',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'draft body here',
+          '--b71',
+          'Content-Type: text/plain; name="memo.txt"',
+          'Content-Disposition: attachment; filename="memo.txt"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from('memo from gmail draft').toString('base64'),
+          '--b71--',
+        ].join('\r\n'),
+        ['\\Draft']
+      );
+    });
+    await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id); // フォルダ構成をサーバーから取り直す(Drafts が増えている)
+    });
+    await page.waitForSelector('#folder-pane .folder[title="Drafts"]', { timeout: 10000 });
+    await page.click('#folder-pane .folder[title="Drafts"]');
+    await page.waitForSelector('#list-items tr:has-text("DraftEdit test")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("DraftEdit test")');
+    await page.waitForSelector('#edit-draft-btn', { timeout: 10000 });
+    assert(true, '下書きフォルダのメールに「編集して送信」ボタンが出る');
+    const cw71 = await composeWin(() => page.click('#edit-draft-btn'));
+    const to71 = await cw71.evaluate(() => composeFieldValue('#compose-to'));
+    assert(
+      to71.includes('draftto@example.co.jp') &&
+        (await cw71.inputValue('#compose-subject')) === 'DraftEdit test' &&
+        (await cw71.inputValue('#compose-text')).includes('draft body here'),
+      '宛先・件名・本文が入った作成画面で開く'
+    );
+    await cw71.setInputFiles('#compose-files', {
+      name: 'add.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('added attachment'),
+    });
+    const smtpBefore71 = smtpReceived.length;
+    await closeWin(cw71, () => cw71.click('#compose-form button.primary'));
+    for (let i = 0; i < 40 && smtpReceived.length === smtpBefore71; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert(smtpReceived.length === smtpBefore71 + 1, '下書きから送信できる');
+    const sent71 = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    const attNames71 = (sent71.attachments || []).map((a) => a.filename).sort();
+    assert(
+      sent71.to.text.includes('draftto@example.co.jp') &&
+        (sent71.text || '').includes('draft body here') &&
+        JSON.stringify(attNames71) === JSON.stringify(['add.txt', 'memo.txt']),
+      `元の添付と追加した添付の両方が付いて送られる (実際: ${JSON.stringify(attNames71)})`
+    );
+    let draftsLeft71 = -1;
+    for (let i = 0; i < 20; i++) {
+      draftsLeft71 = await imapCheck(async (client) => {
+        const lock = await client.getMailboxLock('Drafts');
+        try {
+          return client.mailbox.exists;
+        } finally {
+          lock.release();
+        }
+      });
+      if (draftsLeft71 === 0) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert(draftsLeft71 === 0, `送信した下書きはサーバーの下書きフォルダから消える (残り: ${draftsLeft71})`);
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');

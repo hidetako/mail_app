@@ -492,7 +492,11 @@ async function loadTabContent(tab) {
                 : ''
             }</div>
           </div>
-          <div class="mail-actions">
+          <div class="mail-actions">${
+            isDraftsBox(tab.accId, tab.mailbox)
+              ? '<button class="tab-edit-draft-btn primary" title="この下書きを開いて編集・添付・送信">✏️ 編集して送信</button>'
+              : ''
+          }
             <button class="tab-reply-btn">↩️ 返信</button>
             <button class="tab-reply-all-btn">👥 全員に返信</button>
             <button class="tab-forward-btn">↪️ 転送</button>
@@ -514,6 +518,8 @@ async function loadTabContent(tab) {
       date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
       text: msg.text,
     };
+    const tabEditDraft = box.querySelector('.tab-edit-draft-btn');
+    if (tabEditDraft) tabEditDraft.onclick = () => openServerDraft(msg, tab.accId, tab.mailbox);
     box.querySelector('.tab-reply-btn').onclick = () => {
       openCompose(
         {
@@ -2025,6 +2031,32 @@ function folderLabel() {
 
 // ---- メッセージ表示 ----
 
+// サーバー上の「下書き」フォルダ(Gmail などで作った下書きが入る)かどうか
+function isDraftsBox(accId, mailbox) {
+  const box = (state.foldersByAcc[accId] || []).find((b) => b.path === mailbox);
+  if (box) return box.specialUse === '\\Drafts';
+  return /drafts|下書き/i.test(String(mailbox || ''));
+}
+
+// サーバー上の下書きを作成画面で開く(編集・添付の追加・送信ができる)。
+// 元の下書きに付いていた添付は転送と同じ仕組みで引き継ぎ、送信したら下書きは消す
+function openServerDraft(msg, accId, mailbox) {
+  openCompose(
+    {
+      account: accId,
+      to: splitAddresses(msg.to).join(', '),
+      cc: splitAddresses(msg.cc).join(', '),
+      subject: msg.subject === '(件名なし)' ? '' : msg.subject || '',
+      text: msg.text || '',
+    },
+    null,
+    {
+      forwardFrom: { account: accId, mailbox, uid: msg.uid },
+      serverDraft: { account: accId, mailbox, uid: msg.uid },
+    }
+  );
+}
+
 let openMessageSeq = 0; // 連続で開いたとき、後から完了した古い取得でプレビューを上書きしない
 
 async function openMessage(msgMeta, rowEl) {
@@ -2068,7 +2100,11 @@ async function openMessage(msgMeta, rowEl) {
             }</div>
           </div>
           <div class="mail-actions">
-            <button id="popout-btn" title="別ウィンドウで開く">⧉</button>
+            <button id="popout-btn" title="別ウィンドウで開く">⧉</button>${
+              isDraftsBox(accId, mailbox)
+                ? '<button id="edit-draft-btn" class="primary" title="この下書きを開いて編集・添付・送信">✏️ 編集して送信</button>'
+                : ''
+            }
             <button id="reply-btn">↩️ 返信</button>
             <button id="reply-all-btn">👥 全員に返信</button>
             <button id="forward-btn">↪️ 転送</button>
@@ -2102,6 +2138,8 @@ async function openMessage(msgMeta, rowEl) {
     if (addAllBtn) addAllBtn.onclick = () => openBulkAddContacts(msg);
 
     $('#popout-btn').onclick = () => openMessageWindow(msgMeta);
+    const editDraftBtn = $('#edit-draft-btn');
+    if (editDraftBtn) editDraftBtn.onclick = () => openServerDraft(msg, accId, mailbox);
     $('#reply-btn').onclick = () => {
       openCompose(
         {
@@ -2586,6 +2624,7 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.replyContext = replyContext;
   state.composeDraftId = opts.draftId || null;
   state.forwardFrom = opts.forwardFrom || null;
+  state.serverDraft = opts.serverDraft || null; // サーバー上の下書き {account, mailbox, uid}
   // 下書きを開いたときは「削除」、新規作成中は「破棄」と表示する
   $('#compose-discard').textContent = opts.draftId ? '🗑️ 下書きを削除' : '🗑️ 破棄';
   const select = $('#compose-from');
@@ -2619,10 +2658,14 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
     // 冒頭に宛名(企業名+氏名様)を入れてから書き始められるようにする
     const greeting = replyGreeting(replyContext.from);
     text = `${greeting ? greeting + '\n' : ''}\n\n${sig ? sig + '\n\n' : ''}----- ${replyContext.label || '元のメッセージ'} -----\n${replyContext.text}`;
-  } else if (sig) {
+  } else if (sig && !opts.serverDraft) {
+    // サーバー上の下書きは本文がそのまま完成形なので署名を足さない
     text = `${text}\n\n${sig}`;
   }
   $('#compose-text').value = text;
+  if (opts.serverDraft) {
+    toast('下書きに付いていた添付はそのまま送信されます(追加の添付もできます)');
+  }
 
   // 差出人を切り替えたら署名も入れ替える
   select.onchange = () => {
@@ -3031,6 +3074,16 @@ $('#compose-form').onsubmit = async (e) => {
       composeSent = true;
       $('#compose-dialog').close();
       toast('送信しました');
+    }
+    // サーバー上の下書き(Gmailなど)から送信した場合は、その下書きを消す
+    if (state.serverDraft) {
+      const d = state.serverDraft;
+      state.serverDraft = null;
+      await api('/api/messages/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ account: d.account, mailbox: d.mailbox, uids: [d.uid] }),
+      }).catch(() => {});
+      invalidateListCache();
     }
     // 下書きから送信した場合は下書きを消す
     if (state.composeDraftId) {
