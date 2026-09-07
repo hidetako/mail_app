@@ -4852,6 +4852,39 @@ async function imapCheck(fn) {
       { timeout: 10000 }
     );
 
+    console.log('== 70. メール表示のアドレスを右クリック → アドレス帳の編集・登録 ==');
+    await page.click('#th-date'); // 並びを既定に戻しておく(日付の新しい順)
+    await page.click('#th-date');
+    await page.waitForSelector('#list-items tr:has-text("GreetTest one")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("GreetTest one")');
+    await page.waitForSelector('#preview-pane .addr[data-email="hanako@example.jp"]', { timeout: 10000 });
+    await page.click('#preview-pane .addr[data-email="hanako@example.jp"]', { button: 'right' });
+    await page.waitForSelector('#ctx-menu:not([hidden])', { timeout: 5000 });
+    const menu70 = await page.textContent('#ctx-menu');
+    assert(menu70.includes('アドレス帳で編集'), `登録済みの相手は「アドレス帳で編集」が出る (実際: ${menu70.replace(/\s+/g, ' ').trim()})`);
+    await page.click('#ctx-menu .ctx-item:has-text("アドレス帳で編集")');
+    await page.waitForSelector('#contact-dialog[open]', { timeout: 5000 });
+    assert(
+      (await page.inputValue('#contact-email')) === 'hanako@example.jp' &&
+        (await page.inputValue('#contact-name')) === '佐藤 花子',
+      '登録内容が入った編集画面が開く'
+    );
+    await page.click('#contact-dialog .cancel');
+    // 未登録の相手
+    await page.click('#list-items tr:has-text("GreetTest two")');
+    await page.waitForSelector('#preview-pane .addr[data-email="midori@example.net"]', { timeout: 10000 });
+    await page.click('#preview-pane .addr[data-email="midori@example.net"]', { button: 'right' });
+    await page.waitForSelector('#ctx-menu:not([hidden])', { timeout: 5000 });
+    assert((await page.textContent('#ctx-menu')).includes('アドレス帳に登録'), '未登録の相手は「アドレス帳に登録」が出る');
+    await page.click('#ctx-menu .ctx-item:has-text("アドレス帳に登録")');
+    await page.waitForSelector('#contact-dialog[open]', { timeout: 5000 });
+    assert(
+      (await page.inputValue('#contact-email')) === 'midori@example.net' &&
+        (await page.inputValue('#contact-name')) === 'ミドリ商事 田中',
+      '名前とアドレスが入った登録画面が開く'
+    );
+    await page.click('#contact-dialog .cancel');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

@@ -425,6 +425,10 @@ body.standalone #statusbar {
 }
 body.standalone #tab-view { border-top: none; }
 
+/* メール表示のアドレス(右クリックで編集・登録など) */
+.mail-header .addr { cursor: context-menu; border-bottom: 1px dotted transparent; }
+.mail-header .addr:hover { border-bottom-color: var(--accent); }
+
 /* 右クリックメニュー */
 #ctx-menu {
   position: fixed;

@@ -329,6 +329,44 @@ function displayName(addrText) {
   return (m && m[1].trim()) || String(addrText).split(',')[0].trim();
 }
 
+// メール表示のヘッダー用: 宛先の1件ずつを右クリックできる要素にする
+// (右クリック → アドレス帳で編集/登録・このアドレスにメール・コピー)
+function addrListHtml(addrText) {
+  return String(addrText || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const email = extractEmail(part);
+      return `<span class="addr" data-email="${escapeHtml(email)}" data-name="${escapeHtml(
+        displayName(part)
+      )}" title="右クリックでアドレス帳の編集・登録など">${escapeHtml(prettyAddress(part))}</span>`;
+    })
+    .join(', ');
+}
+
+// アドレスの右クリックメニュー(プレビュー・別ウィンドウ・タブ表示で共通)
+document.addEventListener('contextmenu', (e) => {
+  const el = e.target.closest?.('.mail-header .addr');
+  if (!el) return;
+  e.preventDefault();
+  const email = el.dataset.email || '';
+  const name = el.dataset.name || '';
+  const contact = (state.contacts || []).find(
+    (c) => (c.email || '').toLowerCase() === email.toLowerCase()
+  );
+  showCtxMenu(e.clientX, e.clientY, [
+    contact
+      ? { label: '👤 アドレス帳で編集', action: () => openContactDialog(contact) }
+      : { label: '➕ アドレス帳に登録', action: () => openContactDialog({ name, email }) },
+    { label: '✏️ このアドレスにメール', action: () => openCompose({ to: email }) },
+    {
+      label: '📋 アドレスをコピー',
+      action: () => navigator.clipboard?.writeText(email).then(() => toast('コピーしました')),
+    },
+  ]);
+});
+
 function prettyAddress(addrText) {
   // 表示用: 名前を囲む引用符を除去
   return String(addrText).replace(/"([^"]*)"\s*(?=<)/g, '$1 ');
@@ -445,9 +483,9 @@ async function loadTabContent(tab) {
         <div class="from-line">
           ${senderAvatarHtml(msg.from)}
           <div class="meta">
-            <div class="from-name">${escapeHtml(prettyAddress(msg.from))}</div>
-            <div>宛先: ${escapeHtml(prettyAddress(msg.to))}${
-              msg.cc ? ` / CC: ${escapeHtml(prettyAddress(msg.cc))}` : ''
+            <div class="from-name">${addrListHtml(msg.from)}</div>
+            <div>宛先: ${addrListHtml(msg.to)}${
+              msg.cc ? ` / CC: ${addrListHtml(msg.cc)}` : ''
             } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}${
               collectUnknownRecipients(msg).length
                 ? ' <button class="add-all-btn" title="このメールの差出人・宛先・CCの未登録の相手をまとめて登録">➕ 全員をアドレス帳へ</button>'
@@ -2016,13 +2054,13 @@ async function openMessage(msgMeta, rowEl) {
         <div class="from-line">
           ${senderAvatarHtml(msg.from)}
           <div class="meta">
-            <div class="from-name">${escapeHtml(prettyAddress(msg.from))}${
+            <div class="from-name">${addrListHtml(msg.from)}${
               senderKnown
                 ? ''
                 : ' <button id="add-contact-btn" title="この差出人をアドレス帳に追加">➕ アドレス帳へ</button>'
             }</div>
-            <div>宛先: ${escapeHtml(prettyAddress(msg.to))}${
-              msg.cc ? ` / CC: ${escapeHtml(prettyAddress(msg.cc))}` : ''
+            <div>宛先: ${addrListHtml(msg.to)}${
+              msg.cc ? ` / CC: ${addrListHtml(msg.cc)}` : ''
             } — ${msg.date ? new Date(msg.date).toLocaleString('ja-JP') : ''}${
               collectUnknownRecipients(msg).length
                 ? ' <button class="add-all-btn" title="このメールの差出人・宛先・CCの未登録の相手をまとめて登録">➕ 全員をアドレス帳へ</button>'
