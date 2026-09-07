@@ -725,8 +725,28 @@ async function imapCheck(fn) {
     );
     assert(claudeRequests.length === 2, `再生成で Claude API が 2 回目も呼ばれる (実際: ${claudeRequests.length})`);
     assert(
-      String(claudeRequests[1].body.system).includes('お疲れ様です'),
-      '院内用パターンに切り替わった指示が使われる'
+      String(claudeRequests[1].body.system).includes('お疲れ様です') &&
+        String(claudeRequests[1].body.system).includes('フランク'),
+      '院内用パターンに切り替わった指示(フランクな文面)が使われる'
+    );
+    // 以前の硬い院内用の指示文が保存・同期されていても、新しいフランクな文に読み替える
+    const oldInternal =
+      '院内の同僚・他部署のスタッフ宛の返信です。過度にかしこまらず、簡潔で要点がすぐ伝わる文面にしてください。冒頭は「お疲れ様です。」で始めてください。';
+    const aiUrl = `http://localhost:${APP_PORT}/api/ai/config`;
+    const aiCfgNow = await fetch(aiUrl).then((r) => r.json());
+    await fetch(aiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        patterns: aiCfgNow.patterns.map((p) =>
+          p.id === 'internal' ? { ...p, instruction: oldInternal } : p
+        ),
+      }),
+    });
+    const migrated = (await fetch(aiUrl).then((r) => r.json())).patterns.find((p) => p.id === 'internal');
+    assert(
+      migrated.instruction.includes('フランク'),
+      '以前の硬い院内用の指示文は自動で新しい文に読み替えられる'
     );
     await cw11.screenshot({ path: path.join(SHOT_DIR, '4-ai-compose.png') });
     await closeWin(cw11, () => cw11.click('#compose-dialog .cancel'));

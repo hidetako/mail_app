@@ -917,12 +917,21 @@ function importContacts(parsedContacts) {
 const AI_MODEL = 'claude-opus-4-8';
 
 // 初期の返信パターン(あくまで初期値。名前・指示文ともAI設定画面で自由に編集・追加・削除できる)
+// 以前の院内用の指示文。硬すぎるという声を受けて書き換えたため、
+// 保存済み・同期済みの設定がこの文のままなら新しい文に読み替える
+// (自分で書き換えた指示文はそのまま尊重する)
+const OLD_INTERNAL_INSTRUCTION =
+  '院内の同僚・他部署のスタッフ宛の返信です。過度にかしこまらず、簡潔で要点がすぐ伝わる文面にしてください。冒頭は「お疲れ様です。」で始めてください。';
+
 const DEFAULT_AI_PATTERNS = [
   {
     id: 'internal',
     label: '院内用',
     instruction:
-      '院内の同僚・他部署のスタッフ宛の返信です。過度にかしこまらず、簡潔で要点がすぐ伝わる文面にしてください。冒頭は「お疲れ様です。」で始めてください。',
+      '院内の同僚・他部署のスタッフ宛です。同僚同士の会話に近い、フランクで親しみやすい文面にしてください。' +
+      '冒頭は「お疲れ様です。」。です・ます調は保ちつつ、「〜いたします」「〜させていただきます」のような堅い謙譲表現や、' +
+      '「ご多忙のところ恐れ入りますが」「何卒」などの定型的なビジネス文句は使わず、短い文で要点だけを伝えてください。' +
+      '結びは「よろしくお願いします。」程度で軽く。',
   },
   {
     id: 'external',
@@ -937,8 +946,14 @@ function getAiSettings() {
   const ai = config.ai || {};
   return {
     apiKey: ai.apiKey || process.env.ANTHROPIC_API_KEY || '',
-    patterns:
-      Array.isArray(ai.patterns) && ai.patterns.length ? ai.patterns : DEFAULT_AI_PATTERNS,
+    patterns: (Array.isArray(ai.patterns) && ai.patterns.length
+      ? ai.patterns
+      : DEFAULT_AI_PATTERNS
+    ).map((p) =>
+      p.instruction === OLD_INTERNAL_INSTRUCTION
+        ? { ...p, instruction: DEFAULT_AI_PATTERNS[0].instruction }
+        : p
+    ),
   };
 }
 
@@ -1006,6 +1021,8 @@ app.post('/api/ai/reply', async (req, res) => {
     '- 相手の行動には尊敬語を使う。「ご確認ください」「お越しいただけますでしょうか」など。',
     '- 「させていただく」を多用しない。基本は「いたします」。',
     '- 二重敬語を使わない。誤「おっしゃられる」「ご覧になられる」「伺わせていただきます」。',
+    '- ただし、下のトーン指定が院内向け・フランク・くだけた文面を求めている場合は、',
+    '  上の敬語ルールより「自然で親しみやすい丁寧語(です・ます)」を優先し、謙譲語や定型句を使わない。',
     '',
     '## 返信のトーン・スタイル指定',
     pattern.instruction,
