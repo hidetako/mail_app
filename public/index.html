@@ -84,15 +84,15 @@
           <thead>
             <tr>
               <th class="col-sel"><input type="checkbox" id="mail-sel-all" title="表示中をすべて選択"></th>
-              <th class="col-dot" title="未読">●</th>
-              <th class="col-mark" title="重要">★</th>
-              <th class="col-mark" title="要返信">↩</th>
+              <th class="col-dot filter-th" id="th-unread" title="クリックで未読だけ表示">●</th>
+              <th class="col-mark filter-th" id="th-flagged" title="クリックで重要だけ表示">★</th>
+              <th class="col-mark filter-th" id="th-reply" title="クリックで要返信だけ表示">↩</th>
               <!-- つまみは右隣の列の幅を調整する(件名は残り幅を自動で使う) -->
-              <th class="col-subject">件名<span class="col-grip" data-col="corr"
+              <th class="col-subject sortable" id="th-subject" title="クリックで並べ替え">件名<span class="sort-ind"></span><span class="col-grip" data-col="corr"
                     title="ドラッグで境界を移動 / ダブルクリックで戻す"></span></th>
-              <th class="col-corr">通信相手<span class="col-grip" data-col="date"
+              <th class="col-corr sortable" id="th-corr" title="クリックで並べ替え">通信相手<span class="sort-ind"></span><span class="col-grip" data-col="date"
                     title="ドラッグで境界を移動 / ダブルクリックで戻す"></span></th>
-              <th class="col-date">日付</th>
+              <th class="col-date sortable" id="th-date" title="クリックで並べ替え">日付<span class="sort-ind"></span></th>
             </tr>
           </thead>
           <tbody id="list-items"></tbody>

@@ -22,6 +22,7 @@ const state = {
   ui: null, // レイアウト等のUI設定(localStorage)
   searchQ: '', // 検索キーワード
   unreadOnly: false, // 未読のみ表示
+  listFilter: { flagged: false, needsReply: false }, // 重要★/要返信↩だけ表示
   loadingMore: false, // 無限スクロールの読み込み中
   loadedCount: 0, // 現在読み込み済みの件数
   msgTabs: [], // ダブルクリックで開いたメールのタブ
@@ -75,6 +76,7 @@ function loadUi() {
     dark: false,
     zoom: 100,
     threading: false,
+    sort: { key: 'date', dir: 'desc' }, // 一覧の並び順(既定: 日付の新しい順)
     mailCols: {}, // 一覧の列幅 {subject, corr, date}(px)。未設定は自動
     smartViews: { needsReply: true }, // 表示する統合ビュー(全アカウント横断)
     smartCollapsed: false, // 統合トレイの下のビューを折りたたむか
@@ -1567,7 +1569,32 @@ function listQueryParams() {
   let p = `&page=${state.page}`;
   if (state.searchQ) p += `&q=${encodeURIComponent(state.searchQ)}`;
   if (state.unreadOnly) p += '&unseen=1';
+  if (state.listFilter.flagged) p += '&flagged=1';
+  if (state.listFilter.needsReply) p += '&needsReply=1';
   return p;
+}
+
+// 未読・★・↩のどれかで絞り込んでいるか
+function anyListFilter() {
+  return Boolean(state.unreadOnly || state.listFilter.flagged || state.listFilter.needsReply);
+}
+
+// 一覧の並べ替え(既定は日付の新しい順。見出しのクリックで昇順/降順を切り替え)
+function sortForList(msgs) {
+  const { key = 'date', dir = 'desc' } = state.ui.sort || {};
+  const sign = dir === 'asc' ? 1 : -1;
+  const val = (m) =>
+    key === 'subject'
+      ? String(m.subject || '')
+      : key === 'from'
+        ? String(correspondentOf(m) || '').replace(/^→\s*/, '')
+        : new Date(m.date).getTime() || 0;
+  return [...msgs].sort((a, b) => {
+    const va = val(a);
+    const vb = val(b);
+    const c = typeof va === 'number' ? va - vb : va.localeCompare(vb, 'ja');
+    return c * sign;
+  });
 }
 
 // スレッド表示用: Re:/Fwd: を除いた件名で同一スレッド判定
@@ -1582,8 +1609,10 @@ function threadKey(subject) {
 function renderList() {
   const tbody = $('#list-items');
   tbody.innerHTML = '';
-  const msgs = applyFlagOverrides(state.loadedMessages || []).filter(
-    (m) => !pendingDelete || !pendingDelete.keys.has(`${msgAccountId(m)}:${m.uid}`)
+  const msgs = sortForList(
+    applyFlagOverrides(state.loadedMessages || []).filter(
+      (m) => !pendingDelete || !pendingDelete.keys.has(`${msgAccountId(m)}:${m.uid}`)
+    )
   );
   if (!msgs.length) {
     tbody.innerHTML = '<tr><td colspan="7" class="dim">メッセージはありません</td></tr>';
@@ -1644,7 +1673,8 @@ function listCacheKey() {
     : state.unified
       ? 'unified'
       : `${state.accountId}:${state.mailbox}`;
-  return `mailapp-list-${view}:${state.searchQ || ''}:${state.unreadOnly ? 1 : 0}:${state.ui.searchScope || 'folder'}`;
+  const f = `${state.unreadOnly ? 1 : 0}${state.listFilter.flagged ? 1 : 0}${state.listFilter.needsReply ? 1 : 0}`;
+  return `mailapp-list-${view}:${state.searchQ || ''}:${f}:${state.ui.searchScope || 'folder'}`;
 }
 
 function saveListCache(messages, total) {
@@ -1682,9 +1712,15 @@ function showCachedList() {
   }
 }
 
+// 読み込みの通し番号。絞り込みやフォルダを素早く切り替えたとき、
+// 先に始まった古い読み込みの結果が後から届いて新しい表示を上書きしないようにする
+let loadSeq = 0;
+
 async function loadMessages(append = false) {
   if (!state.accountId && !state.unified && !state.special) return;
   if (append && state.loadingMore) return;
+  // 追加読み込み(スクロール)は番号を進めない: 進行中の本体の読み込みを邪魔しない
+  const reqId = append ? loadSeq : ++loadSeq;
   const tbody = $('#list-items');
   if (append) {
     state.loadingMore = true;
@@ -1701,10 +1737,10 @@ async function loadMessages(append = false) {
   }
   try {
     const scopeAll =
-      state.ui.searchScope === 'all' && Boolean(state.searchQ || state.unreadOnly);
+      state.ui.searchScope === 'all' && Boolean(state.searchQ || anyListFilter());
     const data = scopeAll
       ? await api(
-          `/api/search-all?q=${encodeURIComponent(state.searchQ)}${state.unreadOnly ? '&unseen=1' : ''}`
+          `/api/search-all?dummy=1${listQueryParams().replace(/&page=\d+/, '')}` // q・未読・★・↩を含む
         )
       : state.special
       ? await api(`/api/smart/${encodeURIComponent(state.special)}`)
@@ -1714,6 +1750,7 @@ async function loadMessages(append = false) {
             `/api/messages?account=${encodeURIComponent(state.accountId)}` +
               `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
           );
+    if (reqId !== loadSeq) return; // その後に別の読み込みが始まっている(古い結果は捨てる)
     reconcileFlagOverrides(data.messages); // サーバーが追いついた操作は忘れる
     state.total = data.total;
     state.pageSize = data.pageSize;
@@ -1730,6 +1767,8 @@ async function loadMessages(append = false) {
     const filters = [
       state.searchQ ? `「${state.searchQ}」で検索` : '',
       state.unreadOnly ? '未読のみ' : '',
+      state.listFilter.flagged ? '重要のみ' : '',
+      state.listFilter.needsReply ? '要返信のみ' : '',
     ]
       .filter(Boolean)
       .join(' / ');
@@ -1746,6 +1785,7 @@ async function loadMessages(append = false) {
           : folderLabel();
     setStatus(`${viewLabel}${filters ? ` (${filters})` : ''}: 全 ${state.total} 件`);
   } catch (err) {
+    if (reqId !== loadSeq) return; // 古い読み込みの失敗は表示しない
     if (!append) {
       if (state.loadedMessages?.length) {
         // 取得できなくても、前回の内容は消さずに残す(圏外・サーバー停止時)
@@ -1860,7 +1900,7 @@ $('#list-scroll').addEventListener('scroll', () => {
 $('#search-scope').onchange = () => {
   state.ui.searchScope = $('#search-scope').value;
   saveUi();
-  if (state.searchQ || state.unreadOnly) loadMessages();
+  if (state.searchQ || anyListFilter()) loadMessages();
 };
 
 // 検索(入力後少し待ってから実行)
@@ -1877,8 +1917,67 @@ $('#mail-search').oninput = () => {
 $('#filter-unread').onclick = () => {
   state.unreadOnly = !state.unreadOnly;
   $('#filter-unread').classList.toggle('filter-on', state.unreadOnly);
+  updateListHeaders();
   loadMessages();
 };
+
+// ---- 一覧の見出し: 並べ替え(件名・通信相手・日付)と絞り込み(●★↩) ----
+function updateListHeaders() {
+  const { key = 'date', dir = 'desc' } = state.ui.sort || {};
+  for (const [id, k] of [
+    ['th-subject', 'subject'],
+    ['th-corr', 'from'],
+    ['th-date', 'date'],
+  ]) {
+    const th = $('#' + id);
+    if (!th) continue;
+    const ind = th.querySelector('.sort-ind');
+    if (ind) ind.textContent = key === k ? (dir === 'asc' ? '▲' : '▼') : '';
+    th.classList.toggle('sorted', key === k);
+  }
+  $('#th-unread')?.classList.toggle('filter-on', Boolean(state.unreadOnly));
+  $('#th-flagged')?.classList.toggle('filter-on', state.listFilter.flagged);
+  $('#th-reply')?.classList.toggle('filter-on', state.listFilter.needsReply);
+}
+
+function setListSort(k) {
+  const cur = state.ui.sort || { key: 'date', dir: 'desc' };
+  state.ui.sort =
+    cur.key === k
+      ? { key: k, dir: cur.dir === 'asc' ? 'desc' : 'asc' } // 同じ列: 昇順⇔降順
+      : { key: k, dir: k === 'date' ? 'desc' : 'asc' }; // 日付は新しい順、他は昇順から
+  saveUi();
+  updateListHeaders();
+  renderList();
+}
+
+for (const [id, k] of [
+  ['th-subject', 'subject'],
+  ['th-corr', 'from'],
+  ['th-date', 'date'],
+]) {
+  const th = $('#' + id);
+  if (!th) continue;
+  th.onclick = (e) => {
+    if (e.target.classList.contains('col-grip')) return; // 幅の調整つまみは対象外
+    setListSort(k);
+  };
+}
+if ($('#th-unread')) $('#th-unread').onclick = () => $('#filter-unread').click();
+if ($('#th-flagged')) {
+  $('#th-flagged').onclick = () => {
+    state.listFilter.flagged = !state.listFilter.flagged;
+    updateListHeaders();
+    loadMessages();
+  };
+}
+if ($('#th-reply')) {
+  $('#th-reply').onclick = () => {
+    state.listFilter.needsReply = !state.listFilter.needsReply;
+    updateListHeaders();
+    loadMessages();
+  };
+}
 
 function folderLabel() {
   return state.mailbox === 'INBOX'
@@ -4191,6 +4290,7 @@ async function init() {
   loadFoldersCache();
   applyLayout();
   applyTheme();
+  updateListHeaders();
   initResizers();
   initMailColResizers();
   applyMailCols();

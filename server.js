@@ -2173,8 +2173,22 @@ app.get('/api/mailboxes', async (req, res, next) => {
 });
 
 // IMAP検索(件名・差出人・本文のOR + 未読)。サーバー互換性のため個別に検索して結合
-async function searchImapUids(client, q, unseenOnly) {
-  const base = unseenOnly ? { seen: false } : {};
+// 一覧の絞り込み(未読・重要★・要返信↩)。クエリの unseen/flagged/needsReply=1 から作る。
+// どれも無ければ null(絞り込みなし)
+function parseListFilter(query) {
+  const f = {
+    unseen: query.unseen === '1',
+    flagged: query.flagged === '1',
+    needsReply: query.needsReply === '1',
+  };
+  return f.unseen || f.flagged || f.needsReply ? f : null;
+}
+
+async function searchImapUids(client, q, listFilter) {
+  const base = {};
+  if (listFilter?.unseen) base.seen = false;
+  if (listFilter?.flagged) base.flagged = true;
+  if (listFilter?.needsReply) base.keyword = 'NeedsReply';
   if (!q) return client.search({ ...base }, { uid: true });
   const found = new Set();
   for (const key of ['subject', 'from', 'body']) {
@@ -2311,11 +2325,13 @@ function pop3Folder(entry) {
 }
 
 // POP3のローカル取り込み分を検索・フィルタ
-function filterPop3Entries(account, index, q, unseenOnly, folder = 'INBOX') {
+function filterPop3Entries(account, index, q, listFilter, folder = 'INBOX') {
   let entries = Object.entries(index)
     .map(([id, m]) => ({ uid: id, ...m }))
     .filter((m) => pop3Folder(m) === folder);
-  if (unseenOnly) entries = entries.filter((m) => !m.seen);
+  if (listFilter?.unseen) entries = entries.filter((m) => !m.seen);
+  if (listFilter?.flagged) entries = entries.filter((m) => Boolean(m.flagged));
+  if (listFilter?.needsReply) entries = entries.filter((m) => Boolean(m.needsReply));
   if (q) {
     const lower = q.toLowerCase();
     const { dir } = pop3Paths(account.id);
@@ -2347,7 +2363,7 @@ app.get('/api/messages', async (req, res, next) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = 50;
   const q = String(req.query.q || '').trim();
-  const unseenOnly = req.query.unseen === '1';
+  const listFilter = parseListFilter(req.query);
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
@@ -2364,7 +2380,7 @@ app.get('/api/messages', async (req, res, next) => {
       } else {
         index = loadPop3Index(account.id); // 送信済み・ゴミ箱はローカルのみ
       }
-      const entries = filterPop3Entries(account, index, q, unseenOnly, mailbox);
+      const entries = filterPop3Entries(account, index, q, listFilter, mailbox);
       const total = entries.length;
       const messages = entries.slice((page - 1) * pageSize, page * pageSize).map((m) => ({
         uid: m.uid,
@@ -2383,8 +2399,8 @@ app.get('/api/messages', async (req, res, next) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
         // 検索・未読フィルタ時はUID検索してから取得(添付ファイル名も対象)
-        if (q || unseenOnly) {
-          let found = await searchImapUids(client, q, unseenOnly);
+        if (q || listFilter) {
+          let found = await searchImapUids(client, q, listFilter);
           if (q) {
             const attUids = await searchAttachmentUids(client, q);
             found = [...new Set([...found, ...attUids])];
@@ -3016,7 +3032,7 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
 // 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示。
 // total は「そのアカウントに実際にある件数」を返し、limit まで取得する
 // (スクロールで続きを読むとき、limit を増やして呼び直す)
-async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false) {
+async function listInboxMessages(account, limit = 50, q = '', listFilter = null) {
   if (isPop3(account)) {
     let index;
     try {
@@ -3024,7 +3040,7 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
     } catch {
       index = loadPop3Index(account.id);
     }
-    const entries = filterPop3Entries(account, index, q, unseenOnly);
+    const entries = filterPop3Entries(account, index, q, listFilter);
     return {
       total: entries.length,
       messages: entries.slice(0, limit).map((m) => ({
@@ -3043,8 +3059,8 @@ async function listInboxMessages(account, limit = 50, q = '', unseenOnly = false
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
-      if (q || unseenOnly) {
-        const found = await searchImapUids(client, q, unseenOnly);
+      if (q || listFilter) {
+        const found = await searchImapUids(client, q, listFilter);
         const uids = found.slice(-limit);
         const messages = uids.length
           ? await fetchListMessages(client, account.id, 'INBOX', uids.join(','), true)
@@ -3066,7 +3082,7 @@ app.get('/api/unified', async (req, res, next) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = 50;
   const q = String(req.query.q || '').trim();
-  const unseenOnly = req.query.unseen === '1';
+  const listFilter = parseListFilter(req.query);
   try {
     const config = loadConfig();
     const targets = config.accounts.filter((a) => a.pass);
@@ -3075,7 +3091,7 @@ app.get('/api/unified', async (req, res, next) => {
     const results = await Promise.all(
       targets.map(async (a) => {
         try {
-          const r = await listInboxMessages(a, depth, q, unseenOnly);
+          const r = await listInboxMessages(a, depth, q, listFilter);
           return {
             total: r.total,
             messages: r.messages.map((m) => ({
@@ -3618,14 +3634,14 @@ app.get('/api/needs-reply', async (req, res, next) => {
 // すべてのアカウントの受信トレイと送信済みを一度に検索する。
 // アカウントごとに並列で問い合わせ、失敗したアカウントは飛ばして続ける
 
-async function searchAccountAll(account, q, unseenOnly) {
+async function searchAccountAll(account, q, listFilter) {
   const summary = accountSummary(account);
   if (isPop3(account)) {
     // POP3 は取り込み済みのメールから探す(全フォルダ)
     const index = loadPop3Index(account.id);
     const out = [];
     for (const folder of ['INBOX', 'Sent', 'Trash']) {
-      for (const m of filterPop3Entries(account, index, q, unseenOnly, folder)) {
+      for (const m of filterPop3Entries(account, index, q, listFilter, folder)) {
         out.push({
           uid: m.uid,
           subject: m.subject,
@@ -3653,7 +3669,7 @@ async function searchAccountAll(account, q, unseenOnly) {
     for (const box of boxes) {
       const lock = await client.getMailboxLock(box);
       try {
-        let found = await searchImapUids(client, q, unseenOnly);
+        let found = await searchImapUids(client, q, listFilter);
         if (q) {
           const attUids = await searchAttachmentUids(client, q);
           found = [...new Set([...found, ...attUids])];
@@ -3673,14 +3689,14 @@ async function searchAccountAll(account, q, unseenOnly) {
 
 app.get('/api/search-all', async (req, res, next) => {
   const q = String(req.query.q || '').trim();
-  const unseenOnly = req.query.unseen === '1';
+  const listFilter = parseListFilter(req.query);
   try {
-    if (!q && !unseenOnly) return res.json({ total: 0, page: 1, pageSize: 300, messages: [] });
+    if (!q && !listFilter) return res.json({ total: 0, page: 1, pageSize: 300, messages: [] });
     const config = loadConfig();
     const targets = config.accounts.filter((a) => a.pass);
     const results = await Promise.all(
       targets.map((a) =>
-        searchAccountAll(a, q, unseenOnly).catch((err) => {
+        searchAccountAll(a, q, listFilter).catch((err) => {
           console.log(`横断検索に失敗 (${a.email || a.user}): ${err.message}`);
           return [];
         })

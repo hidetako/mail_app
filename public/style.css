@@ -404,6 +404,19 @@ body[data-layout="threecol"] #resizer-split {
 }
 .col-grip:hover::after { background: var(--accent); width: 2px; }
 
+/* 見出しのクリックで並べ替え(▲▼)・絞り込み(●★↩) */
+#message-table thead th.sortable,
+#message-table thead th.filter-th { cursor: pointer; user-select: none; }
+#message-table thead th.sortable:hover,
+#message-table thead th.filter-th:hover { color: var(--accent); }
+#message-table thead th.sorted { color: var(--accent); }
+#message-table thead th .sort-ind { font-size: 9px; margin-left: 3px; }
+#message-table thead th.filter-on {
+  color: #fff;
+  background: var(--accent);
+  border-radius: 4px;
+}
+
 /* 別ウィンドウ(メール表示・作成)モード: アプリのタブ・ツールバーなどは隠す */
 body.standalone #tabbar,
 body.standalone #toolbar,

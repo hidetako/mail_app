@@ -4739,6 +4739,99 @@ async function imapCheck(fn) {
       await fetch(`http://localhost:${APP_PORT}/api/drafts/${d.id}`, { method: 'DELETE' });
     }
 
+    console.log('== 69. 一覧の並べ替え(見出しクリック)と ★・↩ の絞り込み ==');
+    await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+    });
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const imapAcc69 = await page.evaluate(() => state.accountId);
+    const list69 = await httpJson(APP_PORT, `/api/messages?account=${imapAcc69}&mailbox=INBOX`);
+    const g1 = list69.messages.find((m) => m.subject === 'GreetTest one');
+    const g2 = list69.messages.find((m) => m.subject === 'GreetTest two');
+    await httpJson(APP_PORT, `/api/messages/${g2.uid}/flags?account=${imapAcc69}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ flagged: true }),
+    });
+    await httpJson(APP_PORT, `/api/messages/${g1.uid}/flags?account=${imapAcc69}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ needsReply: true }),
+    });
+    // 画面の並びが件名順(ブラウザの日本語照合順)になっているかを確かめる
+    const subjectOrder = (dir) =>
+      page.$$eval(
+        '#list-items tr[data-uid]',
+        (els, d) => {
+          const subs = els.map((el) => el._msg.subject || '');
+          const ok = subs.every(
+            (sv, i) => i === 0 || subs[i - 1].localeCompare(sv, 'ja') * (d === 'asc' ? 1 : -1) <= 0
+          );
+          return { n: subs.length, ok, first: subs[0] };
+        },
+        dir
+      );
+    // 件名で並べ替え: 1回目は昇順、2回目は降順
+    await page.click('#th-subject');
+    const asc69 = await subjectOrder('asc');
+    assert(
+      asc69.n > 2 && asc69.ok,
+      `件名をクリックすると昇順になる (先頭: ${JSON.stringify(asc69.first)})`
+    );
+    assert((await page.textContent('#th-subject')).includes('▲'), '見出しに昇順の印(▲)が出る');
+    await page.click('#th-subject');
+    const desc69 = await subjectOrder('desc');
+    assert(desc69.ok, `もう一度クリックすると降順になる (先頭: ${JSON.stringify(desc69.first)})`);
+    // 日付に戻すと新しい順(既定)
+    await page.click('#th-date');
+    const dates69 = await page.$$eval('#list-items tr[data-uid]', (els) =>
+      els.map((el) => new Date(el._msg.date).getTime())
+    );
+    assert(
+      dates69.every((d, i) => i === 0 || dates69[i - 1] >= d) &&
+        (await page.textContent('#th-date')).includes('▼'),
+      '日付をクリックすると新しい順(▼)に戻る'
+    );
+    // ★の見出しで重要だけ、↩の見出しで要返信だけに絞り込む
+    await page.click('#th-flagged');
+    await page.waitForFunction(
+      () => document.querySelector('#statusbar').textContent.includes('重要のみ'),
+      null,
+      { timeout: 10000 }
+    );
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const starRows = await page.$$eval('#list-items tr[data-uid]', (els) => ({
+      n: els.length,
+      allOn: els.every((el) => el.querySelector('.mark-star.on')),
+      hasG2: els.some((el) => el.textContent.includes('GreetTest two')),
+    }));
+    assert(
+      starRows.n > 0 && starRows.allOn && starRows.hasG2,
+      `★をクリックすると重要マークのメールだけになる (${starRows.n}件)`
+    );
+    await page.click('#th-flagged'); // 解除
+    await page.click('#th-reply');
+    await page.waitForFunction(
+      () => document.querySelector('#statusbar').textContent.includes('要返信のみ'),
+      null,
+      { timeout: 10000 }
+    );
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    const replyRows = await page.$$eval('#list-items tr[data-uid]', (els) => ({
+      n: els.length,
+      allOn: els.every((el) => el.querySelector('.mark-reply.on')),
+      hasG1: els.some((el) => el.textContent.includes('GreetTest one')),
+    }));
+    assert(
+      replyRows.n > 0 && replyRows.allOn && replyRows.hasG1,
+      `↩をクリックすると要返信のメールだけになる (${replyRows.n}件)`
+    );
+    await page.click('#th-reply'); // 解除
+    await page.waitForFunction(
+      () => !document.querySelector('#statusbar').textContent.includes('要返信のみ'),
+      null,
+      { timeout: 10000 }
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
