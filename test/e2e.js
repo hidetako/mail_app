@@ -283,7 +283,12 @@ function startClaudeMock(captured) {
       captured.push({ headers: req.headers, body });
       // 件名も頼まれたら、実物と同じく1行目に「件名:」を付けて返す
       const wantSubject = String(body.system || '').includes('件名: 〜');
-      const text = wantSubject ? `件名: AIが考えた件名\n\n${AI_DRAFT}` : AI_DRAFT;
+      const subjectOnly = String(body.system || '').includes('件名だけを1行で');
+      const text = subjectOnly
+        ? '衛生委員会資料の件についてのお尋ね'
+        : wantSubject
+          ? `件名: AIが考えた件名\n\n${AI_DRAFT}`
+          : AI_DRAFT;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -396,6 +401,7 @@ async function imapCheck(fn) {
   // 猶予つきの動きはセクション56で明示的に有効化して検証する
   await page.context().addInitScript(() => {
     window.undoDelayMs = 0;
+    window.skipSubjectAi = true; // 件名が空の送信は従来の確認(自動でOK)にする。§73 で個別に有効化
   });
   page.on('dialog', (d) => d.accept()); // confirm() は常に OK
   const errors = [];
@@ -5010,33 +5016,40 @@ async function imapCheck(fn) {
       '控えにも添付が含まれる'
     );
 
-    console.log('== 73. 件名が空のまま送ろうとすると確認して止まる ==');
+    console.log('== 73. 件名が空のまま送ろうとすると、AIの提案を見てから決められる ==');
     const cw73 = await composeWin(() => page.click('#compose-btn'));
     await cw73.fill('#compose-to', 'blank@example.co.jp');
-    await cw73.fill('#compose-text', '件名を入れ忘れた本文');
+    await cw73.fill('#compose-text', '衛生委員会の資料について確認したく、ご連絡しました。');
     const smtpBefore73 = smtpReceived.length;
-    let dialogText73 = '';
-    cw73.removeAllListeners('dialog'); // 作成ウィンドウ共通の「常にOK」を一時的に外す
-    cw73.once('dialog', async (d) => {
-      dialogText73 = d.message();
-      await d.dismiss(); // 「キャンセル」= 送らずに戻る
-      cw73.on('dialog', (dd) => dd.accept()); // 以後は元どおり
+    await cw73.evaluate(() => {
+      window.skipSubjectAi = false; // このテストでは AI の提案を使う
     });
     await cw73.click('#compose-form button.primary');
-    await new Promise((r) => setTimeout(r, 1000));
+    await cw73.waitForSelector('#subject-dialog[open]', { timeout: 15000 });
+    const proposal73 = await cw73.inputValue('#subject-proposal');
     assert(
-      dialogText73.includes('件名が空です') && smtpReceived.length === smtpBefore73,
-      `件名が空だと確認が出て、キャンセルすれば送信されない (実際: ${JSON.stringify(dialogText73)})`
+      proposal73 === '衛生委員会資料の件についてのお尋ね' && smtpReceived.length === smtpBefore73,
+      `件名が空だと、送る前にAIの提案した件名が示される (実際: ${JSON.stringify(proposal73)})`
     );
-    const stillOpen73 = await cw73.evaluate(() => document.querySelector('#compose-dialog').open);
-    assert(stillOpen73, 'キャンセル後も作成画面は開いたまま(件名を入力して送り直せる)');
-    await cw73.fill('#compose-subject', '入れ忘れていた件名');
-    await closeWin(cw73, () => cw73.click('#compose-form button.primary'));
+    await cw73.click('#subject-cancel');
+    await new Promise((r) => setTimeout(r, 500));
+    const stillOpen73 = await cw73.evaluate(
+      () => document.querySelector('#compose-dialog').open && !document.querySelector('#subject-dialog').open
+    );
+    assert(stillOpen73 && smtpReceived.length === smtpBefore73, 'キャンセルすると送らずに作成画面に戻る');
+    // もう一度送信 → 提案を書き換えて「この件名で送信」
+    await cw73.click('#compose-form button.primary');
+    await cw73.waitForSelector('#subject-dialog[open]', { timeout: 15000 });
+    await cw73.fill('#subject-proposal', '衛生委員会資料の件(修正版)');
+    await closeWin(cw73, () => cw73.click('#subject-send'));
     for (let i = 0; i < 40 && smtpReceived.length === smtpBefore73; i++) {
       await new Promise((r) => setTimeout(r, 250));
     }
     const sent73 = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
-    assert(sent73.subject === '入れ忘れていた件名', `件名を入れてから送ると正しい件名で届く (実際: ${JSON.stringify(sent73.subject)})`);
+    assert(
+      sent73.subject === '衛生委員会資料の件(修正版)',
+      `確認画面で決めた件名で送信される (実際: ${JSON.stringify(sent73.subject)})`
+    );
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');

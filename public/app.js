@@ -3026,13 +3026,77 @@ async function collectAttachments() {
 
 let composeSending = false; // 二重送信ガード
 
+// 送信時に件名が空だったとき: AIに件名を考えてもらい、人間が確認してから送る。
+// 「この件名で送信」「書き換えて送信」「空のまま送信」「キャンセル」を選べる。
+// AI が使えない/失敗したときは、従来どおり空のまま送るかの確認だけ行う。
+// 戻り値: true = 送信を続ける(件名欄は確定済み) / false = 送らずに戻る
+let subjectAsking = false;
+async function confirmEmptySubject() {
+  if (subjectAsking) return false;
+  subjectAsking = true;
+  try {
+    const text = $('#compose-text').value.trim();
+    let proposal = '';
+    // window.skipSubjectAi はテスト用(AIの提案を使わず、従来の確認だけにする)
+    if (state.ai?.configured && text && !window.skipSubjectAi) {
+      const sendBtn = $('#compose-form button.primary');
+      const prev = sendBtn.textContent;
+      sendBtn.textContent = '✨ 件名を考えています…';
+      try {
+        const r = await api('/api/ai/subject', {
+          method: 'POST',
+          body: JSON.stringify({ text, to: toSuggest.getValue() }),
+        });
+        proposal = r.subject || '';
+      } catch {
+        proposal = '';
+      } finally {
+        sendBtn.textContent = prev;
+      }
+    }
+    if (!proposal) {
+      return confirm('件名が空です。このまま送信しますか?\n(「キャンセル」で戻って件名を入力できます)');
+    }
+    const dlg = $('#subject-dialog');
+    $('#subject-proposal').value = proposal;
+    dlg.showModal();
+    $('#subject-proposal').focus();
+    $('#subject-proposal').select();
+    const choice = await new Promise((resolve) => {
+      $('#subject-send').onclick = () => resolve('send');
+      $('#subject-blank').onclick = () => resolve('blank');
+      $('#subject-cancel').onclick = () => resolve('cancel');
+      dlg.oncancel = (ev) => {
+        ev.preventDefault();
+        resolve('cancel');
+      };
+      $('#subject-proposal').onkeydown = (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing) {
+          ev.preventDefault();
+          resolve('send');
+        }
+      };
+    });
+    dlg.close();
+    if (choice === 'cancel') return false;
+    if (choice === 'send') {
+      const chosen = $('#subject-proposal').value.trim();
+      if (!chosen) return false;
+      $('#compose-subject').value = chosen;
+    }
+    return true; // 'blank' は空のまま送る
+  } finally {
+    subjectAsking = false;
+  }
+}
+
 $('#compose-form').onsubmit = async (e) => {
   e.preventDefault();
   if (composeSending) return;
   // 件名が空のまま送ってしまう事故を防ぐ(相手に「件名なし」で届くため)。
-  // 空のまま送りたいときだけ確認して進める
+  // AIの提案を見てから「その件名で送る/書き換える/空のまま送る」を選ぶ
   if (!$('#compose-subject').value.trim()) {
-    const goOn = confirm('件名が空です。このまま送信しますか?\n(「キャンセル」で戻って件名を入力できます)');
+    const goOn = await confirmEmptySubject();
     if (!goOn) {
       $('#compose-subject').focus();
       return;

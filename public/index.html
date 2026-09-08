@@ -360,6 +360,19 @@
   </dialog>
 
   <!-- 連絡先の追加・編集ダイアログ -->
+  <!-- 送信時に件名が空だったときの確認(AIの提案を見てから決める) -->
+  <dialog id="subject-dialog">
+    <h2>件名が空です</h2>
+    <p class="hint" id="subject-dialog-hint">AIアシストが本文から件名を提案しました。このまま送るか、書き換えてから送れます。</p>
+    <label>件名
+      <input type="text" id="subject-proposal" autocomplete="off">
+    </label>
+    <div class="dialog-actions">
+      <button type="button" class="cancel" id="subject-cancel">キャンセル(戻る)</button>
+      <button type="button" id="subject-blank">空のまま送信</button>
+      <button type="button" class="primary" id="subject-send">この件名で送信</button>
+    </div>
+  </dialog>
   <dialog id="contact-dialog">
     <form id="contact-form">
       <h2 id="contact-dialog-title">👤 新しい連絡先</h2>

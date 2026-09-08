@@ -1083,6 +1083,43 @@ app.post('/api/ai/reply', async (req, res) => {
   }
 });
 
+// 件名だけの提案(送信時に件名が空だったとき、本文から考えて人間に確認してもらう)
+app.post('/api/ai/subject', async (req, res) => {
+  const { text, to } = req.body || {};
+  const ai = getAiSettings();
+  if (!ai.apiKey) return res.status(400).json({ error: 'Claude APIキーが未設定です', code: 'NO_API_KEY' });
+  if (!String(text || '').trim()) return res.status(400).json({ error: '本文がありません' });
+  const client = new Anthropic({ apiKey: ai.apiKey });
+  try {
+    const response = await client.messages.create({
+      model: AI_MODEL,
+      max_tokens: 100,
+      system:
+        'あなたは日本語のメールの件名を考えるアシスタントです。' +
+        '与えられた本文にふさわしい簡潔な件名(20文字前後)を、件名だけを1行で出力してください。' +
+        '「件名:」などの前置き・引用符・説明は付けないでください。',
+      messages: [
+        {
+          role: 'user',
+          content: `宛先: ${to || ''}\n--- 本文 ---\n${String(text).slice(0, 4000)}`,
+        },
+      ],
+    });
+    const subject = response.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('')
+      .split(/\r?\n/)[0]
+      .replace(/^件名[::]\s*/, '')
+      .replace(/^["「『]|["」』]$/g, '')
+      .trim();
+    if (!subject) return res.status(500).json({ error: '件名を考えられませんでした' });
+    res.json({ subject });
+  } catch (err) {
+    return res.status(502).json({ error: `Claude APIエラー: ${err.message}` });
+  }
+});
+
 // ---- 設定の自動同期(IMAPサーバー上の専用フォルダに保存) ----
 //
 // アドレス帳(グループ含む)・署名・AI返信パターンを、最初のアカウントの
