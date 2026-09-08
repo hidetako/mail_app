@@ -5010,6 +5010,34 @@ async function imapCheck(fn) {
       '控えにも添付が含まれる'
     );
 
+    console.log('== 73. 件名が空のまま送ろうとすると確認して止まる ==');
+    const cw73 = await composeWin(() => page.click('#compose-btn'));
+    await cw73.fill('#compose-to', 'blank@example.co.jp');
+    await cw73.fill('#compose-text', '件名を入れ忘れた本文');
+    const smtpBefore73 = smtpReceived.length;
+    let dialogText73 = '';
+    cw73.removeAllListeners('dialog'); // 作成ウィンドウ共通の「常にOK」を一時的に外す
+    cw73.once('dialog', async (d) => {
+      dialogText73 = d.message();
+      await d.dismiss(); // 「キャンセル」= 送らずに戻る
+      cw73.on('dialog', (dd) => dd.accept()); // 以後は元どおり
+    });
+    await cw73.click('#compose-form button.primary');
+    await new Promise((r) => setTimeout(r, 1000));
+    assert(
+      dialogText73.includes('件名が空です') && smtpReceived.length === smtpBefore73,
+      `件名が空だと確認が出て、キャンセルすれば送信されない (実際: ${JSON.stringify(dialogText73)})`
+    );
+    const stillOpen73 = await cw73.evaluate(() => document.querySelector('#compose-dialog').open);
+    assert(stillOpen73, 'キャンセル後も作成画面は開いたまま(件名を入力して送り直せる)');
+    await cw73.fill('#compose-subject', '入れ忘れていた件名');
+    await closeWin(cw73, () => cw73.click('#compose-form button.primary'));
+    for (let i = 0; i < 40 && smtpReceived.length === smtpBefore73; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const sent73 = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    assert(sent73.subject === '入れ忘れていた件名', `件名を入れてから送ると正しい件名で届く (実際: ${JSON.stringify(sent73.subject)})`);
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

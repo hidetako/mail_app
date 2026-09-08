@@ -3319,6 +3319,11 @@ app.post('/api/send', async (req, res, next) => {
       ...(attachments || []),
       ...(await resolveForwardAttachments(forwardFrom)), // 転送時は元の添付も含める
     ];
+    // 送信の記録(件名が空で届いた、という報告の切り分け用。本文は残さない)
+    console.log(
+      `送信: ${account.email || account.user} → ${String(to).slice(0, 80)} ` +
+        `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} 添付=${allAttachments.length}`
+    );
     await deliverMail(account, {
       to,
       cc,

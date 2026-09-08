@@ -3029,6 +3029,15 @@ let composeSending = false; // 二重送信ガード
 $('#compose-form').onsubmit = async (e) => {
   e.preventDefault();
   if (composeSending) return;
+  // 件名が空のまま送ってしまう事故を防ぐ(相手に「件名なし」で届くため)。
+  // 空のまま送りたいときだけ確認して進める
+  if (!$('#compose-subject').value.trim()) {
+    const goOn = confirm('件名が空です。このまま送信しますか?\n(「キャンセル」で戻って件名を入力できます)');
+    if (!goOn) {
+      $('#compose-subject').focus();
+      return;
+    }
+  }
   composeSending = true;
   const sendBtn = $('#compose-form button.primary');
   sendBtn.disabled = true;
