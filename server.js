@@ -18,6 +18,7 @@ const libmime = require('libmime'); // 添付ファイル名の MIME デコー�
 const nodemailer = require('nodemailer');
 const initSqlJs = require('sql.js');
 const Anthropic = require('@anthropic-ai/sdk');
+const MailComposer = require('nodemailer/lib/mail-composer');
 const { Pop3Client } = require('./lib/pop3');
 const { buildZip } = require('./lib/zip');
 
@@ -3227,7 +3228,7 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
     ...(bcc ? [bcc] : []),
     ...(bccSelf ? [account.email || account.user] : []), // 自分にBCC(控え)
   ];
-  const info = await transporter.sendMail({
+  const mailOptions = {
     from,
     to,
     cc: cc || undefined,
@@ -3239,22 +3240,22 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
       content: Buffer.from(a.data, 'base64'),
       contentType: a.contentType || undefined,
     })),
-  });
+  };
+  const info = await transporter.sendMail(mailOptions);
 
   // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い。
   // POP3 はサーバーにフォルダが無いため、ローカルの「送信済み」に保存)
   try {
-    const raw = [
-      `From: ${account.email || account.user}`,
-      `To: ${to}`,
-      ...(cc ? [`Cc: ${cc}`] : []),
-      `Subject: ${subject || ''}`,
-      `Date: ${new Date().toUTCString()}`,
-      `Message-ID: ${info.messageId}`,
-      'Content-Type: text/plain; charset=utf-8',
-      '',
-      text,
-    ].join('\r\n');
+    // 控えは送ったメールと同じ組み立て(nodemailer)で作る。以前は自前で
+    // ヘッダーを並べていたため、日本語の件名がMIMEエンコードされず
+    // サーバー側で件名が空になり、添付も控えに含まれていなかった
+    const raw = await new MailComposer({
+      ...mailOptions,
+      bcc: undefined, // 控えにBCCは残さない
+      messageId: info.messageId,
+    })
+      .compile()
+      .build();
     if (isPop3(account)) {
       const { dir } = pop3Paths(account.id);
       fs.mkdirSync(dir, { recursive: true });

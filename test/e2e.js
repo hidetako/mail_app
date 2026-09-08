@@ -4968,6 +4968,48 @@ async function imapCheck(fn) {
     }
     assert(draftsLeft71 === 0, `送信した下書きはサーバーの下書きフォルダから消える (残り: ${draftsLeft71})`);
 
+    console.log('== 72. 日本語の件名・添付が送信済みの控えにも正しく残る ==');
+    // 以前は控えのヘッダーを自前で組み立てていたため、日本語の件名が
+    // エンコードされずサーバー側で空になり、添付も控えに入っていなかった
+    const cw72 = await composeWin(() => page.click('#compose-btn'));
+    await cw72.fill('#compose-to', 'hikae@example.co.jp');
+    await cw72.fill('#compose-text', '控えの確認です。'); // 本文を先に
+    await cw72.fill('#compose-subject', '９月衛生委員会資料です。'); // 件名は後から
+    await cw72.setInputFiles('#compose-files', {
+      name: '資料.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('shiryo'),
+    });
+    const smtpBefore72 = smtpReceived.length;
+    await closeWin(cw72, () => cw72.click('#compose-form button.primary'));
+    for (let i = 0; i < 40 && smtpReceived.length === smtpBefore72; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const sent72 = await simpleParser(smtpReceived[smtpReceived.length - 1].raw);
+    assert(sent72.subject === '９月衛生委員会資料です。', `相手に届くメールの件名が正しい (実際: ${JSON.stringify(sent72.subject)})`);
+    const copy72 = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('Sent');
+      try {
+        // 直前に保存された控え(送信済みの最後の1通)を取り出す
+        const last = client.mailbox.exists;
+        if (!last) return null;
+        const dl = await client.download(String(last), undefined);
+        const chunks = [];
+        for await (const c of dl.content) chunks.push(c);
+        return simpleParser(Buffer.concat(chunks));
+      } finally {
+        lock.release();
+      }
+    });
+    assert(
+      copy72 && copy72.subject === '９月衛生委員会資料です。',
+      `送信済みの控えでも日本語の件名が空にならない (実際: ${JSON.stringify(copy72?.subject)})`
+    );
+    assert(
+      (copy72?.attachments || []).some((a) => a.filename === '資料.txt'),
+      '控えにも添付が含まれる'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
