@@ -2104,9 +2104,11 @@ app.post('/api/contacts', (req, res) => {
   const contacts = loadContacts();
   const dup = findDuplicateEmail(contacts, email, null);
   if (dup) {
-    return res
-      .status(400)
-      .json({ error: `このメールアドレスは「${dup.name}」として既に登録されています` });
+    return res.status(400).json({
+      error: `このメールアドレスは「${dup.name}」として既に登録されています`,
+      code: 'DUPLICATE_EMAIL',
+      duplicateId: dup.id, // 画面側で「上書き保存」に使う
+    });
   }
   const contact = {
     id: crypto.randomUUID(),

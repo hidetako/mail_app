@@ -782,9 +782,10 @@ async function imapCheck(fn) {
       `名前とグループを編集できる (実際: ${tanakaChips.trim()})`
     );
 
-    // 重複メールアドレスの登録を防ぐ
+    // 重複メールアドレスの登録を防ぐ(ただし「上書き保存」で既存に反映できる)
     await page.click('#new-contact-btn');
     await page.fill('#contact-email', 'bob@example.com');
+    await page.fill('#contact-memo', '上書きで足したメモ');
     await page.click('#contact-form button.primary');
     await page.waitForFunction(
       () => document.querySelector('#contact-error').textContent.length > 0,
@@ -792,7 +793,21 @@ async function imapCheck(fn) {
     );
     const dupError = await page.textContent('#contact-error');
     assert(dupError.includes('既に登録'), `重複メールはエラーになる (実際: ${dupError})`);
-    await page.click('#contact-dialog .cancel');
+    await page.click('#contact-overwrite');
+    await page.waitForFunction(() => !document.querySelector('#contact-dialog[open]'), {
+      timeout: 5000,
+    });
+    const bobAfter = await fetch(`http://localhost:${APP_PORT}/api/contacts`)
+      .then((r) => r.json())
+      .then((list) => list.find((c) => c.email === 'bob@example.com'));
+    assert(
+      bobAfter && bobAfter.name === 'Bob Smith' && bobAfter.memo === '上書きで足したメモ',
+      `「上書き保存」で既存の連絡先に反映される(空欄の名前は元のまま) (実際: ${JSON.stringify([bobAfter?.name, bobAfter?.memo])})`
+    );
+    const bobCount = await fetch(`http://localhost:${APP_PORT}/api/contacts`)
+      .then((r) => r.json())
+      .then((list) => list.filter((c) => c.email === 'bob@example.com').length);
+    assert(bobCount === 1, '上書き保存しても連絡先は増えない');
 
     // 一括選択 → グループに追加
     await page.check('#contact-items tr:has-text("佐藤 花子") input[type="checkbox"]');

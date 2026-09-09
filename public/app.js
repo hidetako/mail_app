@@ -244,6 +244,7 @@ async function api(path, options = {}) {
   if (!res.ok) {
     const err = new Error(data.error || `エラー (${res.status})`);
     err.code = data.code;
+    err.data = data; // 付随情報(重複した連絡先のIDなど)
     throw err;
   }
   return data;
@@ -4201,7 +4202,38 @@ $('#contact-form').onsubmit = async (e) => {
     await reloadContacts();
     toast(id ? '連絡先を更新しました' : '連絡先を追加しました');
   } catch (err) {
-    $('#contact-error').textContent = err.message;
+    const errEl = $('#contact-error');
+    errEl.textContent = err.message;
+    // 新規登録で同じアドレスが既にある場合は、その連絡先に上書き保存できる
+    // (空欄のままの項目は既存の内容を残す)
+    if (!id && err.code === 'DUPLICATE_EMAIL' && err.data?.duplicateId) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'contact-overwrite';
+      btn.textContent = '上書き保存';
+      btn.onclick = async () => {
+        const existing = (state.contacts || []).find((c) => c.id === err.data.duplicateId) || {};
+        const merged = {
+          name: body.name || existing.name || '',
+          email: body.email,
+          tags: body.tags.length ? body.tags : existing.tags || [],
+          memo: body.memo || existing.memo || '',
+          photo: body.photo || existing.photo || '',
+        };
+        try {
+          await api(`/api/contacts/${err.data.duplicateId}`, {
+            method: 'PUT',
+            body: JSON.stringify(merged),
+          });
+          $('#contact-dialog').close();
+          await reloadContacts();
+          toast('既存の連絡先に上書き保存しました');
+        } catch (e2) {
+          errEl.textContent = e2.message;
+        }
+      };
+      errEl.append(' ', btn);
+    }
   }
 };
 

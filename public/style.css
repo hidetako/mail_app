@@ -425,6 +425,16 @@ body.standalone #statusbar {
 }
 body.standalone #tab-view { border-top: none; }
 
+/* 連絡先の重複時の「上書き保存」 */
+#contact-overwrite {
+  border: 1px solid var(--accent);
+  color: var(--accent-dark);
+  background: var(--accent-light);
+  padding: 2px 10px;
+  font-size: 12px;
+  margin-left: 6px;
+}
+
 /* メール表示のアドレス(右クリックで編集・登録など) */
 .mail-header .addr { cursor: context-menu; border-bottom: 1px dotted transparent; }
 .mail-header .addr:hover { border-bottom-color: var(--accent); }
