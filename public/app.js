@@ -1555,6 +1555,46 @@ function selectRowForPreview(tr) {
   }, 250);
 }
 
+// Delete / Backspace: 選択中のメールを削除(「元に戻す」付き)。
+// チェックで複数選んでいればそれらを、そうでなければ開いている1通を削除し、
+// 次のメールを選択する。入力欄・ダイアログの中では何もしない
+document.addEventListener('keydown', async (e) => {
+  if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+  if (state.standalone || state.view !== 'mail') return;
+  if (document.querySelector('dialog[open]')) return;
+  const t = e.target;
+  if (
+    t &&
+    (t.tagName === 'INPUT' ||
+      t.tagName === 'TEXTAREA' ||
+      t.tagName === 'SELECT' ||
+      t.isContentEditable)
+  ) {
+    return; // 検索欄などで文字を消しているだけ
+  }
+  if (state.selectedMsgs.size > 0) {
+    e.preventDefault();
+    if (mailBulkBusy) return;
+    const n = state.selectedMsgs.size;
+    const groups = selectedUidsByAccount();
+    await runMailBulk(`${n} 件を削除中…`, async () => {
+      state.selectedMsgs.clear();
+      await requestDelete(groups, n);
+    });
+    return;
+  }
+  const rows = [...document.querySelectorAll('#list-items tr[data-uid]')].filter((r) => !r.hidden);
+  const idx = rows.findIndex((r) => r.classList.contains('selected'));
+  if (idx === -1 || !rows[idx]._msg) return;
+  e.preventDefault();
+  const msg = rows[idx]._msg;
+  await requestDelete([{ accId: msgAccountId(msg), mailbox: msgMailbox(msg), uids: [msg.uid] }], 1);
+  // 消した位置の次(末尾なら前)のメールを選んで続けて読めるようにする
+  const after = [...document.querySelectorAll('#list-items tr[data-uid]')].filter((r) => !r.hidden);
+  const next = after[Math.min(idx, after.length - 1)];
+  if (next) selectRowForPreview(next);
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
   if (state.standalone || state.view !== 'mail') return;

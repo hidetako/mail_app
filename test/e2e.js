@@ -5066,6 +5066,80 @@ async function imapCheck(fn) {
       `確認画面で決めた件名で送信される (実際: ${JSON.stringify(sent73.subject)})`
     );
 
+    console.log('== 74. Delete / Backspace キーで選択中のメールを削除 ==');
+    await imapCheck(async (client) => {
+      for (const n of [1, 2, 3]) {
+        await client.append(
+          'INBOX',
+          [
+            'From: keydel@example.co.jp',
+            `To: ${USER}`,
+            `Subject: KeyDelete ${n}`,
+            `Date: ${new Date(Date.now() + n * 1000).toUTCString()}`,
+            '',
+            `key delete body ${n}`,
+          ].join('\r\n'),
+          ['\\Seen']
+        );
+      }
+    });
+    await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+    });
+    await page.waitForSelector('#list-items tr:has-text("KeyDelete 3")', { timeout: 10000 });
+    // 1通を選んで Delete → 消えて、次のメールが選択される
+    await page.click('#list-items tr:has-text("KeyDelete 3")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(
+      (t) => ![...document.querySelectorAll('#list-items tr')].some((tr) => tr.textContent.includes(t)),
+      'KeyDelete 3',
+      { timeout: 10000 }
+    );
+    await page
+      .waitForFunction(
+        () => document.querySelector('#list-items tr.selected'),
+        null,
+        { timeout: 5000 }
+      )
+      .catch(() => {});
+    const nextSel74 = await page.evaluate(
+      () =>
+        document.querySelector('#list-items tr.selected')?.textContent ||
+        `(選択なし: ${[...document.querySelectorAll('#list-items tr[data-uid]')].slice(0, 3).map((r) => r.children[4]?.textContent.trim()).join(' | ')})`
+    );
+    assert(
+      nextSel74.includes('KeyDelete 2'),
+      `Delete で選択中のメールが消え、次のメールが選択される (実際: ${nextSel74.replace(/\s+/g, ' ').trim().slice(0, 40)})`
+    );
+    // 検索欄に文字を入れて Backspace しても、メールは消えない
+    await page.fill('#mail-search', 'ab');
+    await page.focus('#mail-search');
+    await page.keyboard.press('Backspace');
+    await new Promise((r) => setTimeout(r, 800));
+    const stillThere74 = await page.evaluate(
+      (t) => [...document.querySelectorAll('#list-items tr')].some((tr) => tr.textContent.includes(t)),
+      'KeyDelete 2'
+    );
+    assert(stillThere74, '入力欄で Backspace を押してもメールは消えない');
+    await page.fill('#mail-search', '');
+    await page.waitForSelector('#list-items tr:has-text("KeyDelete 1")', { timeout: 10000 });
+    // チェックで2通選んで Backspace → まとめて消える
+    await page.check('#list-items tr:has-text("KeyDelete 1") input[type="checkbox"]');
+    await page.check('#list-items tr:has-text("KeyDelete 2") input[type="checkbox"]');
+    await page.focus('#list-scroll');
+    await page.keyboard.press('Backspace');
+    await page.waitForFunction(
+      () =>
+        ![...document.querySelectorAll('#list-items tr')].some(
+          (tr) => tr.textContent.includes('KeyDelete 1') || tr.textContent.includes('KeyDelete 2')
+        ),
+      null,
+      { timeout: 10000 }
+    );
+    assert(true, 'チェックで複数選んで Backspace を押すとまとめて削除される');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
