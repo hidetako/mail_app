@@ -549,6 +549,9 @@ body.dark #headers-text { background: #1d1d23; }
 /* ゼブラ(縞模様)。:hover / .selected は後で定義して上書きする */
 #message-table tbody tr:nth-child(even) { background: var(--zebra); }
 #message-table tbody tr:hover { background: var(--hover); }
+/* 複数選択(チェック・Ctrl/Shift)中の行 */
+#message-table tbody tr.picked { background: var(--accent-light); }
+body.dark #message-table tbody tr.picked { background: #2a3a55; }
 #message-table tbody tr.selected { background: var(--selected); color: #fff; }
 #message-table tbody tr.selected .dim { color: #ffffffcc; }
 #message-table td {

@@ -1469,6 +1469,7 @@ function buildMessageRow(msg) {
   tr.dataset.key = msgKey;
   tr._msg = msg;
   if (msgKey === state.selectedKey) tr.className += ' selected'; // 追加読み込み後も選択を保つ
+  if (state.selectedMsgs.has(msgKey)) tr.className += ' picked'; // 複数選択中の行も色を保つ
   tr.innerHTML = `
     <td class="sel"><input type="checkbox" ${
       state.selectedMsgs.has(msgKey) ? 'checked' : ''
@@ -1484,8 +1485,8 @@ function buildMessageRow(msg) {
   const selBox = tr.querySelector('input[type="checkbox"]');
   selBox.onclick = (e) => e.stopPropagation();
   selBox.onchange = () => {
-    if (selBox.checked) state.selectedMsgs.set(msgKey, msg);
-    else state.selectedMsgs.delete(msgKey);
+    setRowSelected(tr, selBox.checked); // 選択の記録と行の色付けを一元化
+    selAnchorKey = msgKey; // チェックした行を Shift 範囲選択の起点にもする
     updateMailBulkbar();
   };
   tr.querySelector('.mark-star').onclick = (e) => {
@@ -1505,16 +1506,9 @@ function buildMessageRow(msg) {
       return;
     }
     // Shift+クリック: 直前にクリックした行からの範囲を選択
+    // (Ctrl+Shift+クリックなら、今の選択を残したまま範囲を足す)
     if (e.shiftKey) {
-      const rows = [...tr.closest('tbody').querySelectorAll('tr[data-key]')].filter(
-        (r) => !r.hidden
-      );
-      const ai = rows.findIndex((r) => r.dataset.key === selAnchorKey);
-      const bi = rows.indexOf(tr);
-      const [from, to] = ai === -1 ? [bi, bi] : [Math.min(ai, bi), Math.max(ai, bi)];
-      state.selectedMsgs.clear();
-      rows.forEach((r, i) => setRowSelected(r, i >= from && i <= to));
-      updateMailBulkbar();
+      selectRangeTo(tr, e.ctrlKey || e.metaKey);
       return;
     }
     selAnchorKey = msgKey;
@@ -1595,6 +1589,26 @@ document.addEventListener('keydown', async (e) => {
   if (next) selectRowForPreview(next);
 });
 
+// Ctrl(⌘)+A: 見えている行をすべて選択 / Esc: 選択をすべて解除
+document.addEventListener('keydown', (e) => {
+  if (state.standalone || state.view !== 'mail') return;
+  if (document.querySelector('dialog[open]')) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+    const rows = visibleRows();
+    if (!rows.length) return;
+    e.preventDefault();
+    rows.forEach((r) => setRowSelected(r, true));
+    updateMailBulkbar();
+  } else if (e.key === 'Escape' && state.selectedMsgs.size > 0) {
+    e.preventDefault();
+    visibleRows().forEach((r) => setRowSelected(r, false));
+    state.selectedMsgs.clear();
+    updateMailBulkbar();
+  }
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
   if (state.standalone || state.view !== 'mail') return;
@@ -1635,6 +1649,17 @@ document.addEventListener('keydown', (e) => {
   if (next === cur) return;
   const tr = rows[next];
   tr.scrollIntoView({ block: 'nearest' });
+  if (e.shiftKey) {
+    // Shift+↑↓: 起点からこの行までを範囲選択(本文は開かない)
+    if (!selAnchorKey || !rows.some((r) => r.dataset.key === selAnchorKey)) {
+      selAnchorKey = rows[cur === -1 ? next : cur].dataset.key;
+    }
+    $$('#list-items tr').forEach((el) => el.classList.remove('selected'));
+    tr.classList.add('selected');
+    state.selectedKey = tr.dataset.key;
+    selectRangeTo(tr, false);
+    return;
+  }
   selAnchorKey = tr.dataset.key; // Shift+クリックの範囲選択の起点も追従させる
   selectRowForPreview(tr);
 });
@@ -1648,6 +1673,27 @@ function setRowSelected(tr, on) {
   else state.selectedMsgs.delete(key);
   const cb = tr.querySelector('td.sel input');
   if (cb) cb.checked = on;
+  tr.classList.toggle('picked', on); // 選択中の行は色を付けて分かるようにする
+}
+
+// 一覧で見えている行(スレッドで畳まれた行を除く)
+function visibleRows() {
+  return [...document.querySelectorAll('#list-items tr[data-key]')].filter((r) => !r.hidden);
+}
+
+// 起点(selAnchorKey)から指定の行までを範囲選択する。additive=true なら今の選択に足す
+function selectRangeTo(tr, additive = false) {
+  const rows = visibleRows();
+  const ai = rows.findIndex((r) => r.dataset.key === selAnchorKey);
+  const bi = rows.indexOf(tr);
+  const [from, to] = ai === -1 ? [bi, bi] : [Math.min(ai, bi), Math.max(ai, bi)];
+  if (!additive) state.selectedMsgs.clear();
+  rows.forEach((r, i) => {
+    const inRange = i >= from && i <= to;
+    if (inRange) setRowSelected(r, true);
+    else if (!additive) setRowSelected(r, false);
+  });
+  updateMailBulkbar();
 }
 
 function listQueryParams() {

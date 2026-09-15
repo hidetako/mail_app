@@ -5140,6 +5140,70 @@ async function imapCheck(fn) {
     );
     assert(true, 'チェックで複数選んで Backspace を押すとまとめて削除される');
 
+    console.log('== 75. Shift/Ctrl/チェックで複数選択 → Delete でまとめて削除 ==');
+    await imapCheck(async (client) => {
+      for (const n of [1, 2, 3, 4, 5]) {
+        await client.append(
+          'INBOX',
+          [
+            'From: multi@example.co.jp',
+            `To: ${USER}`,
+            `Subject: Multi ${n}`,
+            `Date: ${new Date(Date.now() + 60000 + n * 1000).toUTCString()}`,
+            '',
+            `multi body ${n}`,
+          ].join('\r\n'),
+          ['\\Seen']
+        );
+      }
+    });
+    await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+    });
+    await page.waitForSelector('#list-items tr:has-text("Multi 5")', { timeout: 10000 });
+    const pickedCount = () => page.evaluate(() => state.selectedMsgs.size);
+    // 起点をクリック → Shift+クリックで範囲選択(5,4,3 の3通)
+    await page.click('#list-items tr:has-text("Multi 5")');
+    await page.click('#list-items tr:has-text("Multi 3")', { modifiers: ['Shift'] });
+    assert((await pickedCount()) === 3, `Shift+クリックで範囲選択できる (実際: ${await pickedCount()}通)`);
+    // Ctrl+クリックで1通だけ外す(部分解除)
+    await page.click('#list-items tr:has-text("Multi 4")', { modifiers: ['Control'] });
+    assert((await pickedCount()) === 2, `Ctrl+クリックで一部を解除できる (実際: ${await pickedCount()}通)`);
+    // チェックボックスで拾って足す
+    await page.check('#list-items tr:has-text("Multi 1") input[type="checkbox"]');
+    assert((await pickedCount()) === 3, `チェックで拾って追加できる (実際: ${await pickedCount()}通)`);
+    const pickedRows = await page.$$eval('#list-items tr.picked', (els) => els.length);
+    assert(pickedRows === 3, `選択中の行に色が付く (実際: ${pickedRows}行)`);
+    // Delete でまとめて削除 → 5,3,1 が消え 4,2 が残る
+    await page.focus('#list-scroll');
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(
+      () => {
+        const subs = [...document.querySelectorAll('#list-items tr[data-uid]')].map((r) => r.textContent);
+        return (
+          !subs.some((t) => /Multi [531]\b/.test(t)) &&
+          subs.some((t) => t.includes('Multi 4')) &&
+          subs.some((t) => t.includes('Multi 2'))
+        );
+      },
+      null,
+      { timeout: 10000 }
+    );
+    assert(true, 'Delete で選択した3通だけがまとめて削除される');
+    // Shift+↓ で範囲を伸ばす → Ctrl+A で全選択 → Esc で解除
+    await page.click('#list-items tr:has-text("Multi 4")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.focus('#list-scroll');
+    await page.keyboard.press('Shift+ArrowDown');
+    assert((await pickedCount()) === 2, `Shift+↓ で範囲選択を伸ばせる (実際: ${await pickedCount()}通)`);
+    await page.keyboard.press('Control+a');
+    const allCount = await pickedCount();
+    const rowCount = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    assert(allCount === rowCount && rowCount >= 2, `Ctrl+A で表示中を全選択 (実際: ${allCount}/${rowCount})`);
+    await page.keyboard.press('Escape');
+    assert((await pickedCount()) === 0, 'Esc で選択をすべて解除');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
