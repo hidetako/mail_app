@@ -4875,6 +4875,20 @@ async function imapCheck(fn) {
       null,
       { timeout: 10000 }
     );
+    // 並び順は起動中だけ: 件名順にしてから画面を開き直すと日付の新しい順に戻る
+    await page.click('#th-subject');
+    assert(
+      (await page.evaluate(() => state.ui.sort.key)) === 'subject',
+      '件名順に切り替えた状態を作る'
+    );
+    await page.reload();
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 15000 });
+    const sortAfterReload = await page.evaluate(() => state.ui.sort);
+    assert(
+      sortAfterReload.key === 'date' && sortAfterReload.dir === 'desc' &&
+        (await page.textContent('#th-date')).includes('▼'),
+      `開き直すと既定の日付順(新しい順)に戻る (実際: ${JSON.stringify(sortAfterReload)})`
+    );
 
     console.log('== 70. メール表示のアドレスを右クリック → アドレス帳の編集・登録 ==');
     await page.click('#th-date'); // 並びを既定に戻しておく(日付の新しい順)

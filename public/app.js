@@ -83,6 +83,7 @@ function loadUi() {
     searchScope: 'folder', // 検索の範囲: このフォルダ / 全アカウント
     ...ui,
   };
+  state.ui.sort = { key: 'date', dir: 'desc' }; // 起動時は常に日付の新しい順
   if (!state.ui.mailCols || typeof state.ui.mailCols !== 'object') state.ui.mailCols = {};
   if (!state.ui.smartViews || typeof state.ui.smartViews !== 'object') {
     state.ui.smartViews = { needsReply: true };
@@ -118,7 +119,10 @@ function applyTheme() {
 }
 
 function saveUi() {
-  localStorage.setItem('mailapp-ui', JSON.stringify(state.ui));
+  // 並び順(sort)は保存しない: 起動中だけの一時的な設定で、
+  // ウィンドウを閉じて起動し直したら既定(日付の新しい順)に戻す
+  const { sort, ...persist } = state.ui;
+  localStorage.setItem('mailapp-ui', JSON.stringify(persist));
 }
 
 function applyLayout() {
