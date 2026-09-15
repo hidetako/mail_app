@@ -5204,6 +5204,74 @@ async function imapCheck(fn) {
     await page.keyboard.press('Escape');
     assert((await pickedCount()) === 0, 'Esc で選択をすべて解除');
 
+    console.log('== 76. 選択して右クリック / M キーでまとめて既読・未読 ==');
+    await imapCheck(async (client) => {
+      for (const n of [1, 2, 3]) {
+        await client.append(
+          'INBOX',
+          [
+            'From: bulkread@example.co.jp',
+            `To: ${USER}`,
+            `Subject: BulkRead ${n}`,
+            `Date: ${new Date(Date.now() + 120000 + n * 1000).toUTCString()}`,
+            '',
+            `bulk read body ${n}`,
+          ].join('\r\n')
+        ); // 未読のまま
+      }
+    });
+    await page.evaluate(async () => {
+      const acc = state.accounts.find((a) => a.type !== 'pop3' && a.hasPass);
+      await selectAccount(acc.id);
+    });
+    await page.waitForSelector('#list-items tr:has-text("BulkRead 3")', { timeout: 10000 });
+    // チェックで2通選んで右クリック → 「既読にする(2件)」
+    await page.check('#list-items tr:has-text("BulkRead 3") input[type="checkbox"]');
+    await page.check('#list-items tr:has-text("BulkRead 2") input[type="checkbox"]');
+    await page.click('#list-items tr:has-text("BulkRead 2")', { button: 'right' });
+    await page.waitForSelector('#ctx-menu:not([hidden])', { timeout: 5000 });
+    const ctx76 = await page.textContent('#ctx-menu');
+    assert(ctx76.includes('既読にする(2件)'), `右クリックで選択中の件数付きのメニューが出る (実際: ${ctx76.replace(/\s+/g, ' ').trim().slice(0, 60)})`);
+    await page.click('#ctx-menu .ctx-item:has-text("既読にする")');
+    await page.waitForFunction(
+      () => {
+        const rows = [...document.querySelectorAll('#list-items tr[data-uid]')];
+        const r3 = rows.find((r) => r.textContent.includes('BulkRead 3'));
+        const r2 = rows.find((r) => r.textContent.includes('BulkRead 2'));
+        const r1 = rows.find((r) => r.textContent.includes('BulkRead 1'));
+        return r3 && r2 && r1 && !r3.classList.contains('unread') && !r2.classList.contains('unread') && r1.classList.contains('unread');
+      },
+      null,
+      { timeout: 10000 }
+    );
+    assert(true, '右クリック→既読で、選んだ2通だけが既読になる(選んでいない1通は未読のまま)');
+    // M キー: 選択中がなければ開いている1通。未読→既読、もう一度で未読
+    await page.click('#list-items tr:has-text("BulkRead 1")');
+    await page.waitForSelector('#preview-pane .mail-header', { timeout: 10000 });
+    await page.focus('#list-scroll');
+    await page.keyboard.press('m'); // 開いた時点で既読 → すべて既読なので未読に戻る
+    let mState76 = null;
+    for (let i = 0; i < 40; i++) {
+      mState76 = await page.evaluate(() => {
+        const r1 = [...document.querySelectorAll('#list-items tr[data-uid]')].find((r) => r.textContent.includes('BulkRead 1'));
+        return {
+          unread: Boolean(r1 && r1.classList.contains('unread')),
+          cls: r1 ? r1.className : '(行なし)',
+          seen: r1?._msg?.seen,
+          picked: state.selectedMsgs.size,
+          busy: mailBulkBusy,
+          active: document.activeElement?.tagName,
+        };
+      });
+      if (mState76.unread) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert(
+      mState76.unread,
+      `M キーで既読⇔未読を切り替えられる(既読のメールは未読に戻る) (実際: ${JSON.stringify(mState76)})`
+    );
+    await page.keyboard.press('Escape');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

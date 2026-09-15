@@ -1515,6 +1515,46 @@ function buildMessageRow(msg) {
     openMessage(msg, tr);
   };
   tr.ondblclick = () => openMessageWindow(msg); // ダブルクリックで別ウィンドウに開く
+  // 右クリック: 選択中のメール(未選択の行ならその1通)にまとめて操作
+  tr.oncontextmenu = (e) => {
+    e.preventDefault();
+    if (!state.selectedMsgs.has(msgKey)) {
+      // 選択に含まれていない行を右クリック → その行だけを対象にする
+      visibleRows().forEach((r) => setRowSelected(r, false));
+      state.selectedMsgs.clear();
+      setRowSelected(tr, true);
+      selAnchorKey = msgKey;
+      updateMailBulkbar();
+    }
+    const n = state.selectedMsgs.size;
+    const msgs = [...state.selectedMsgs.values()];
+    const anyUnread = msgs.some(looksUnread);
+    const anyUnstarred = msgs.some((m) => !m.flagged);
+    const anyNoReply = msgs.some((m) => !m.needsReply);
+    const label = (t) => (n > 1 ? `${t}(${n}件)` : t);
+    showCtxMenu(e.clientX, e.clientY, [
+      anyUnread
+        ? { label: label('✅ 既読にする'), action: () => mailBulkFlags({ seen: true }).then((ok) => ok && toast('既読にしました')) }
+        : { label: label('📩 未読にする'), action: () => mailBulkFlags({ seen: false }).then((ok) => ok && toast('未読にしました')) },
+      anyUnstarred
+        ? { label: label('★ 重要を付ける'), action: () => mailBulkFlags({ flagged: true }) }
+        : { label: label('☆ 重要を外す'), action: () => mailBulkFlags({ flagged: false }) },
+      anyNoReply
+        ? { label: label('↩ 要返信を付ける'), action: () => mailBulkFlags({ needsReply: true }) }
+        : { label: label('↩ 要返信を外す'), action: () => mailBulkFlags({ needsReply: false }) },
+      {
+        label: label('🗑️ 削除'),
+        action: async () => {
+          if (mailBulkBusy) return;
+          const groups = selectedUidsByAccount();
+          await runMailBulk(`${n} 件を削除中…`, async () => {
+            state.selectedMsgs.clear();
+            await requestDelete(groups, n);
+          });
+        },
+      },
+    ]);
+  };
   return tr;
 }
 
@@ -1601,6 +1641,18 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     rows.forEach((r) => setRowSelected(r, true));
     updateMailBulkbar();
+  } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'm' || e.key === 'M')) {
+    // M: 選択中(なければ開いている1通)を既読に。すべて既読なら未読に戻す
+    let targets = [...state.selectedMsgs.values()];
+    if (!targets.length) {
+      const cur = document.querySelector('#list-items tr.selected');
+      if (!cur?._msg) return;
+      setRowSelected(cur, true);
+      targets = [cur._msg];
+    }
+    e.preventDefault();
+    const toSeen = targets.some(looksUnread);
+    mailBulkFlags({ seen: toSeen }).then((ok) => ok && toast(toSeen ? '既読にしました' : '未読にしました'));
   } else if (e.key === 'Escape' && state.selectedMsgs.size > 0) {
     e.preventDefault();
     visibleRows().forEach((r) => setRowSelected(r, false));
@@ -1674,6 +1726,15 @@ function setRowSelected(tr, on) {
   const cb = tr.querySelector('td.sel input');
   if (cb) cb.checked = on;
   tr.classList.toggle('picked', on); // 選択中の行は色を付けて分かるようにする
+}
+
+// そのメールが画面上で「未読」として出ているか(行の表示を基準にする。
+// 開いた直後など、記録の反映タイミングで msg.seen と表示がずれることがあるため)
+function looksUnread(m) {
+  const row = document.querySelector(
+    `#list-items tr[data-key="${CSS.escape(`${msgAccountId(m)}:${m.uid}`)}"]`
+  );
+  return row ? row.classList.contains('unread') : !m.seen;
 }
 
 // 一覧で見えている行(スレッドで畳まれた行を除く)
@@ -1988,6 +2049,9 @@ async function runMailBulk(progressLabel, fn) {
 
 async function mailBulkFlags(flags) {
   return runMailBulk('処理中…', async () => {
+    // 直前の個別操作(開いて既読など)の記録を今回の内容で上書きしておく。
+    // これが無いと、古い記録が一覧の再描画時に勝ってしまい結果が見えない
+    for (const m of state.selectedMsgs.values()) rememberFlag(m, flags);
     await Promise.all(
       selectedUidsByAccount().map(({ accId, mailbox, uids }) =>
         api('/api/messages/bulk-flags', {
