@@ -1129,7 +1129,25 @@ app.post('/api/ai/subject', async (req, res) => {
 // APIキーなどの秘密情報は同期しない)。
 
 const SYNC_MAILBOX = process.env.SYNC_MAILBOX || 'SimpleSyncMail';
-const SYNC_SUBJECT = 'simple-sync-mail-settings-v1';
+// 同期データの件名。以前の英語件名(v1)は Gmail に迷惑メール扱いされやすかったため、
+// 日本語の説明つきの件名に変更。取り込みは新旧どちらの件名でも受け付ける
+const SYNC_SUBJECT_LEGACY = 'simple-sync-mail-settings-v1';
+const SYNC_SUBJECT = '[シンプル同期メール] 設定データ(自動同期用・削除しないでください)';
+// サーバーによってはエンコードされた件名の折り返し位置で空白が入ることがあるため、
+// 空白を除いた前方一致で判定する
+const isSyncSubject = (subj) =>
+  subj === SYNC_SUBJECT_LEGACY ||
+  String(subj || '').replace(/\s+/g, '').startsWith('[シンプル同期メール]設定データ');
+
+// サーバー上の特別なフォルダ(ゴミ箱・迷惑メール)を見つける
+async function findSpecialBox(client, specialUse) {
+  try {
+    const boxes = await client.list();
+    return boxes.find((b) => b.specialUse === specialUse)?.path || null;
+  } catch {
+    return null;
+  }
+}
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
 
 function getSyncStamps(config) {
@@ -1456,6 +1474,18 @@ function getSyncAccounts() {
   return config.accounts.filter((a) => a.pass && !isPop3(a));
 }
 
+// 同期メールから設定データ(JSON)を取り出す。
+// 新形式は添付 settings.json、旧形式は本文そのものが JSON
+function parseSyncDoc(parsed) {
+  const att = (parsed.attachments || []).find((a) => a.filename === 'settings.json');
+  try {
+    if (att) return JSON.parse(att.content.toString('utf8'));
+    return JSON.parse(parsed.text);
+  } catch {
+    return null;
+  }
+}
+
 async function fetchRemoteSyncDoc(client) {
   let lock;
   try {
@@ -1466,16 +1496,17 @@ async function fetchRemoteSyncDoc(client) {
   try {
     const uids = [];
     let doc = null;
-    if (client.mailbox.exists > 0) {
-      for await (const msg of client.fetch('1:*', { uid: true, envelope: true })) {
-        if (msg.envelope.subject === SYNC_SUBJECT) uids.push(msg.uid);
+    // 件数(EXISTS)は同じ接続で追加した直後だと古いままのことがあるため、
+    // 手元の件数に頼らずサーバーに全件を検索して確かめる
+    const all = (await client.search({ all: true }, { uid: true }).catch(() => [])) || [];
+    if (all.length) {
+      for await (const msg of client.fetch(all.join(','), { uid: true, envelope: true }, { uid: true })) {
+        if (isSyncSubject(msg.envelope.subject)) uids.push(msg.uid);
       }
       if (uids.length) {
         const dl = await client.download(String(Math.max(...uids)), undefined, { uid: true });
         const parsed = await simpleParser(dl.content);
-        try {
-          doc = JSON.parse(parsed.text);
-        } catch {}
+        doc = parseSyncDoc(parsed);
       }
     }
     return { doc, uids };
@@ -1644,7 +1675,16 @@ async function pullFromClient(client, viaAccount) {
 }
 
 // このPC → サーバー(全アカウントのサーバーへ保存)
-async function syncPush() {
+// 送信は同時に走らせない(手動の「今すぐ同期」と自動送信が重なると、
+// 同じ古いデータを見て二重に保存してしまうため、順番に実行する)
+let syncPushChain = Promise.resolve();
+function syncPush() {
+  const run = syncPushChain.then(() => syncPushOnce());
+  syncPushChain = run.catch(() => {});
+  return run;
+}
+
+async function syncPushOnce() {
   let pushed = false;
   for (const account of getSyncAccounts()) {
     try {
@@ -1729,41 +1769,106 @@ async function pushToClient(client, account) {
         if (!withPass.length) return out;
         const bundle = Object.fromEntries(withPass.map((a) => [accountSyncKey(a), a.pass]));
         const localTs = localStamps.passwords || 0;
+        const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
         for (const t of getSyncAccounts()) {
           const key = accountSyncKey(t);
-          // このPCの方が新しい(または同じ)場合だけ、この経由アカウント分を作り直す
-          if (!out[key] || localTs >= (out[key].ts || 0)) {
-            out[key] = { ts: localTs, ...encryptJson(bundle, t.pass) };
+          const remoteEntry = out[key];
+          const remoteTs = remoteEntry?.ts || 0;
+          // サーバー上の束(このPCが復号できるもの)と合わせて書き戻す。
+          // 丸ごと置き換えると、他のPCだけが知っているパスワードが束から消えて
+          // 新しいPCに届かなくなるため、知らない分は残し、重なる分は新しい方を採る
+          let remoteBundle = null;
+          if (remoteEntry) {
+            try {
+              remoteBundle = decryptJson(remoteEntry, t.pass);
+            } catch {
+              remoteBundle = null; // 復号できない(経由アカウントのパスワード変更後など)
+            }
           }
+          if (remoteEntry && !remoteBundle && localTs < remoteTs) continue; // 新しい束は触らない
+          const merged =
+            localTs >= remoteTs
+              ? { ...(remoteBundle || {}), ...bundle }
+              : { ...bundle, ...(remoteBundle || {}) };
+          if (remoteBundle && canon(merged) === canon(remoteBundle)) continue; // 変化なし
+          out[key] = { ts: Math.max(localTs, remoteTs), ...encryptJson(merged, t.pass) };
         }
         return out;
       })(),
     };
-    // 多バイト安全のため base64 で格納
-    const body = Buffer.from(JSON.stringify(doc), 'utf8')
-      .toString('base64')
-      .replace(/(.{76})/g, '$1\r\n');
-    const raw = [
-      `From: ${account.email || account.user}`,
-      `To: ${account.email || account.user}`,
-      `Subject: ${SYNC_SUBJECT}`,
-      `Date: ${new Date().toUTCString()}`,
-      'Content-Type: text/plain; charset=utf-8',
-      'Content-Transfer-Encoding: base64',
-      '',
-      body,
-    ].join('\r\n');
-    await client.append(SYNC_MAILBOX, raw, ['\\Seen']);
-    // 古い設定メッセージは削除して1通だけ残す
-    if (oldUids.length) {
+    // 以前は差出人=宛先・本文が base64 の塊という形だったため Gmail に
+    // 迷惑メール扱いされやすかった。説明文+添付(settings.json)の自然な形にする
+    const addr = account.email || account.user;
+    const raw = await new MailComposer({
+      from: `"シンプル同期メール" <${addr}>`,
+      to: addr,
+      subject: SYNC_SUBJECT,
+      text:
+        'このメールは「シンプル同期メール」が複数のPCで設定(アドレス帳・署名・既読状態など)を\n' +
+        '共有するために自動で保存しているものです。添付の settings.json に設定が入っています。\n' +
+        '削除すると同期がやり直しになるため、そのままにしておいてください。\n' +
+        '(専用フォルダ SimpleSyncMail に保存されます。通常は画面に表示されません)',
+      attachments: [
+        {
+          filename: 'settings.json',
+          contentType: 'application/json',
+          content: Buffer.from(JSON.stringify(doc), 'utf8'),
+        },
+      ],
+      headers: { 'X-Mailer': 'SimpleSyncMail', 'Auto-Submitted': 'auto-generated' },
+    })
+      .compile()
+      .build();
+    const appended = await client.append(SYNC_MAILBOX, raw, ['\\Seen']);
+    // Gmail が迷惑メールに分類しても、迷惑ラベルを外して隠しフォルダだけに残す
+    if (appended?.uid && client.capabilities?.has('X-GM-EXT-1')) {
       const lock = await client.getMailboxLock(SYNC_MAILBOX);
       try {
-        await client.messageDelete(oldUids.join(','), { uid: true });
+        await client.messageFlagsRemove(String(appended.uid), ['\\Spam'], { uid: true, useLabels: true });
+      } catch {
       } finally {
         lock.release();
       }
     }
+    // 古い設定メッセージは1通だけ残して片付ける。Gmail ではフォルダ=ラベルなので、
+    // 削除フラグでは「ラベルが外れるだけ」で本体が迷惑メール等に残ってしまう。
+    // ゴミ箱へ移動すれば本当に消える(30日後に自動削除)
+    if (oldUids.length) {
+      const trash = await findSpecialBox(client, '\\Trash');
+      const lock = await client.getMailboxLock(SYNC_MAILBOX);
+      try {
+        if (trash) await client.messageMove(oldUids.join(','), trash, { uid: true });
+        else await client.messageDelete(oldUids.join(','), { uid: true });
+      } finally {
+        lock.release();
+      }
+    }
+    await cleanupSyncSpam(client, account).catch(() => {});
     return true;
+  }
+}
+
+// 以前の版が残した同期データの残骸(迷惑メールに溜まった分)を1回だけ片付ける
+const syncSpamCleaned = new Set();
+async function cleanupSyncSpam(client, account) {
+  if (syncSpamCleaned.has(account.id)) return;
+  syncSpamCleaned.add(account.id);
+  const junk = await findSpecialBox(client, '\\Junk');
+  const trash = await findSpecialBox(client, '\\Trash');
+  if (!junk || !trash) return;
+  const lock = await client.getMailboxLock(junk);
+  try {
+    const found = new Set();
+    for (const subj of [SYNC_SUBJECT_LEGACY, SYNC_SUBJECT]) {
+      const uids = await client.search({ header: { subject: subj } }, { uid: true }).catch(() => []);
+      for (const u of uids || []) found.add(u);
+    }
+    if (found.size) {
+      await client.messageMove([...found].join(','), trash, { uid: true });
+      console.log(`同期データの残骸を迷惑メールからゴミ箱へ移動: ${account.email || account.user} ${found.size}件`);
+    }
+  } finally {
+    lock.release();
   }
 }
 

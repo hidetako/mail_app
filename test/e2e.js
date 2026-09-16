@@ -5286,6 +5286,86 @@ async function imapCheck(fn) {
     );
     await page.keyboard.press('Escape');
 
+    console.log('== 77. 同期データは1通だけ残り、古い分はゴミ箱へ・旧形式も読める ==');
+    // 2回同期して、専用フォルダには常に1通、古い分はゴミ箱に移動していること
+    await httpJson(APP_PORT, '/api/contacts', {
+      method: 'POST',
+      body: JSON.stringify({ name: '同期確認 太郎', email: 'sync-check@example.co.jp' }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const trashBefore77 = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('Trash');
+      try {
+        return client.mailbox.exists;
+      } finally {
+        lock.release();
+      }
+    });
+    await httpJson(APP_PORT, '/api/contacts', {
+      method: 'POST',
+      body: JSON.stringify({ name: '同期確認 次郎', email: 'sync-check2@example.co.jp' }),
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 3500)); // 連絡先追加で予約された自動送信(2秒後)も済ませる
+    const sync77 = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('SimpleSyncMail');
+      let inFolder, subjects = [];
+      try {
+        inFolder = client.mailbox.exists;
+        for await (const m of client.fetch('1:*', { envelope: true })) subjects.push(m.envelope.subject);
+      } finally {
+        lock.release();
+      }
+      const lock2 = await client.getMailboxLock('Trash');
+      let trashAfter;
+      try {
+        trashAfter = client.mailbox.exists;
+      } finally {
+        lock2.release();
+      }
+      return { inFolder, subjects, trashAfter };
+    });
+    assert(
+      sync77.inFolder === 1 && sync77.subjects[0].includes('シンプル同期メール'),
+      `専用フォルダの同期データは常に1通(日本語件名) (実際: ${sync77.inFolder}通 / ${sync77.subjects[0]})`
+    );
+    assert(
+      sync77.trashAfter > trashBefore77,
+      `古い同期データはゴミ箱へ移動される(Gmailでも残骸が残らない) (ゴミ箱: ${trashBefore77}→${sync77.trashAfter})`
+    );
+    // 旧形式(英語件名・本文がJSON)の同期データも取り込める
+    await imapCheck(async (client) => {
+      const legacyDoc = {
+        type: 'simple-sync-mail-settings',
+        version: 1,
+        stamps: { contacts: Date.now() + 1000 },
+        contacts: [
+          { id: 'legacy-contact-1', name: '旧形式 花子', email: 'legacy@example.co.jp', tags: [], memo: '', updatedAt: Date.now() + 1000 },
+        ],
+      };
+      const body = Buffer.from(JSON.stringify(legacyDoc), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+      await client.append(
+        'SimpleSyncMail',
+        [
+          `From: ${USER}`,
+          `To: ${USER}`,
+          'Subject: simple-sync-mail-settings-v1',
+          `Date: ${new Date(Date.now() + 5000).toUTCString()}`,
+          'Content-Type: text/plain; charset=utf-8',
+          'Content-Transfer-Encoding: base64',
+          '',
+          body,
+        ].join('\r\n'),
+        ['\\Seen']
+      );
+    });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const contacts77 = await httpJson(APP_PORT, '/api/contacts');
+    assert(
+      contacts77.some((c) => c.email === 'legacy@example.co.jp'),
+      '以前の版が保存した旧形式の同期データも取り込める'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
