@@ -5366,6 +5366,76 @@ async function imapCheck(fn) {
       '以前の版が保存した旧形式の同期データも取り込める'
     );
 
+    console.log('== 78. 同期の状況が見える・変更がなければ保存し直さない・古い既読も引き継ぐ ==');
+    // 変更がないときの同期は、サーバーへ保存し直さない(ゴミ箱に溜まらない)
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const counts78 = async () =>
+      imapCheck(async (client) => {
+        const out = {};
+        for (const box of ['SimpleSyncMail', 'Trash']) {
+          const lock = await client.getMailboxLock(box);
+          try {
+            out[box] = client.mailbox.exists;
+          } finally {
+            lock.release();
+          }
+        }
+        return out;
+      });
+    const before78 = await counts78();
+    const r78 = await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const after78 = await counts78();
+    assert(
+      after78.SimpleSyncMail === 1 && after78.Trash === before78.Trash && r78.status?.lastPushSkipped === true,
+      `変更がなければ同期データを保存し直さない (ゴミ箱: ${before78.Trash}→${after78.Trash}, 省略=${r78.status?.lastPushSkipped})`
+    );
+    // 同期の状況が取れる(どのPCがいつ保存したか・取り込み時刻)
+    const st78 = await httpJson(APP_PORT, '/api/sync/status');
+    assert(
+      st78.lastPullAt > 0 && st78.remote?.savedBy === os.hostname() && st78.remote.savedAt > 0 && st78.lastPullErrors.length === 0,
+      `同期の状況(保存元PC・時刻)が分かる (実際: ${JSON.stringify({ savedBy: st78.remote?.savedBy, errors: st78.lastPullErrors })})`
+    );
+    await page.click('#settings-btn');
+    await page.waitForFunction(() => (document.querySelector('#sync-status')?.textContent || '').includes('同期の状況'), null, { timeout: 10000 });
+    const stText = await page.textContent('#sync-status');
+    assert(
+      stText.includes('サーバー上の同期データ') && stText.includes(os.hostname()),
+      `設定画面に同期の状況(保存元PC)が表示される (実際: ${stText.slice(0, 80)})`
+    );
+    await page.click('#settings-dialog .cancel');
+    // 同期機能より前に既読にした分(時刻なし)も、まだ触っていないPCへは引き継がれる
+    const popAccA78 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === POP_USER);
+    pop3Messages.push({
+      uid: 'gmo-legacy-seen-01',
+      raw:
+        'From: keiri@example-hosp.jp\r\nTo: popuser@example.com\r\n' +
+        'Subject: Legacy seen sync\r\nDate: Thu, 24 Sep 2026 09:00:00 +0900\r\n\r\n' +
+        'Read before the sync feature existed.',
+    });
+    const listA78 = await httpJson(APP_PORT, `/api/messages?account=${popAccA78.id}&mailbox=INBOX`);
+    const msgA78 = (listA78.messages || []).find((m) => m.subject === 'Legacy seen sync');
+    // PC-I にも未読のまま届けておく(同期前に受信済み = 「触っていない」状態)
+    const popAccI78 = (await httpJson(3990, '/api/config')).accounts.find((a) => a.email === POP_USER);
+    const listI78 = await httpJson(3990, `/api/messages?account=${popAccI78.id}&mailbox=INBOX`);
+    assert(
+      Boolean(msgA78) && (listI78.messages || []).some((m) => m.subject === 'Legacy seen sync' && m.seen === false),
+      'PC-A と PC-I の両方に未読で届く'
+    );
+    // PC-A 側で「同期機能より前の既読」を再現(時刻なしで既読)
+    const idxPath78 = path.join(dataDir, 'pop3', popAccA78.id, 'index.json');
+    const idx78 = JSON.parse(fs.readFileSync(idxPath78, 'utf8'));
+    idx78[msgA78.uid].seen = true;
+    delete idx78[msgA78.uid].flagTs;
+    fs.writeFileSync(idxPath78, JSON.stringify(idx78));
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const rI78 = await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    const listI78b = await httpJson(3990, `/api/messages?account=${popAccI78.id}&mailbox=INBOX`);
+    const msgI78 = (listI78b.messages || []).find((m) => m.subject === 'Legacy seen sync');
+    assert(
+      msgI78?.seen === true && (rI78.status?.lastApplied?.pop3 || 0) >= 1,
+      `時刻なしの古い既読も、触っていないPCへ引き継がれる (実際: seen=${msgI78?.seen}, 反映=${rI78.status?.lastApplied?.pop3}件)`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

@@ -1135,6 +1135,35 @@ const SYNC_SUBJECT_LEGACY = 'simple-sync-mail-settings-v1';
 const SYNC_SUBJECT = '[シンプル同期メール] 設定データ(自動同期用・削除しないでください)';
 // サーバーによってはエンコードされた件名の折り返し位置で空白が入ることがあるため、
 // 空白を除いた前方一致で判定する
+// 同期の状況(設定画面で確認できるようにする。他のPCの既読が届かない等の切り分け用)
+const syncStatus = {
+  lastPullAt: 0,
+  lastPullVia: [],
+  lastPullErrors: [],
+  lastApplied: null, // 直近の取り込みで反映した内容(件数)
+  remote: null, // 取り込んだ同期データの保存日時・保存元PC
+  lastPushAt: 0,
+  lastPushError: '',
+  lastPushSkipped: false, // 内容が変わらないので送信を省略した
+};
+
+// 中身の比較用(キーの並びに左右されない文字列にする)
+function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return (
+      '{' +
+      Object.keys(v)
+        .sort()
+        .filter((k) => v[k] !== undefined)
+        .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(v);
+}
+
 const isSyncSubject = (subj) =>
   subj === SYNC_SUBJECT_LEGACY ||
   String(subj || '').replace(/\s+/g, '').startsWith('[シンプル同期メール]設定データ');
@@ -1233,6 +1262,8 @@ function pop3PendingPath(accountId) {
 // まだダウンロードしていないメール分は「保留」に置き、取り込み時に適用する
 async function applyPop3State(account, remoteMsgs) {
   let changed = false;
+  let applied = 0;
+  let pendingAdded = 0;
   await withPop3Index(account.id, (index) => {
     const byUidl = new Map(Object.values(index).map((m) => [m.uidl, m]));
     let pending = {};
@@ -1242,17 +1273,23 @@ async function applyPop3State(account, remoteMsgs) {
     let pendingDirty = false;
     for (const [uidl, st] of Object.entries(remoteMsgs || {})) {
       const m = byUidl.get(uidl);
+      // 同期機能より前に既読にした分は時刻(ts)が 0 のまま。こちらで一度も
+      // 触っていないメールなら、それでも既読などを引き継ぐ(0 > 0 で弾かない)
+      const marked = Boolean(st.seen || st.flagged || st.needsReply);
       if (m) {
-        if ((st.ts || 0) > (m.flagTs || 0)) {
+        const untouched = !m.flagTs && !m.seen && !m.flagged && !m.needsReply;
+        if ((st.ts || 0) > (m.flagTs || 0) || (untouched && marked)) {
           m.seen = Boolean(st.seen);
           m.flagged = Boolean(st.flagged);
           m.needsReply = Boolean(st.needsReply);
           m.flagTs = st.ts || 0;
           changed = true;
+          applied++;
         }
-      } else if ((st.ts || 0) > (pending[uidl]?.ts || 0)) {
+      } else if ((st.ts || 0) > (pending[uidl]?.ts || 0) || (!pending[uidl] && marked)) {
         pending[uidl] = st;
         pendingDirty = true;
+        pendingAdded++;
       }
     }
     if (pendingDirty) {
@@ -1261,7 +1298,7 @@ async function applyPop3State(account, remoteMsgs) {
       changed = true;
     }
   });
-  return changed;
+  return { changed, applied, pending: pendingAdded };
 }
 
 // ---- POP3 アカウントの下書きの同期 ----
@@ -1491,7 +1528,7 @@ async function fetchRemoteSyncDoc(client) {
   try {
     lock = await client.getMailboxLock(SYNC_MAILBOX);
   } catch {
-    return { doc: null, uids: [] }; // フォルダ未作成
+    return { doc: null, uids: [], latestUid: 0 }; // フォルダ未作成
   }
   try {
     const uids = [];
@@ -1499,17 +1536,26 @@ async function fetchRemoteSyncDoc(client) {
     // 件数(EXISTS)は同じ接続で追加した直後だと古いままのことがあるため、
     // 手元の件数に頼らずサーバーに全件を検索して確かめる
     const all = (await client.search({ all: true }, { uid: true }).catch(() => [])) || [];
+    let latestUid = 0;
     if (all.length) {
+      const found = [];
       for await (const msg of client.fetch(all.join(','), { uid: true, envelope: true }, { uid: true })) {
-        if (isSyncSubject(msg.envelope.subject)) uids.push(msg.uid);
+        if (isSyncSubject(msg.envelope.subject)) {
+          uids.push(msg.uid);
+          found.push({ uid: msg.uid, date: new Date(msg.envelope.date || 0).getTime() || 0 });
+        }
       }
-      if (uids.length) {
-        const dl = await client.download(String(Math.max(...uids)), undefined, { uid: true });
+      if (found.length) {
+        // 「最新」は保存日時(Date ヘッダー)で選ぶ。迷惑メールから戻した分などは
+        // UID が後になっても古い内容のことがあるため、UID の大小だけでは決めない
+        found.sort((a, b) => a.date - b.date || a.uid - b.uid);
+        latestUid = found[found.length - 1].uid;
+        const dl = await client.download(String(latestUid), undefined, { uid: true });
         const parsed = await simpleParser(dl.content);
         doc = parseSyncDoc(parsed);
       }
     }
-    return { doc, uids };
+    return { doc, uids, latestUid };
   } finally {
     lock.release();
   }
@@ -1519,6 +1565,8 @@ async function fetchRemoteSyncDoc(client) {
 async function syncPull() {
   const result = { changed: false, via: [], errors: [] };
   const accounts = getSyncAccounts();
+  syncStatus.lastApplied = null;
+  syncStatus.lastPullAt = Date.now();
   for (const account of accounts) {
     try {
       const changed = await withImapAccount(account, (client) =>
@@ -1530,6 +1578,9 @@ async function syncPull() {
       result.errors.push(`${account.email || account.user}: ${e.message}`);
     }
   }
+  syncStatus.lastPullVia = result.via;
+  syncStatus.lastPullErrors = result.errors;
+  for (const e of result.errors) console.log(`設定同期(取り込み)に失敗: ${e}`);
   if (accounts.length && !result.via.length) {
     throw new Error(result.errors.join(' / '));
   }
@@ -1544,7 +1595,28 @@ async function pullFromClient(client, viaAccount) {
     const stamps = getSyncStamps(config);
     const remote = doc.stamps || {};
     let changed = false;
+    // 反映した内容の記録(設定画面の「同期の状況」用)
+    const applied = { pop3: 0, pop3Pending: 0 };
+    const errorsInDoc = [];
+    // セクションごとに独立して取り込む。どれか1つが失敗しても
+    // (例: アドレス帳の不整合)、既読状態など他の分は届くようにする
+    const section = async (name, fn) => {
+      try {
+        await fn();
+      } catch (e) {
+        errorsInDoc.push(`${name}: ${e.message}`);
+        console.log(`設定同期: ${name}の取り込みに失敗しました (${e.message})`);
+      }
+    };
+    if ((doc.savedAt || 0) >= (syncStatus.remote?.savedAt || 0)) {
+      syncStatus.remote = {
+        savedAt: doc.savedAt || 0,
+        savedBy: doc.savedBy || '',
+        via: viaAccount.email || viaAccount.user,
+      };
+    }
 
+    await section('アカウント', async () => {
     // アカウント定義(パスワード以外)。
     // 「追加」は安全なのでタイムスタンプに関係なく常に取り込む。
     // 既存アカウントの「上書き」はリモートが新しい場合のみ。削除は各PCで行う
@@ -1593,6 +1665,8 @@ async function pullFromClient(client, viaAccount) {
         changed = true;
       }
     }
+    });
+    await section('アドレス帳', async () => {
     if (Array.isArray(doc.contacts)) {
       const beforeJson = JSON.stringify(loadContacts());
       const merged = mergeContactLists(loadContacts(), doc.contacts, {
@@ -1612,12 +1686,16 @@ async function pullFromClient(client, viaAccount) {
         changed = true;
       }
     }
+    });
+    await section('AI設定', async () => {
     if ((remote.ai || 0) > stamps.ai && Array.isArray(doc.aiPatterns) && doc.aiPatterns.length) {
       if (!config.ai) config.ai = {};
       config.ai.patterns = doc.aiPatterns;
       stamps.ai = remote.ai;
       changed = true;
     }
+    });
+    await section('署名', async () => {
     if ((remote.signatures || 0) > stamps.signatures && doc.signatures) {
       for (const a of config.accounts) {
         const key = a.email || a.user;
@@ -1626,17 +1704,27 @@ async function pullFromClient(client, viaAccount) {
       stamps.signatures = remote.signatures;
       changed = true;
     }
+    });
+    await section('既読・★・↩', async () => {
     // POP3 の既読・★・↩(メール単位で新しい方を採用するのでスタンプ比較は不要)
     if (doc.pop3) {
       for (const a of config.accounts.filter((x) => isPop3(x))) {
         const st = doc.pop3[accountSyncKey(a)];
-        if (st && (await applyPop3State(a, st))) changed = true;
+        if (!st) continue;
+        const r = await applyPop3State(a, st);
+        applied.pop3 += r.applied;
+        applied.pop3Pending += r.pending;
+        if (r.changed) changed = true;
       }
     }
+    });
+    await section('下書き', async () => {
     // POP3 アカウントの下書き(1通ずつ新しい方を採用)
     if (doc.drafts || doc.draftsDeleted) {
       if (applyRemoteDrafts(config, doc)) changed = true;
     }
+    });
+    await section('パスワード', async () => {
     // パスワード(経由アカウント自身のパスワードで復号できた場合のみ)
     if (doc.passwords && viaAccount?.pass) {
       const entry = doc.passwords[accountSyncKey(viaAccount)];
@@ -1665,11 +1753,21 @@ async function pullFromClient(client, viaAccount) {
         }
       }
     }
+    });
     if (changed) {
       config.syncStamps = stamps;
       saveConfig(config);
-      console.log('設定同期: サーバーから最新の設定を取り込みました');
+      console.log(
+        `設定同期: サーバーから最新の設定を取り込みました` +
+          (applied.pop3 ? `(既読・★・↩ ${applied.pop3}件を反映)` : '')
+      );
     }
+    syncStatus.lastApplied = {
+      pop3: (syncStatus.lastApplied?.pop3 || 0) + applied.pop3,
+      pop3Pending: (syncStatus.lastApplied?.pop3Pending || 0) + applied.pop3Pending,
+      changed: Boolean(syncStatus.lastApplied?.changed) || changed,
+      errors: [...(syncStatus.lastApplied?.errors || []), ...errorsInDoc],
+    };
     return changed;
   }
 }
@@ -1686,21 +1784,26 @@ function syncPush() {
 
 async function syncPushOnce() {
   let pushed = false;
+  const errors = [];
+  syncStatus.lastPushSkipped = false;
   for (const account of getSyncAccounts()) {
     try {
       await withImapAccount(account, (client) => pushToClient(client, account));
       pushed = true;
     } catch (e) {
+      errors.push(`${account.email || account.user}: ${e.message}`);
       console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${e.message}`);
     }
   }
+  if (pushed) syncStatus.lastPushAt = Date.now();
+  syncStatus.lastPushError = errors.join(' / ');
   return pushed;
 }
 
 async function pushToClient(client, account) {
   {
     await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
-    const { doc: remoteDoc, uids: oldUids } = await fetchRemoteSyncDoc(client);
+    const { doc: remoteDoc, uids: oldUids, latestUid } = await fetchRemoteSyncDoc(client);
     const config = loadConfig();
     // アカウント定義は他PC分と統合して書き戻す(他PCで追加した分を消さない)
     const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));
@@ -1729,6 +1832,8 @@ async function pushToClient(client, account) {
     const doc = {
       type: 'simple-sync-mail-settings',
       version: 1,
+      savedAt: Date.now(),
+      savedBy: os.hostname(), // どのPCが保存したか(設定画面の「同期の状況」用)
       stamps: {
         accounts: Math.max(localStamps.accounts || 0, remoteStamps.accounts || 0),
         contacts: remoteNewer('contacts') ? remoteStamps.contacts : localStamps.contacts || 0,
@@ -1796,6 +1901,27 @@ async function pushToClient(client, account) {
         return out;
       })(),
     };
+    // 内容がサーバー上のものと同じなら保存し直さない(「受信」や画面復帰のたびに
+    // 同じ内容を保存すると、Gmail のゴミ箱に同期データが日に何百通も溜まるため)
+    const strip = (d) => {
+      const { savedAt, savedBy, ...rest } = d || {};
+      return rest;
+    };
+    if (remoteDoc && latestUid && canonicalJson(strip(doc)) === canonicalJson(strip(remoteDoc))) {
+      const extra = oldUids.filter((u) => u !== latestUid);
+      if (extra.length) {
+        const trash = await findSpecialBox(client, '\\Trash');
+        const lock = await client.getMailboxLock(SYNC_MAILBOX);
+        try {
+          if (trash) await client.messageMove(extra.join(','), trash, { uid: true });
+          else await client.messageDelete(extra.join(','), { uid: true });
+        } finally {
+          lock.release();
+        }
+      }
+      syncStatus.lastPushSkipped = true;
+      return true;
+    }
     // 以前は差出人=宛先・本文が base64 の塊という形だったため Gmail に
     // 迷惑メール扱いされやすかった。説明文+添付(settings.json)の自然な形にする
     const addr = account.email || account.user;
@@ -1905,6 +2031,11 @@ function bootstrapSyncStamps() {
   }
 }
 
+// 同期の状況(設定画面で表示。既読が他のPCに届かない等の切り分け用)
+app.get('/api/sync/status', (req, res) => {
+  res.json({ ...syncStatus, hostname: os.hostname(), version: APP_VERSION });
+});
+
 // 手動同期(受信→送信)
 app.post('/api/sync/now', async (req, res) => {
   try {
@@ -1915,6 +2046,7 @@ app.post('/api/sync/now', async (req, res) => {
       pulled: Boolean(r?.changed),
       via: r?.via || [], // どのアカウントのサーバー経由で同期したか(診断用)
       errors: r?.errors || [],
+      status: { ...syncStatus, hostname: os.hostname(), version: APP_VERSION },
     });
   } catch (err) {
     res.status(502).json({ error: `設定同期に失敗しました: ${err.message}` });

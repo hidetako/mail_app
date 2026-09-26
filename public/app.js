@@ -3628,6 +3628,51 @@ function openSettings(editId = null) {
   $('#notify-toggle').checked = Boolean(state.ui.notify);
   const dlg = $('#settings-dialog');
   if (!dlg.open) dlg.showModal();
+  api('/api/sync/status')
+    .then(renderSyncStatus)
+    .catch(() => {});
+}
+
+// 設定画面の「同期の状況」。他のPCの既読が届かないときに、
+// どこで止まっているか(取り込めていない/送れていない/データが古い)が分かるようにする
+function fmtSyncTime(ts) {
+  if (!ts) return 'まだ';
+  const d = new Date(ts);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+function renderSyncStatus(st) {
+  const el = $('#sync-status');
+  if (!el || !st) return;
+  const lines = [];
+  lines.push(
+    `🔄 同期の状況(このPC: ${st.hostname || '?'} / v${st.version || '?'})` +
+      ` — 取り込み: ${fmtSyncTime(st.lastPullAt)}、送信: ${fmtSyncTime(st.lastPushAt)}` +
+      (st.lastPushSkipped ? '(変更なしのため省略)' : '')
+  );
+  if (st.remote?.savedAt) {
+    lines.push(
+      `📦 サーバー上の同期データ: ${fmtSyncTime(st.remote.savedAt)} に ${st.remote.savedBy || '不明なPC'} が保存` +
+        (st.remote.via ? `(${st.remote.via} 経由)` : '')
+    );
+  } else if (st.lastPullAt) {
+    lines.push('📦 サーバー上に同期データが見つかりません(他のPCがまだ一度も保存していません)');
+  }
+  if (st.lastApplied) {
+    const a = st.lastApplied;
+    lines.push(
+      `✅ 直近の取り込み: ` +
+        (a.pop3 ? `既読・★・↩ ${a.pop3}件を反映` : '既読・★・↩の変更なし') +
+        (a.pop3Pending ? `(未受信メール分 ${a.pop3Pending}件は受信時に反映)` : '')
+    );
+    for (const e of a.errors || []) lines.push(`⚠️ 一部取り込めませんでした: ${e}`);
+  }
+  for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
+  if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
+  el.innerHTML = lines.map((l) => escapeHtml(l)).join('<br>');
 }
 
 function renderAccountList(editId) {
@@ -3777,6 +3822,7 @@ $('#sync-now-btn').onclick = async () => {
     await reloadContacts();
     await reloadAiConfig();
     renderAccountList($('#cfg-id').value || null);
+    if (r.status) renderSyncStatus(r.status);
     const via = (r.via || []).join(', ');
     toast(
       (r.pulled
@@ -4539,10 +4585,22 @@ async function afterImport(r) {
 // 定期取り込み(1分ごと)に加えて、「受信」を押した時と
 // 別の作業からこの画面に戻ってきた時にも同期する
 let lastSyncNowAt = 0;
+let lastSyncWarnAt = 0;
 function syncNowQuietly() {
   if (Date.now() - lastSyncNowAt < 30 * 1000) return Promise.resolve();
   lastSyncNowAt = Date.now();
-  return api('/api/sync/now', { method: 'POST' }).catch(() => {});
+  return api('/api/sync/now', { method: 'POST' })
+    .then((r) => {
+      // 取り込めていないのに黙っていると「既読が共有されない」の原因が分からないため、
+      // 失敗はステータスバーで知らせる(10分に1回まで)
+      const errs = r?.errors || [];
+      if (errs.length && Date.now() - lastSyncWarnAt > 10 * 60 * 1000) {
+        lastSyncWarnAt = Date.now();
+        setStatus(`⚠️ 他のPCとの同期に失敗しました: ${errs[0]}`);
+      }
+      return r;
+    })
+    .catch(() => {});
 }
 
 $('#refresh-btn').onclick = async () => {
