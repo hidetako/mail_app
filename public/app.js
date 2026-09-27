@@ -3672,6 +3672,13 @@ function renderSyncStatus(st) {
   }
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
+  if (st.update) {
+    lines.push(
+      st.update.available
+        ? '🆕 新しい版があります(深夜 3〜5 時に自動で更新して立ち上げ直します。今すぐ反映するには MailApp を起動し直してください)'
+        : `✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`
+    );
+  }
   el.innerHTML = lines.map((l) => escapeHtml(l)).join('<br>');
 }
 

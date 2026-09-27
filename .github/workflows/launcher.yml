@@ -70,3 +70,5 @@ jobs:
           NO_BROWSER=1 node scripts/start.js  # 二度目は「すでに起動しています」で終わる
           kill %1 || true
           pkill -f 'server\.js' || true
+      - name: 起動しっぱなしでも新しい版を取り込んで立ち上げ直す
+        run: node test/launcher-update.js

@@ -47,14 +47,14 @@ function git(args) {
   }).trim();
 }
 
-// 最新版に更新する。失敗しても起動は続ける
+// 最新版に更新する。失敗しても起動は続ける。更新できたら true
 function update() {
-  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return;
+  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return false;
   let before = '';
   try {
     before = git(['rev-parse', 'HEAD']);
   } catch {
-    return; // git が無い・リポジトリでない
+    return false; // git が無い・リポジトリでない
   }
   console.log('更新を確認しています…');
   try {
@@ -65,16 +65,63 @@ function update() {
     git(['pull', '--ff-only']);
   } catch (err) {
     console.log(`更新はスキップしました(このまま起動します): ${String(err.message).split('\n')[0]}`);
-    return;
+    return false;
   }
   let after = before;
   try {
     after = git(['rev-parse', 'HEAD']);
   } catch {}
-  if (after !== before) {
+  if (after === before) return false;
+  // 部品(依存パッケージ)が変わったときだけ npm install を走らせる
+  let depsChanged = true;
+  try {
+    depsChanged = git(['diff', '--name-only', before, after, '--', 'package-lock.json']) !== '';
+  } catch {}
+  if (depsChanged) {
     console.log('最新版に更新しました。必要な部品を確認しています…');
     spawnSync('npm', ['install', '--no-fund', '--no-audit'], { cwd: root, stdio: 'inherit', shell: true });
+  } else {
+    console.log('最新版に更新しました。');
   }
+  return true;
+}
+
+// ---- 起動しっぱなしのPC向け: 実行中も更新を確認し、使っていない深夜に取り込む ----
+// 起動時にしか更新しないと、電源を入れっぱなしのPCはいつまでも古い版のまま
+// (他のPCと同期データの形式が合わなくなる)。1時間ごとに新しい版があるか確かめ、
+// 深夜(既定 3〜5時)なら取り込んで本体だけ立ち上げ直す。状況は mailapp-update.json に
+// 書き、本体が設定画面の「同期の状況」に出す
+const updateStatusPath = path.join(root, 'mailapp-update.json');
+const UPDATE_CHECK_MS = Number(process.env.MAILAPP_UPDATE_CHECK_MS) || 60 * 60 * 1000;
+const [UPDATE_HOUR_FROM, UPDATE_HOUR_TO] = String(process.env.MAILAPP_UPDATE_HOURS || '3-5')
+  .split('-')
+  .map((n) => Number(n));
+
+function writeUpdateStatus(patch) {
+  let cur = {};
+  try {
+    cur = JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
+  } catch {}
+  try {
+    fs.writeFileSync(updateStatusPath, JSON.stringify({ ...cur, ...patch }));
+  } catch {}
+}
+
+// 新しい版があるか(取り込みはしない)
+function updateAvailable() {
+  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return false;
+  try {
+    git(['fetch', '--quiet']);
+    return git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']);
+  } catch (err) {
+    console.log(`更新の確認に失敗しました(次回また確認します): ${String(err.message).split('\n')[0]}`);
+    return false;
+  }
+}
+
+function inUpdateHours() {
+  const h = new Date().getHours();
+  return h >= UPDATE_HOUR_FROM && h < UPDATE_HOUR_TO;
 }
 
 // 初回起動(まだ node_modules が無い)なら、必要な部品を取り込む。
@@ -166,14 +213,23 @@ function supervise() {
     } catch {}
   });
   let recentCrashes = [];
+  let child = null;
+  let restartingForUpdate = false;
   const launch = () => {
     if (!stillMine()) process.exit(0); // MailApp-Stop で止められた
-    const child = spawn(process.execPath, [path.join(root, 'server.js')], {
+    child = spawn(process.execPath, [path.join(root, 'server.js')], {
       cwd: root,
       stdio: 'inherit',
       env: process.env, // prepareLan で設定した HOST / LAN_PIN も引き継ぐ
     });
     child.on('exit', (code, signal) => {
+      if (restartingForUpdate) {
+        // 深夜の自動更新: 新しい版で立ち上げ直す
+        restartingForUpdate = false;
+        console.log('更新を反映するため立ち上げ直します…');
+        setTimeout(launch, 1000);
+        return;
+      }
       if (code === 0 || signal) process.exit(code || 0);
       if (!stillMine()) process.exit(0); // 停止操作による終了は立ち上げ直さない
       const now = Date.now();
@@ -188,4 +244,20 @@ function supervise() {
     });
   };
   launch();
+
+  // 実行中の更新確認(起動直後は起動時の更新が済んでいるので、少し待ってから)
+  writeUpdateStatus({ available: false, checkedAt: Date.now() });
+  const check = () => {
+    if (!stillMine() || restartingForUpdate) return;
+    const available = updateAvailable();
+    writeUpdateStatus({ available, checkedAt: Date.now() });
+    if (!available || !inUpdateHours()) return;
+    if (!update()) return; // 取り込めなかった(ネットワーク等)。次回また試す
+    writeUpdateStatus({ available: false, appliedAt: Date.now() });
+    restartingForUpdate = true;
+    if (child && child.exitCode === null) child.kill();
+    else launch();
+  };
+  setTimeout(check, Math.min(UPDATE_CHECK_MS, 10 * 60 * 1000));
+  setInterval(check, UPDATE_CHECK_MS);
 }

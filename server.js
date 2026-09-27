@@ -2032,8 +2032,16 @@ function bootstrapSyncStamps() {
 }
 
 // 同期の状況(設定画面で表示。既読が他のPCに届かない等の切り分け用)
+function readUpdateStatus() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'mailapp-update.json'), 'utf8'));
+  } catch {
+    return null; // 監視役(scripts/start.js)経由で起動していない
+  }
+}
+
 app.get('/api/sync/status', (req, res) => {
-  res.json({ ...syncStatus, hostname: os.hostname(), version: APP_VERSION });
+  res.json({ ...syncStatus, hostname: os.hostname(), version: APP_VERSION, update: readUpdateStatus() });
 });
 
 // 手動同期(受信→送信)
@@ -2046,7 +2054,7 @@ app.post('/api/sync/now', async (req, res) => {
       pulled: Boolean(r?.changed),
       via: r?.via || [], // どのアカウントのサーバー経由で同期したか(診断用)
       errors: r?.errors || [],
-      status: { ...syncStatus, hostname: os.hostname(), version: APP_VERSION },
+      status: { ...syncStatus, hostname: os.hostname(), version: APP_VERSION, update: readUpdateStatus() },
     });
   } catch (err) {
     res.status(502).json({ error: `設定同期に失敗しました: ${err.message}` });

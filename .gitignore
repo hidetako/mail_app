@@ -12,3 +12,4 @@ mailapp-start.log
 mailapp-app.log
 mailapp-supervisor.pid
 logs/
+mailapp-update.json
