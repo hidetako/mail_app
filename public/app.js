@@ -3655,9 +3655,16 @@ function renderSyncStatus(st) {
   );
   if (st.remote?.savedAt) {
     lines.push(
-      `📦 サーバー上の同期データ: ${fmtSyncTime(st.remote.savedAt)} に ${st.remote.savedBy || '不明なPC'} が保存` +
+      `📦 サーバー上の同期データ: ${fmtSyncTime(st.remote.savedAt)} に ${st.remote.savedBy || '不明なPC'}` +
+        `(v${st.remote.savedVersion || '?'})が保存` +
         (st.remote.via ? `(${st.remote.via} 経由)` : '')
     );
+    if (st.remote.legacy) {
+      lines.push(
+        '⚠️ v1.14.12 より前の版のPCが同期しています。その版は新しい形式の同期データを読めず、' +
+          '他のPCの既読やアドレス帳を取り込めません(消してしまうこともあります)。そのPCで MailApp を起動し直して更新してください'
+      );
+    }
   } else if (st.lastPullAt) {
     lines.push('📦 サーバー上に同期データが見つかりません(他のPCがまだ一度も保存していません)');
   }

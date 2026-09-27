@@ -1516,10 +1516,10 @@ function getSyncAccounts() {
 function parseSyncDoc(parsed) {
   const att = (parsed.attachments || []).find((a) => a.filename === 'settings.json');
   try {
-    if (att) return JSON.parse(att.content.toString('utf8'));
-    return JSON.parse(parsed.text);
+    if (att) return { doc: JSON.parse(att.content.toString('utf8')), legacy: false };
+    return { doc: JSON.parse(parsed.text), legacy: true }; // v1.14.12 より前の版が保存した形式
   } catch {
-    return null;
+    return { doc: null, legacy: false };
   }
 }
 
@@ -1528,11 +1528,13 @@ async function fetchRemoteSyncDoc(client) {
   try {
     lock = await client.getMailboxLock(SYNC_MAILBOX);
   } catch {
-    return { doc: null, uids: [], latestUid: 0 }; // フォルダ未作成
+    return { doc: null, uids: [], latestUid: 0, latestDate: 0, legacy: false }; // フォルダ未作成
   }
   try {
     const uids = [];
     let doc = null;
+    let legacy = false;
+    let latestDate = 0;
     // 件数(EXISTS)は同じ接続で追加した直後だと古いままのことがあるため、
     // 手元の件数に頼らずサーバーに全件を検索して確かめる
     const all = (await client.search({ all: true }, { uid: true }).catch(() => [])) || [];
@@ -1550,12 +1552,13 @@ async function fetchRemoteSyncDoc(client) {
         // UID が後になっても古い内容のことがあるため、UID の大小だけでは決めない
         found.sort((a, b) => a.date - b.date || a.uid - b.uid);
         latestUid = found[found.length - 1].uid;
+        latestDate = found[found.length - 1].date;
         const dl = await client.download(String(latestUid), undefined, { uid: true });
         const parsed = await simpleParser(dl.content);
-        doc = parseSyncDoc(parsed);
+        ({ doc, legacy } = parseSyncDoc(parsed));
       }
     }
-    return { doc, uids, latestUid };
+    return { doc, uids, latestUid, latestDate, legacy };
   } finally {
     lock.release();
   }
@@ -1566,6 +1569,7 @@ async function syncPull() {
   const result = { changed: false, via: [], errors: [] };
   const accounts = getSyncAccounts();
   syncStatus.lastApplied = null;
+  syncStatus.remote = null; // 今回の取り込みで見た中で最新のものを記録し直す
   syncStatus.lastPullAt = Date.now();
   for (const account of accounts) {
     try {
@@ -1589,7 +1593,7 @@ async function syncPull() {
 
 async function pullFromClient(client, viaAccount) {
   {
-    const { doc } = await fetchRemoteSyncDoc(client);
+    const { doc, legacy, latestDate } = await fetchRemoteSyncDoc(client);
     if (!doc || doc.type !== 'simple-sync-mail-settings') return false;
     const config = loadConfig();
     const stamps = getSyncStamps(config);
@@ -1608,10 +1612,13 @@ async function pullFromClient(client, viaAccount) {
         console.log(`設定同期: ${name}の取り込みに失敗しました (${e.message})`);
       }
     };
-    if ((doc.savedAt || 0) >= (syncStatus.remote?.savedAt || 0)) {
+    const savedAt = doc.savedAt || latestDate || 0;
+    if (savedAt >= (syncStatus.remote?.savedAt || 0)) {
       syncStatus.remote = {
-        savedAt: doc.savedAt || 0,
+        savedAt,
         savedBy: doc.savedBy || '',
+        savedVersion: doc.savedVersion || (legacy ? '1.14.11以前' : '1.14.12'),
+        legacy, // 古い版(v1.14.12 より前)のPCが保存した形式。そのPCは新しい形式を読めない
         via: viaAccount.email || viaAccount.user,
       };
     }
@@ -1834,6 +1841,7 @@ async function pushToClient(client, account) {
       version: 1,
       savedAt: Date.now(),
       savedBy: os.hostname(), // どのPCが保存したか(設定画面の「同期の状況」用)
+      savedVersion: APP_VERSION, // どの版が保存したか(古い版のPCが混ざっていないかの確認用)
       stamps: {
         accounts: Math.max(localStamps.accounts || 0, remoteStamps.accounts || 0),
         contacts: remoteNewer('contacts') ? remoteStamps.contacts : localStamps.contacts || 0,
@@ -1904,7 +1912,7 @@ async function pushToClient(client, account) {
     // 内容がサーバー上のものと同じなら保存し直さない(「受信」や画面復帰のたびに
     // 同じ内容を保存すると、Gmail のゴミ箱に同期データが日に何百通も溜まるため)
     const strip = (d) => {
-      const { savedAt, savedBy, ...rest } = d || {};
+      const { savedAt, savedBy, savedVersion, ...rest } = d || {};
       return rest;
     };
     if (remoteDoc && latestUid && canonicalJson(strip(doc)) === canonicalJson(strip(remoteDoc))) {

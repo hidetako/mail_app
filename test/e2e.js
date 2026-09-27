@@ -5359,11 +5359,15 @@ async function imapCheck(fn) {
         ['\\Seen']
       );
     });
-    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const r77 = await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
     const contacts77 = await httpJson(APP_PORT, '/api/contacts');
     assert(
       contacts77.some((c) => c.email === 'legacy@example.co.jp'),
       '以前の版が保存した旧形式の同期データも取り込める'
+    );
+    assert(
+      r77.status?.remote?.legacy === true && r77.status.remote.savedAt > 0,
+      `古い版のPCが同期していることが分かる (実際: ${JSON.stringify(r77.status?.remote)})`
     );
 
     console.log('== 78. 同期の状況が見える・変更がなければ保存し直さない・古い既読も引き継ぐ ==');
@@ -5392,7 +5396,7 @@ async function imapCheck(fn) {
     // 同期の状況が取れる(どのPCがいつ保存したか・取り込み時刻)
     const st78 = await httpJson(APP_PORT, '/api/sync/status');
     assert(
-      st78.lastPullAt > 0 && st78.remote?.savedBy === os.hostname() && st78.remote.savedAt > 0 && st78.lastPullErrors.length === 0,
+      st78.lastPullAt > 0 && st78.remote?.savedBy === os.hostname() && st78.remote.savedAt > 0 && st78.remote.legacy === false && st78.remote.savedVersion === require('../package.json').version && st78.lastPullErrors.length === 0,
       `同期の状況(保存元PC・時刻)が分かる (実際: ${JSON.stringify({ savedBy: st78.remote?.savedBy, errors: st78.lastPullErrors })})`
     );
     await page.click('#settings-btn');
