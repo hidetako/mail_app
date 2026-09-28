@@ -5396,7 +5396,7 @@ async function imapCheck(fn) {
     // 同期の状況が取れる(どのPCがいつ保存したか・取り込み時刻)
     const st78 = await httpJson(APP_PORT, '/api/sync/status');
     assert(
-      st78.lastPullAt > 0 && st78.remote?.savedBy === os.hostname() && st78.remote.savedAt > 0 && st78.remote.legacy === false && st78.remote.savedVersion === require('../package.json').version && st78.lastPullErrors.length === 0,
+      st78.lastPullAt > 0 && st78.pullRunning === false && st78.pullStage === '完了' && st78.remote?.savedBy === os.hostname() && st78.remote.savedAt > 0 && st78.remote.legacy === false && st78.remote.savedVersion === require('../package.json').version && st78.lastPullErrors.length === 0,
       `同期の状況(保存元PC・時刻)が分かる (実際: ${JSON.stringify({ savedBy: st78.remote?.savedBy, errors: st78.lastPullErrors })})`
     );
     await page.click('#settings-btn');

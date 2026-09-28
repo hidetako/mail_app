@@ -3653,6 +3653,12 @@ function renderSyncStatus(st) {
       ` — 取り込み: ${fmtSyncTime(st.lastPullAt)}、送信: ${fmtSyncTime(st.lastPushAt)}` +
       (st.lastPushSkipped ? '(変更なしのため省略)' : '')
   );
+  if (st.pullRunning) {
+    lines.push(
+      `⏳ 取り込み中(${fmtSyncTime(st.pullStartedAt)} 開始、いまの段階: ${st.pullStage || '?'})` +
+        (Date.now() - st.pullStartedAt > 60 * 1000 ? ' — 1分以上かかっています。この段階で止まっている可能性があります' : '')
+    );
+  }
   if (st.remote?.savedAt) {
     lines.push(
       `📦 サーバー上の同期データ: ${fmtSyncTime(st.remote.savedAt)} に ${st.remote.savedBy || '不明なPC'}` +

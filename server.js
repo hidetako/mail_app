@@ -1137,7 +1137,10 @@ const SYNC_SUBJECT = '[シンプル同期メール] 設定データ(自動同期
 // 空白を除いた前方一致で判定する
 // 同期の状況(設定画面で確認できるようにする。他のPCの既読が届かない等の切り分け用)
 const syncStatus = {
-  lastPullAt: 0,
+  lastPullAt: 0, // 直近の取り込みが終わった時刻
+  pullStartedAt: 0, // 進行中(または直近)の取り込みを始めた時刻
+  pullRunning: false,
+  pullStage: '', // いまどの段階か(途中で止まっているときの切り分け用)
   lastPullVia: [],
   lastPullErrors: [],
   lastApplied: null, // 直近の取り込みで反映した内容(件数)
@@ -1145,6 +1148,10 @@ const syncStatus = {
   lastPushAt: 0,
   lastPushError: '',
   lastPushSkipped: false, // 内容が変わらないので送信を省略した
+};
+
+const setSyncStage = (stage) => {
+  if (syncStatus.pullRunning) syncStatus.pullStage = stage; // 送信側の段階は記録しない
 };
 
 // 中身の比較用(キーの並びに左右されない文字列にする)
@@ -1264,7 +1271,9 @@ async function applyPop3State(account, remoteMsgs) {
   let changed = false;
   let applied = 0;
   let pendingAdded = 0;
+  setSyncStage(`${account.email || account.user}: 受信処理の完了待ち(既読・★・↩の反映)`);
   await withPop3Index(account.id, (index) => {
+    setSyncStage(`${account.email || account.user}: 既読・★・↩を反映中`);
     const byUidl = new Map(Object.values(index).map((m) => [m.uidl, m]));
     let pending = {};
     try {
@@ -1525,9 +1534,11 @@ function parseSyncDoc(parsed) {
 
 async function fetchRemoteSyncDoc(client) {
   let lock;
+  setSyncStage(`${SYNC_MAILBOX} フォルダを開く`);
   try {
     lock = await client.getMailboxLock(SYNC_MAILBOX);
-  } catch {
+  } catch (e) {
+    setSyncStage(`${SYNC_MAILBOX} フォルダを開けない (${e.message})`);
     return { doc: null, uids: [], latestUid: 0, latestDate: 0, legacy: false }; // フォルダ未作成
   }
   try {
@@ -1537,6 +1548,7 @@ async function fetchRemoteSyncDoc(client) {
     let latestDate = 0;
     // 件数(EXISTS)は同じ接続で追加した直後だと古いままのことがあるため、
     // 手元の件数に頼らずサーバーに全件を検索して確かめる
+    setSyncStage('同期データの一覧を取得');
     const all = (await client.search({ all: true }, { uid: true }).catch(() => [])) || [];
     let latestUid = 0;
     if (all.length) {
@@ -1553,10 +1565,16 @@ async function fetchRemoteSyncDoc(client) {
         found.sort((a, b) => a.date - b.date || a.uid - b.uid);
         latestUid = found[found.length - 1].uid;
         latestDate = found[found.length - 1].date;
+        setSyncStage('同期データをダウンロード');
         const dl = await client.download(String(latestUid), undefined, { uid: true });
         const parsed = await simpleParser(dl.content);
         ({ doc, legacy } = parseSyncDoc(parsed));
+        setSyncStage(doc ? '同期データを読み込んだ' : '同期データを読めない(形式不明)');
+      } else {
+        setSyncStage(`同期データなし(フォルダ内 ${all.length}通は別のメール)`);
       }
+    } else {
+      setSyncStage('同期データなし(フォルダが空)');
     }
     return { doc, uids, latestUid, latestDate, legacy };
   } finally {
@@ -1565,22 +1583,64 @@ async function fetchRemoteSyncDoc(client) {
 }
 
 // サーバー → このPC(全アカウントのサーバーから取り込み、新しいセクションだけ適用)
+const SYNC_PULL_TIMEOUT_MS = Number(process.env.SYNC_PULL_TIMEOUT_MS) || 120 * 1000;
+let pullRemoteSeen = null; // 今回の取り込みで見た同期データのうち最新のもの
+
 async function syncPull() {
   const result = { changed: false, via: [], errors: [] };
+  // 前回の取り込みがまだ終わっていなければ重ねない(詰まったまま積み上がるのを防ぐ)。
+  // ただし、あまりに長く終わらないものは見限って新しく始める
+  if (syncStatus.pullRunning && Date.now() - syncStatus.pullStartedAt < SYNC_PULL_TIMEOUT_MS * 2) {
+    result.errors.push(
+      `前回の取り込みがまだ終わっていません(段階: ${syncStatus.pullStage || '?'}、開始 ${new Date(syncStatus.pullStartedAt).toLocaleTimeString('ja-JP')})`
+    );
+    return result;
+  }
   const accounts = getSyncAccounts();
+  syncStatus.pullRunning = true;
+  syncStatus.pullStartedAt = Date.now();
   syncStatus.lastApplied = null;
-  syncStatus.remote = null; // 今回の取り込みで見た中で最新のものを記録し直す
-  syncStatus.lastPullAt = Date.now();
-  for (const account of accounts) {
-    try {
-      const changed = await withImapAccount(account, (client) =>
-        pullFromClient(client, account)
-      );
-      result.via.push(account.email || account.user);
-      if (changed) result.changed = true;
-    } catch (e) {
-      result.errors.push(`${account.email || account.user}: ${e.message}`);
+  pullRemoteSeen = null;
+  try {
+    for (const account of accounts) {
+      const label = account.email || account.user;
+      setSyncStage(`${label}: 接続`);
+      try {
+        // 途中で止まったまま返ってこない(接続が固まった等)場合は、どこで止まったかを残して打ち切る
+        let timer;
+        const changed = await Promise.race([
+          withImapAccount(account, (client) => pullFromClient(client, account)),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    `${SYNC_PULL_TIMEOUT_MS / 1000}秒以内に終わりませんでした(段階: ${syncStatus.pullStage})`
+                  )
+                ),
+              SYNC_PULL_TIMEOUT_MS
+            );
+          }),
+        ]).finally(() => clearTimeout(timer));
+        result.via.push(label);
+        if (changed) result.changed = true;
+      } catch (e) {
+        result.errors.push(`${label}: ${e.message}`);
+        if (/秒以内に終わりません/.test(e.message)) {
+          // 固まった接続は捨てて、次回は張り直す
+          const entry = imapPool.get(`${account.id}|main`);
+          imapPool.delete(`${account.id}|main`);
+          try {
+            entry?.client.close();
+          } catch {}
+        }
+      }
     }
+  } finally {
+    setSyncStage('完了');
+    syncStatus.pullRunning = false;
+    syncStatus.lastPullAt = Date.now();
+    syncStatus.remote = pullRemoteSeen;
   }
   syncStatus.lastPullVia = result.via;
   syncStatus.lastPullErrors = result.errors;
@@ -1605,6 +1665,7 @@ async function pullFromClient(client, viaAccount) {
     // セクションごとに独立して取り込む。どれか1つが失敗しても
     // (例: アドレス帳の不整合)、既読状態など他の分は届くようにする
     const section = async (name, fn) => {
+      setSyncStage(`${viaAccount.email || viaAccount.user}: ${name}を反映`);
       try {
         await fn();
       } catch (e) {
@@ -1613,8 +1674,8 @@ async function pullFromClient(client, viaAccount) {
       }
     };
     const savedAt = doc.savedAt || latestDate || 0;
-    if (savedAt >= (syncStatus.remote?.savedAt || 0)) {
-      syncStatus.remote = {
+    if (savedAt >= (pullRemoteSeen?.savedAt || 0)) {
+      pullRemoteSeen = {
         savedAt,
         savedBy: doc.savedBy || '',
         savedVersion: doc.savedVersion || (legacy ? '1.14.11以前' : '1.14.12'),
