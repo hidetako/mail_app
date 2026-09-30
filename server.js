@@ -412,7 +412,24 @@ const POP3_FOREGROUND_BATCH = 30; // 画面を待たせてよい件数
 const pop3RefreshInflight = new Map(); // 同じアカウントの受信の相乗り用
 const pop3BackfillRunning = new Set();
 
+// パスワードが拒否された(認証失敗)アカウントは、しばらく受信を試さない。
+// 3分ごとの自動更新で失敗を繰り返すと、サーバーによっては一時ロックされて
+// 正しいパスワードでも入れなくなり、他の端末まで巻き込むため
+const POP3_AUTH_BACKOFF_MS = Number(process.env.POP3_AUTH_BACKOFF_MS) || 15 * 60 * 1000;
+const pop3AuthFailedAt = new Map(); // accountId → 最後に認証失敗した時刻
+const isAuthError = (err) => /auth|password|login|credential|認証/i.test(String(err?.message || ''));
+
 function pop3Refresh(account) {
+  const failedAt = pop3AuthFailedAt.get(account.id) || 0;
+  if (failedAt && Date.now() - failedAt < POP3_AUTH_BACKOFF_MS) {
+    const min = Math.ceil((POP3_AUTH_BACKOFF_MS - (Date.now() - failedAt)) / 60000);
+    return Promise.reject(
+      new Error(
+        `パスワードがサーバーに拒否されたため、${min}分ほど受信を休止しています` +
+          '(サーバー側でパスワードを変えていないか確認し、アカウント設定で入れ直してください)'
+      )
+    );
+  }
   // すでに同じアカウントの受信が動いていれば、それに相乗りする
   // (3分ごとの自動更新が積み重なって順番待ちが伸びるのを防ぐ)
   const running = pop3RefreshInflight.get(account.id);
@@ -420,8 +437,20 @@ function pop3Refresh(account) {
   const { dir } = pop3Paths(account.id);
   fs.mkdirSync(dir, { recursive: true });
   const p = withPop3Index(account.id, async (index) => {
-    const { remaining } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
-    if (remaining > 0) schedulePop3Backfill(account);
+    try {
+      const { remaining } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
+      pop3AuthFailedAt.delete(account.id);
+      if (remaining > 0) schedulePop3Backfill(account);
+    } catch (err) {
+      if (isAuthError(err)) {
+        pop3AuthFailedAt.set(account.id, Date.now());
+        console.log(
+          `POP3のパスワードが拒否されました: ${account.email} (${err.message})。` +
+            `${POP3_AUTH_BACKOFF_MS / 60000}分は受信を休止します`
+        );
+      }
+      throw err;
+    }
     return index;
   }).finally(() => pop3RefreshInflight.delete(account.id));
   pop3RefreshInflight.set(account.id, p);
@@ -2193,11 +2222,17 @@ app.post('/api/accounts', async (req, res) => {
         await client.logout().catch(() => {});
       }
     } catch (err) {
+      const hint = isAuthError(err)
+        ? '\nサーバーがユーザー名かパスワードを拒否しました。このアプリは保存済みのパスワードを書き換えません。' +
+          'サーバー側(プロバイダの管理画面・ウェブメール)で同じパスワードでログインできるか確認してください。' +
+          '失敗が続いたあとは一時的にロックされることがあるので、その場合はしばらく待ってから再度お試しください'
+        : '';
       return res
         .status(400)
-        .json({ error: `受信サーバーに接続できませんでした: ${err.message}` });
+        .json({ error: `受信サーバーに接続できませんでした: ${err.message}${hint}` });
     }
   }
+  pop3AuthFailedAt.delete(account.id); // 接続できたので休止を解除
   const sigChanged = existing
     ? signature !== undefined && String(signature) !== (existing.signature || '')
     : Boolean(signature);

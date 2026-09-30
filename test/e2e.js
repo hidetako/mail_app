@@ -206,6 +206,9 @@ function startSmtp(received) {
 }
 
 // 最小限の POP3 モックサーバー (GMOサーバー等のPOP3運用を模擬)
+// サーバー側でパスワードが拒否される状況(変更・一時ロック)を再現するためのスイッチ
+const pop3Auth = { reject: false, attempts: 0 };
+
 function startPop3(messages) {
   const server = net.createServer((socket) => {
     let user = '';
@@ -230,8 +233,11 @@ function startPop3(messages) {
           socket.write('+OK\r\n');
           break;
         case 'PASS':
+          pop3Auth.attempts++;
           socket.write(
-            user === POP_USER && args[0] === POP_PASS ? '+OK\r\n' : '-ERR auth failed\r\n'
+            !pop3Auth.reject && user === POP_USER && args[0] === POP_PASS
+              ? '+OK\r\n'
+              : '-ERR [AUTH] Authentication failed.\r\n'
           );
           break;
         case 'STAT':
@@ -381,6 +387,7 @@ async function imapCheck(fn) {
     HOME: homeDir,
     NO_BROWSER: '1',
     OUTBOX_INTERVAL_MS: '500',
+    POP3_AUTH_BACKOFF_MS: '3000', // 認証失敗後の休止(本番15分)を短くして確かめる
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
@@ -5438,6 +5445,49 @@ async function imapCheck(fn) {
     assert(
       msgI78?.seen === true && (rI78.status?.lastApplied?.pop3 || 0) >= 1,
       `時刻なしの古い既読も、触っていないPCへ引き継がれる (実際: seen=${msgI78?.seen}, 反映=${rI78.status?.lastApplied?.pop3}件)`
+    );
+
+    console.log('== 79. POP3のパスワードが拒否されたら受信を休止し、案内を出す ==');
+    const popAccA79 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === POP_USER);
+    pop3Auth.reject = true;
+    pop3Auth.attempts = 0;
+    const list79a = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    assert(
+      (list79a.messages || []).length > 0 && pop3Auth.attempts === 1,
+      `拒否されても取り込み済みのメールは表示できる (試行 ${pop3Auth.attempts} 回)`
+    );
+    await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    assert(
+      pop3Auth.attempts === 1,
+      `休止中はサーバーに再試行しない(失敗の繰り返しでロックされないように) (試行 ${pop3Auth.attempts} 回)`
+    );
+    const save79 = await fetch(`http://localhost:${APP_PORT}/api/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: popAccA79.id,
+        name: popAccA79.name,
+        email: POP_USER,
+        user: POP_USER,
+        pass: POP_PASS,
+        type: 'pop3',
+        imap: { host: '127.0.0.1', port: POP3_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    }).then((r) => r.json());
+    assert(
+      /Authentication failed/.test(save79.error || '') && /書き換えません/.test(save79.error || ''),
+      `保存時の拒否には「アプリはパスワードを書き換えない・サーバー側を確認」の案内が付く (実際: ${(save79.error || '').slice(0, 60)})`
+    );
+    await new Promise((r) => setTimeout(r, 3500));
+    await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    assert(pop3Auth.attempts === 3, `休止が明けたら再試行する (試行 ${pop3Auth.attempts} 回)`);
+    pop3Auth.reject = false; // サーバー側が復旧
+    await new Promise((r) => setTimeout(r, 3500));
+    const list79b = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    assert(
+      (list79b.messages || []).length > 0 && pop3Auth.attempts === 4,
+      `復旧後は通常どおり受信できる (試行 ${pop3Auth.attempts} 回)`
     );
 
     // バージョン表示(更新の反映確認用)
