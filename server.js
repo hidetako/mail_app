@@ -438,9 +438,11 @@ function pop3Refresh(account) {
   fs.mkdirSync(dir, { recursive: true });
   const p = withPop3Index(account.id, async (index) => {
     try {
-      const { remaining } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
+      const { remaining, deduped } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
       pop3AuthFailedAt.delete(account.id);
       if (remaining > 0) schedulePop3Backfill(account);
+      // 付け替えた識別子で既読状態を他のPCにも届ける(index 保存後に送る)
+      if (deduped > 0) setTimeout(() => markSync('pop3'), 500);
     } catch (err) {
       if (isAuthError(err)) {
         pop3AuthFailedAt.set(account.id, Date.now());
@@ -479,6 +481,70 @@ function schedulePop3Backfill(account) {
     .finally(() => pop3BackfillRunning.delete(account.id));
 }
 
+// 同じメールかどうかの合鍵。Message-ID があればそれ、無ければ差出人・件名・日時
+function pop3DupKey(m) {
+  if (m.messageId) return `id:${String(m.messageId).trim().toLowerCase()}`;
+  if (!m.from && !m.subject) return '';
+  return `hdr:${m.from || ''}|${m.subject || ''}|${m.date || ''}`;
+}
+
+// .eml の先頭から Message-ID だけを取り出す(全文を解析しない)
+function readMessageIdFromEml(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const head = buf.slice(0, n).toString('latin1').split(/\r?\n\r?\n/)[0];
+    const m = head.replace(/\r?\n[ \t]+/g, ' ').match(/^Message-ID:\s*(<[^>]+>|\S+)/im);
+    return m ? m[1].trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+// 同じメールが2件以上あれば1件に統合する(既読・★・↩は合わせる)。
+// サーバー側でメールボックスが作り直されると全メールの識別子(UIDL)が変わり、
+// 「見たことのない識別子=新着」として全件をもう一度取り込んでしまう。
+// その後始末として、サーバーに今ある識別子の方を残し、古い方の既読状態を引き継ぐ
+function dedupePop3Index(index, dir, serverUidls) {
+  let removed = 0;
+  const groups = new Map();
+  for (const [id, m] of Object.entries(index)) {
+    if (!m.uidl) continue; // ローカルの送信控えなどは対象外
+    if (m.messageId === undefined) m.messageId = readMessageIdFromEml(path.join(dir, id + '.eml'));
+    const key = pop3DupKey(m);
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(id);
+  }
+  for (const ids of groups.values()) {
+    if (ids.length < 2) continue;
+    // 残す1件: サーバーに今ある識別子のもの > 既読など情報があるもの > 先に取り込んだもの
+    const score = (id) => {
+      const m = index[id];
+      return (serverUidls?.has(m.uidl) ? 4 : 0) + (m.seen || m.flagged || m.needsReply ? 2 : 0);
+    };
+    ids.sort((a, b) => score(b) - score(a));
+    const keep = index[ids[0]];
+    for (const id of ids.slice(1)) {
+      const m = index[id];
+      keep.seen = Boolean(keep.seen || m.seen);
+      keep.flagged = Boolean(keep.flagged || m.flagged);
+      keep.needsReply = Boolean(keep.needsReply || m.needsReply);
+      keep.flagTs = Math.max(keep.flagTs || 0, m.flagTs || 0);
+      if (!serverUidls?.has(keep.uidl) && serverUidls?.has(m.uidl)) keep.uidl = m.uidl;
+      delete index[id];
+      try {
+        fs.rmSync(path.join(dir, id + '.eml'), { force: true });
+      } catch {}
+      removed++;
+    }
+    if (keep.seen || keep.flagged || keep.needsReply) keep.flagTs = keep.flagTs || Date.now();
+  }
+  return removed;
+}
+
 async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
   // 他のPCから同期済みの既読・★・↩(まだ取り込んでいなかったメール分)
   const pendingPath = path.join(dir, 'pending-flags.json');
@@ -489,26 +555,52 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
   let pendingDirty = false;
   let imported = 0;
   let remaining = 0;
+  let deduped = 0;
   await withPop3(account, async (client) => {
     const list = await client.uidl();
+    const serverUidls = new Set(list.map((e) => e.uid));
+    // 以前の二重取り込みを片付ける(識別子の付け替え後の1回目に効く)
+    deduped = dedupePop3Index(index, dir, serverUidls);
+    // 取り込み済みかどうかは「識別子を知っているか」で見る(キー名に頼らない)
+    const known = new Set(Object.values(index).map((m) => m.uidl).filter(Boolean));
+    const byDup = new Map();
+    for (const [id, m] of Object.entries(index)) {
+      const k = pop3DupKey(m);
+      if (k) byDup.set(k, id);
+    }
     // 新しい順に limit 件まで取り込む。積み残しは裏取り込み・次回の受信で順に
-    const missing = list.filter((e) => !index[md5(e.uid)]);
+    const missing = list.filter((e) => !known.has(e.uid));
     const fresh = missing.slice(-limit).reverse(); // 新しいメールから先に
     remaining = missing.length - fresh.length;
     for (const e of fresh) {
       const raw = await client.retr(e.num);
       const parsed = await simpleParser(raw);
+      const meta = {
+        messageId: parsed.messageId || '',
+        subject: parsed.subject || '(件名なし)',
+        from: parsed.from?.text || '',
+        to: parsed.to?.text || '',
+        date: (parsed.date || new Date()).toISOString(),
+      };
+      // 同じメールを既に持っている(識別子だけ変わった)なら、識別子を付け替えて終わり
+      const dupId = byDup.get(pop3DupKey(meta));
+      if (dupId && index[dupId]) {
+        index[dupId].uidl = e.uid;
+        if (!index[dupId].messageId) index[dupId].messageId = meta.messageId;
+        known.add(e.uid);
+        deduped++;
+        continue;
+      }
       const id = md5(e.uid);
       fs.writeFileSync(path.join(dir, id + '.eml'), raw);
       index[id] = {
         uidl: e.uid,
         seen: false,
-        subject: parsed.subject || '(件名なし)',
-        from: parsed.from?.text || '',
-        to: parsed.to?.text || '',
-        date: (parsed.date || new Date()).toISOString(),
+        ...meta,
         hasAttachment: (parsed.attachments || []).length > 0,
       };
+      byDup.set(pop3DupKey(meta), id);
+      known.add(e.uid);
       const p = pending[e.uid];
       if (p) {
         index[id].seen = Boolean(p.seen);
@@ -522,6 +614,9 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
     }
   });
   if (pendingDirty) fs.writeFileSync(pendingPath, JSON.stringify(pending));
+  if (deduped > 0) {
+    console.log(`POP3: 同じメールの二重取り込みを ${deduped} 件片付けました (${account.email})`);
+  }
   // 旧バージョンで取り込んだ分の添付有無を補完
   for (const [id, m] of Object.entries(index)) {
     if (m.hasAttachment !== undefined) continue;
@@ -532,7 +627,7 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
       m.hasAttachment = false;
     }
   }
-  return { imported, remaining };
+  return { imported, remaining, deduped };
 }
 
 function addressToText(addr) {

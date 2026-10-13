@@ -5490,6 +5490,47 @@ async function imapCheck(fn) {
       `復旧後は通常どおり受信できる (試行 ${pop3Auth.attempts} 回)`
     );
 
+    console.log('== 80. サーバー側で識別子(UIDL)が変わっても二重受信にならない ==');
+    const list80 = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    const total80 = list80.total;
+    const seenMsg80 = (list80.messages || []).find((m) => m.subject === 'Pop3 seen sync');
+    await httpJson(APP_PORT, `/api/messages/${seenMsg80.uid}/flags?account=${popAccA79.id}&mailbox=INBOX`, {
+      method: 'POST',
+      body: JSON.stringify({ seen: true, flagged: true }),
+    });
+    // サーバーのメールボックスが作り直され、全メールの UIDL が変わった状況
+    for (const m of pop3Messages) m.uid = m.uid + '-rebuilt';
+    const list80b = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    const seenMsg80b = (list80b.messages || []).filter((m) => m.subject === 'Pop3 seen sync');
+    assert(
+      list80b.total === total80 && seenMsg80b.length === 1,
+      `識別子が変わっても同じメールを二重に取り込まない (件数 ${total80}→${list80b.total}、同件名 ${seenMsg80b.length}件)`
+    );
+    assert(
+      seenMsg80b[0]?.seen === true && seenMsg80b[0]?.flagged === true,
+      '既読・★は識別子の付け替え後も引き継がれる'
+    );
+    // 以前の版で二重に取り込んでしまった分(同じメールが既読と未読で2件)も1件に統合される
+    await new Promise((r) => setTimeout(r, 3000)); // 裏の積み残し取り込み(識別子の付け替え)が終わるのを待つ
+    const idxPath80 = path.join(dataDir, 'pop3', popAccA79.id, 'index.json');
+    const idx80 = JSON.parse(fs.readFileSync(idxPath80, 'utf8'));
+    const dupSrcId = Object.keys(idx80).find((id) => idx80[id].subject === 'Pop3 seen sync');
+    const dupId = 'duplicate-entry-0001';
+    idx80[dupId] = { ...idx80[dupId === dupSrcId ? '' : dupSrcId], uidl: 'old-uidl-gone', seen: false, flagged: false, flagTs: 0 };
+    delete idx80[dupId].messageId; // 旧版の項目には Message-ID が記録されていない
+    fs.copyFileSync(path.join(dataDir, 'pop3', popAccA79.id, dupSrcId + '.eml'), path.join(dataDir, 'pop3', popAccA79.id, dupId + '.eml'));
+    fs.writeFileSync(idxPath80, JSON.stringify(idx80));
+    const list80c = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    const seenMsg80c = (list80c.messages || []).filter((m) => m.subject === 'Pop3 seen sync');
+    assert(
+      list80c.total === total80 && seenMsg80c.length === 1 && seenMsg80c[0].seen === true,
+      `既にある二重取り込みも1件に統合され、既読が残る (件数 ${list80c.total}、同件名 ${seenMsg80c.length}件、seen=${seenMsg80c[0]?.seen})`
+    );
+    assert(
+      !fs.existsSync(path.join(dataDir, 'pop3', popAccA79.id, dupId + '.eml')),
+      '統合で消した方のメール本体ファイルも片付く'
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
