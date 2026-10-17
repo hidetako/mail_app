@@ -1969,9 +1969,10 @@ async function loadMessages(append = false) {
       .filter(Boolean)
       .join(' / ');
     $('#page-info').textContent =
-      state.loadedCount < state.total
+      (state.loadedCount < state.total
         ? `${state.loadedCount} / ${state.total} 件(スクロールで続きを読み込み)`
-        : `全 ${state.total} 件`;
+        : `全 ${state.total} 件`) +
+      (data.refreshing ? ' — 受信を裏で続けています(しばらくして「受信」を押すと反映)' : '');
     const viewLabel = scopeAll
       ? '全アカウントから検索'
       : state.special

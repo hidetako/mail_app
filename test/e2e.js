@@ -207,7 +207,7 @@ function startSmtp(received) {
 
 // 最小限の POP3 モックサーバー (GMOサーバー等のPOP3運用を模擬)
 // サーバー側でパスワードが拒否される状況(変更・一時ロック)を再現するためのスイッチ
-const pop3Auth = { reject: false, attempts: 0 };
+const pop3Auth = { reject: false, attempts: 0, retr: 0, top: 0 };
 
 function startPop3(messages) {
   const server = net.createServer((socket) => {
@@ -255,7 +255,17 @@ function startPop3(messages) {
           const n = Number(args[0]);
           const m = messages[n - 1];
           if (!m || deleted.has(n)) return socket.write('-ERR no such message\r\n');
+          pop3Auth.retr++;
           socket.write('+OK\r\n' + m.raw + '\r\n.\r\n');
+          break;
+        }
+        case 'TOP': {
+          const n = Number(args[0]);
+          const m = messages[n - 1];
+          if (!m || deleted.has(n)) return socket.write('-ERR no such message\r\n');
+          pop3Auth.top++;
+          const head = m.raw.split('\r\n\r\n')[0];
+          socket.write('+OK\r\n' + head + '\r\n\r\n.\r\n');
           break;
         }
         case 'DELE':
@@ -5500,7 +5510,14 @@ async function imapCheck(fn) {
     });
     // サーバーのメールボックスが作り直され、全メールの UIDL が変わった状況
     for (const m of pop3Messages) m.uid = m.uid + '-rebuilt';
+    pop3Auth.retr = 0;
+    pop3Auth.top = 0;
     const list80b = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    await new Promise((r) => setTimeout(r, 3000)); // 裏の積み残し分も含めて付け替えが終わるのを待つ
+    assert(
+      pop3Auth.retr === 0 && pop3Auth.top >= total80,
+      `識別子の付け替えはヘッダーだけで済ませ、本文を取り直さない (RETR ${pop3Auth.retr} 回 / TOP ${pop3Auth.top} 回)`
+    );
     const seenMsg80b = (list80b.messages || []).filter((m) => m.subject === 'Pop3 seen sync');
     assert(
       list80b.total === total80 && seenMsg80b.length === 1,
@@ -5511,7 +5528,6 @@ async function imapCheck(fn) {
       '既読・★は識別子の付け替え後も引き継がれる'
     );
     // 以前の版で二重に取り込んでしまった分(同じメールが既読と未読で2件)も1件に統合される
-    await new Promise((r) => setTimeout(r, 3000)); // 裏の積み残し取り込み(識別子の付け替え)が終わるのを待つ
     const idxPath80 = path.join(dataDir, 'pop3', popAccA79.id, 'index.json');
     const idx80 = JSON.parse(fs.readFileSync(idxPath80, 'utf8'));
     const dupSrcId = Object.keys(idx80).find((id) => idx80[id].subject === 'Pop3 seen sync');

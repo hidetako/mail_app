@@ -421,6 +421,24 @@ const POP3_AUTH_BACKOFF_MS = Number(process.env.POP3_AUTH_BACKOFF_MS) || 15 * 60
 const pop3AuthFailedAt = new Map(); // accountId → 最後に認証失敗した時刻
 const isAuthError = (err) => /auth|password|login|credential|認証/i.test(String(err?.message || ''));
 
+// 受信が長引くとき(作り直し後の取り直し・大きな添付など)は、画面を待たせずに
+// 取り込み済みの一覧を返し、受信は裏で続ける。次の「受信」や自動更新で反映される
+const POP3_LIST_WAIT_MS = Number(process.env.POP3_LIST_WAIT_MS) || 20 * 1000;
+function pop3RefreshOrCache(account) {
+  let timer;
+  const refresh = pop3Refresh(account);
+  refresh.catch(() => {});
+  return Promise.race([
+    refresh.then((index) => ({ index, refreshing: false })),
+    new Promise((resolve) => {
+      timer = setTimeout(
+        () => resolve({ index: loadPop3Index(account.id), refreshing: true }),
+        POP3_LIST_WAIT_MS
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function pop3Refresh(account) {
   const failedAt = pop3AuthFailedAt.get(account.id) || 0;
   if (failedAt && Date.now() - failedAt < POP3_AUTH_BACKOFF_MS) {
@@ -574,16 +592,36 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
     const missing = list.filter((e) => !known.has(e.uid));
     const fresh = missing.slice(-limit).reverse(); // 新しいメールから先に
     remaining = missing.length - fresh.length;
+    const metaOf = (parsed) => ({
+      messageId: parsed.messageId || '',
+      subject: parsed.subject || '(件名なし)',
+      from: parsed.from?.text || '',
+      to: parsed.to?.text || '',
+      date: (parsed.date || new Date()).toISOString(),
+    });
+    let topSupported = byDup.size > 0; // 手元に何も無ければヘッダーだけ見ても意味がない
     for (const e of fresh) {
+      // まずヘッダーだけ取り、既に持っているメール(識別子が変わっただけ)なら本文を落とさない。
+      // サーバー側でメールボックスが作り直されたとき、全件を取り直して何分も待たせないため
+      if (topSupported) {
+        try {
+          const head = await client.top(e.num, 0);
+          const meta = metaOf(await simpleParser(head));
+          const dupId = byDup.get(pop3DupKey(meta));
+          if (dupId && index[dupId]) {
+            index[dupId].uidl = e.uid;
+            if (!index[dupId].messageId) index[dupId].messageId = meta.messageId;
+            known.add(e.uid);
+            deduped++;
+            continue;
+          }
+        } catch {
+          topSupported = false; // TOP に対応していないサーバー。本文ごと取る
+        }
+      }
       const raw = await client.retr(e.num);
       const parsed = await simpleParser(raw);
-      const meta = {
-        messageId: parsed.messageId || '',
-        subject: parsed.subject || '(件名なし)',
-        from: parsed.from?.text || '',
-        to: parsed.to?.text || '',
-        date: (parsed.date || new Date()).toISOString(),
-      };
+      const meta = metaOf(parsed);
       // 同じメールを既に持っている(識別子だけ変わった)なら、識別子を付け替えて終わり
       const dupId = byDup.get(pop3DupKey(meta));
       if (dupId && index[dupId]) {
@@ -2871,9 +2909,10 @@ app.get('/api/messages', async (req, res, next) => {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
       let index;
+      let refreshing = false;
       if (mailbox === 'INBOX') {
         try {
-          index = await pop3Refresh(account);
+          ({ index, refreshing } = await pop3RefreshOrCache(account));
         } catch (err) {
           // サーバーに到達できなければ取り込み済みのメールで対応(2段構え)
           index = loadPop3Index(account.id);
@@ -2896,7 +2935,7 @@ app.get('/api/messages', async (req, res, next) => {
         needsReply: Boolean(m.needsReply),
         hasAttachment: Boolean(m.hasAttachment),
       }));
-      return res.json({ total, page, pageSize, messages });
+      return res.json({ total, page, pageSize, messages, refreshing });
     }
     const result = await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
@@ -3535,16 +3574,20 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
 // 統合受信トレイ: 全アカウントの受信トレイをまとめて新しい順に表示。
 // total は「そのアカウントに実際にある件数」を返し、limit まで取得する
 // (スクロールで続きを読むとき、limit を増やして呼び直す)
+const IMAP_LIST_WAIT_MS = Number(process.env.IMAP_LIST_WAIT_MS) || 45 * 1000;
+
 async function listInboxMessages(account, limit = 50, q = '', listFilter = null) {
   if (isPop3(account)) {
     let index;
+    let refreshing = false;
     try {
-      index = await pop3Refresh(account);
+      ({ index, refreshing } = await pop3RefreshOrCache(account));
     } catch {
       index = loadPop3Index(account.id);
     }
     const entries = filterPop3Entries(account, index, q, listFilter);
     return {
+      refreshing,
       total: entries.length,
       messages: entries.slice(0, limit).map((m) => ({
         uid: m.uid,
@@ -3559,6 +3602,20 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
       })),
     };
   }
+  // 1つのアカウントが固まっても統合受信トレイ全体を止めない(時間切れは失敗扱いにして他を返す)
+  let timer;
+  return Promise.race([
+    listInboxMessagesImap(account, limit, q, listFilter),
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${IMAP_LIST_WAIT_MS / 1000}秒以内に応答がありません`)),
+        IMAP_LIST_WAIT_MS
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function listInboxMessagesImap(account, limit, q, listFilter) {
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
@@ -3623,6 +3680,7 @@ app.get('/api/unified', async (req, res, next) => {
       page,
       pageSize,
       messages: all.slice((page - 1) * pageSize, page * pageSize),
+      refreshing: results.some((r) => r.refreshing),
     });
   } catch (err) {
     next(err);
