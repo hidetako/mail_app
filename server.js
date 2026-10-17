@@ -265,7 +265,9 @@ function getAccount(accountId) {
 // 切断されたら次のリクエストで自動的に張り直す
 // accountId+レーン → { client, pass }。
 // 添付ファイルのような大きな転送で画面の操作が待たされないよう、
-// 一覧・本文用('main')とダウンロード用('download')で接続を分ける
+// 一覧・本文用('main')・ダウンロード用('download')・設定同期用('sync')で接続を分ける。
+// 設定同期が一覧と同じ接続を使うと、一覧の読み込み中はフォルダのロック待ちで同期が止まり、
+// 逆に同期の打ち切り(接続の張り直し)が一覧の読み込みを道連れにしてしまう
 const imapPool = new Map();
 
 async function pooledImapClient(account, lane = 'main') {
@@ -1733,7 +1735,7 @@ async function syncPull() {
         // 途中で止まったまま返ってこない(接続が固まった等)場合は、どこで止まったかを残して打ち切る
         let timer;
         const changed = await Promise.race([
-          withImapAccount(account, (client) => pullFromClient(client, account)),
+          withImapAccount(account, (client) => pullFromClient(client, account), 'sync'),
           new Promise((_, reject) => {
             timer = setTimeout(
               () =>
@@ -1752,8 +1754,8 @@ async function syncPull() {
         result.errors.push(`${label}: ${e.message}`);
         if (/秒以内に終わりません/.test(e.message)) {
           // 固まった接続は捨てて、次回は張り直す
-          const entry = imapPool.get(`${account.id}|main`);
-          imapPool.delete(`${account.id}|main`);
+          const entry = imapPool.get(`${account.id}|sync`);
+          imapPool.delete(`${account.id}|sync`);
           try {
             entry?.client.close();
           } catch {}
@@ -1980,7 +1982,7 @@ async function syncPushOnce() {
   syncStatus.lastPushSkipped = false;
   for (const account of getSyncAccounts()) {
     try {
-      await withImapAccount(account, (client) => pushToClient(client, account));
+      await withImapAccount(account, (client) => pushToClient(client, account), 'sync');
       pushed = true;
     } catch (e) {
       errors.push(`${account.email || account.user}: ${e.message}`);
