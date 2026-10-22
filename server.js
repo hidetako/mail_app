@@ -639,6 +639,7 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
         ...meta,
         hasAttachment: (parsed.attachments || []).length > 0,
       };
+      pop3TextCacheSet(account.id, id, pop3SearchTextFromParsed(parsed)); // 本文検索用
       byDup.set(pop3DupKey(meta), id);
       known.add(e.uid);
       const p = pending[e.uid];
@@ -654,6 +655,7 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
     }
   });
   if (pendingDirty) fs.writeFileSync(pendingPath, JSON.stringify(pending));
+  pop3TextCacheFlush(account.id);
   if (deduped > 0) {
     console.log(`POP3: 同じメールの二重取り込みを ${deduped} 件片付けました (${account.email})`);
   }
@@ -2730,15 +2732,23 @@ async function searchImapUids(client, q, listFilter) {
   if (listFilter?.unseen) base.seen = false;
   if (listFilter?.flagged) base.flagged = true;
   if (listFilter?.needsReply) base.keyword = 'NeedsReply';
-  if (!q) return client.search({ ...base }, { uid: true });
-  const found = new Set();
-  for (const key of ['subject', 'from', 'body']) {
-    try {
-      const uids = await client.search({ ...base, [key]: q }, { uid: true });
-      for (const u of uids || []) found.add(u);
-    } catch {}
+  const terms = searchTerms(q);
+  if (!terms.length) return client.search({ ...base }, { uid: true });
+  // 語ごとに件名・差出人・本文のどれかで見つかったものを集め、全部の語に当たったものだけ残す
+  // (「佐久医療センター　救急搬送」のように空白を挟んだ検索でも見つかるように)
+  let result = null;
+  for (const term of terms) {
+    const found = new Set();
+    for (const key of ['subject', 'from', 'body']) {
+      try {
+        const uids = await client.search({ ...base, [key]: term }, { uid: true });
+        for (const u of uids || []) found.add(u);
+      } catch {}
+    }
+    result = result === null ? found : new Set([...result].filter((u) => found.has(u)));
+    if (!result.size) break;
   }
-  return [...found];
+  return [...(result || [])];
 }
 
 // 添付ファイル名で検索(bodyStructureからファイル名を集めて照合)
@@ -2866,34 +2876,124 @@ function pop3Folder(entry) {
 }
 
 // POP3のローカル取り込み分を検索・フィルタ
-function filterPop3Entries(account, index, q, listFilter, folder = 'INBOX') {
+// ---- 検索の文字合わせ ----
+// 全角/半角・大文字/小文字・空白の有無の違いで取りこぼさないよう、
+// 比べる前に両方を同じ形(NFKC・小文字・空白なし)にそろえる。
+// 検索語は空白で区切って「すべて含む」で探す(他のメーラーと同じ感覚で見つかるように)
+function normalizeForSearch(s) {
+  return String(s || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/g, '');
+}
+
+function searchTerms(q) {
+  return String(q || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function matchesAllTerms(text, terms) {
+  const hay = normalizeForSearch(text);
+  return terms.every((t) => hay.includes(t));
+}
+
+function htmlToPlainText(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"');
+}
+
+// POP3 の本文検索用テキスト(本文を復号したもの+添付ファイル名)。
+// 以前は .eml をそのまま走査していたため、base64 等で符号化された日本語本文は
+// 一切ヒットしなかった。復号したテキストをアカウントごとに保存して使い回す
+const POP3_SEARCH_TEXT_MAX = 64 * 1024;
+const pop3TextCaches = new Map(); // accountId → { map: Map(id → text), dirty }
+
+function pop3SearchTextFromParsed(parsed) {
+  const names = (parsed.attachments || []).map((a) => a.filename || '').join(' ');
+  const body = parsed.text || htmlToPlainText(parsed.html);
+  return `${names}\n${body}`.slice(0, POP3_SEARCH_TEXT_MAX);
+}
+
+function pop3TextCache(accountId) {
+  let c = pop3TextCaches.get(accountId);
+  if (c) return c;
+  c = { map: new Map(), dirty: false };
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(pop3Paths(accountId).dir, 'search-text.json'), 'utf8')
+    );
+    for (const [k, v] of Object.entries(raw)) c.map.set(k, v);
+  } catch {}
+  pop3TextCaches.set(accountId, c);
+  return c;
+}
+
+function pop3TextCacheFlush(accountId) {
+  const c = pop3TextCaches.get(accountId);
+  if (!c?.dirty) return;
+  c.dirty = false;
+  try {
+    const { dir } = pop3Paths(accountId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'search-text.json'),
+      JSON.stringify(Object.fromEntries(c.map))
+    );
+  } catch {}
+}
+
+function pop3TextCacheSet(accountId, id, text) {
+  const c = pop3TextCache(accountId);
+  c.map.set(id, text);
+  c.dirty = true;
+}
+
+async function pop3SearchText(account, id) {
+  const c = pop3TextCache(account.id);
+  if (c.map.has(id)) return c.map.get(id);
+  let text = '';
+  try {
+    const parsed = await simpleParser(
+      fs.readFileSync(path.join(pop3Paths(account.id).dir, id + '.eml'))
+    );
+    text = pop3SearchTextFromParsed(parsed);
+  } catch {}
+  pop3TextCacheSet(account.id, id, text);
+  return text;
+}
+
+async function filterPop3Entries(account, index, q, listFilter, folder = 'INBOX') {
   let entries = Object.entries(index)
     .map(([id, m]) => ({ uid: id, ...m }))
     .filter((m) => pop3Folder(m) === folder);
   if (listFilter?.unseen) entries = entries.filter((m) => !m.seen);
   if (listFilter?.flagged) entries = entries.filter((m) => Boolean(m.flagged));
   if (listFilter?.needsReply) entries = entries.filter((m) => Boolean(m.needsReply));
-  if (q) {
-    const lower = q.toLowerCase();
-    const { dir } = pop3Paths(account.id);
-    entries = entries.filter((m) => {
-      if (
-        (m.subject || '').toLowerCase().includes(lower) ||
-        (m.from || '').toLowerCase().includes(lower) ||
-        (m.to || '').toLowerCase().includes(lower)
-      ) {
-        return true;
+  const terms = searchTerms(q);
+  if (terms.length) {
+    const out = [];
+    for (const m of entries) {
+      // 件名・差出人・宛先で見つかればそれで決まり。無ければ本文(復号済み)と添付名
+      if (matchesAllTerms(`${m.subject || ''}\n${m.from || ''}\n${m.to || ''}`, terms)) {
+        out.push(m);
+        continue;
       }
-      try {
-        // 本文検索(取り込み済みのファイルを走査)
-        return fs
-          .readFileSync(path.join(dir, m.uid + '.eml'), 'utf8')
-          .toLowerCase()
-          .includes(lower);
-      } catch {
-        return false;
+      const text = await pop3SearchText(account, m.uid);
+      if (matchesAllTerms(`${m.subject || ''}\n${m.from || ''}\n${m.to || ''}\n${text}`, terms)) {
+        out.push(m);
       }
-    });
+    }
+    pop3TextCacheFlush(account.id);
+    entries = out;
   }
   return entries.sort((a, b) => new Date(b.date) - new Date(a.date));
 }
@@ -2922,7 +3022,7 @@ app.get('/api/messages', async (req, res, next) => {
       } else {
         index = loadPop3Index(account.id); // 送信済み・ゴミ箱はローカルのみ
       }
-      const entries = filterPop3Entries(account, index, q, listFilter, mailbox);
+      const entries = await filterPop3Entries(account, index, q, listFilter, mailbox);
       const total = entries.length;
       const messages = entries.slice((page - 1) * pageSize, page * pageSize).map((m) => ({
         uid: m.uid,
@@ -3585,7 +3685,7 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
     } catch {
       index = loadPop3Index(account.id);
     }
-    const entries = filterPop3Entries(account, index, q, listFilter);
+    const entries = await filterPop3Entries(account, index, q, listFilter);
     return {
       refreshing,
       total: entries.length,
@@ -4078,7 +4178,7 @@ async function smartMessagesFor(account, kind) {
   if (isPop3(account)) {
     const index = loadPop3Index(account.id);
     const folder = kind === 'sent' ? 'Sent' : 'INBOX';
-    return filterPop3Entries(account, index, '', false, folder)
+    return (await filterPop3Entries(account, index, '', false, folder))
       .filter((m) => {
         if (kind === 'needsReply') return m.needsReply;
         if (kind === 'flagged') return m.flagged;
@@ -4207,7 +4307,7 @@ async function searchAccountAll(account, q, listFilter) {
     const index = loadPop3Index(account.id);
     const out = [];
     for (const folder of ['INBOX', 'Sent', 'Trash']) {
-      for (const m of filterPop3Entries(account, index, q, listFilter, folder)) {
+      for (const m of await filterPop3Entries(account, index, q, listFilter, folder)) {
         out.push({
           uid: m.uid,
           subject: m.subject,

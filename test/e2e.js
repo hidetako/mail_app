@@ -325,6 +325,11 @@ function startClaudeMock(captured) {
   );
 }
 
+let state81AccIdCache = null;
+function state81AccId() {
+  return state81AccIdCache;
+}
+
 function startApp(env) {
   const proc = spawn('node', [path.join(ROOT, 'server.js')], {
     env: { ...process.env, ...env },
@@ -5546,6 +5551,55 @@ async function imapCheck(fn) {
       !fs.existsSync(path.join(dataDir, 'pop3', popAccA79.id, dupId + '.eml')),
       '統合で消した方のメール本体ファイルも片付く'
     );
+
+    console.log('== 81. 検索: 空白・全角半角の違いや符号化された日本語本文でも見つかる ==');
+    state81AccIdCache = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER)?.id;
+    const b64 = (t) => Buffer.from(t, 'utf8').toString('base64');
+    pop3Messages.push({
+      uid: 'search-jp-01',
+      raw:
+        'From: =?UTF-8?B?' + b64('救急隊') + '?= <er@example-hosp.jp>\r\nTo: popuser@example.com\r\n' +
+        'Subject: =?UTF-8?B?' + b64('佐久医療センター 救急搬送のお願い') + '?=\r\n' +
+        'Date: Wed, 21 Oct 2026 09:00:00 +0900\r\nMessage-ID: <search-jp-01@example>\r\n' +
+        'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n' +
+        b64('本文には受け入れ要請という語があります。'),
+    });
+    await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`); // 取り込み
+    const search = (q) =>
+      httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX&q=${encodeURIComponent(q)}`);
+    const r81a = await search('佐久医療センター\u3000救急搬送'); // 全角空白
+    assert(
+      (r81a.messages || []).some((m) => m.subject.includes('救急搬送')),
+      `件名の空白が全角/半角で違っても見つかる (実際 ${r81a.total} 件)`
+    );
+    const r81b = await search('救急搬送 佐久');
+    assert(
+      (r81b.messages || []).some((m) => m.subject.includes('救急搬送')),
+      `語の順番が違っても(すべての語を含む)見つかる (実際 ${r81b.total} 件)`
+    );
+    const r81c = await search('受け入れ要請');
+    assert(
+      (r81c.messages || []).some((m) => m.subject.includes('救急搬送')),
+      `base64 で符号化された日本語の本文でも見つかる (実際 ${r81c.total} 件)`
+    );
+    const r81d = await search('佐久医療センター 存在しない語');
+    assert((r81d.messages || []).length === 0, '含まれない語が混ざれば見つからない');
+    // IMAP でも語ごとの AND で探す
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        `From: er@example-hosp.jp\r\nTo: ${USER}\r\nSubject: Alpha transfer Gamma request\r\n` +
+          'Date: Wed, 21 Oct 2026 10:00:00 +0900\r\n\r\nterm search on imap',
+        []
+      );
+    });
+    const r81e = await httpJson(APP_PORT, `/api/messages?account=${state81AccId()}&mailbox=INBOX&q=${encodeURIComponent('gamma alpha')}`);
+    assert(
+      (r81e.messages || []).some((m) => m.subject === 'Alpha transfer Gamma request'),
+      `IMAP でも語の順番が違っても見つかる (実際 ${r81e.total} 件)`
+    );
+    const r81f = await httpJson(APP_PORT, `/api/messages?account=${state81AccId()}&mailbox=INBOX&q=${encodeURIComponent('gamma nothing-here')}`);
+    assert((r81f.messages || []).length === 0, 'IMAP でも含まれない語が混ざれば見つからない');
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
