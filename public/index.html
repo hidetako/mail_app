@@ -250,6 +250,19 @@
         Gmail は<a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>を使用してください。
       </p>
       <p class="hint" id="sync-status" title="他のPCとの設定同期(アドレス帳・既読状態など)の状況"></p>
+      <div class="row open-with-row" id="open-with-row">
+        <label class="narrow">PDF の添付を開くとき(このPCだけの設定)
+          <select id="open-pdf-mode">
+            <option value="">ブラウザでダウンロード(従来どおり)</option>
+            <option value="default">Windows の既定のアプリで開く</option>
+            <option value="custom">指定したアプリで開く</option>
+          </select>
+        </label>
+        <label id="open-pdf-path-label">アプリの場所(.exe のフルパス)
+          <input type="text" id="open-pdf-path" placeholder="例: C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe" autocomplete="off">
+        </label>
+        <button type="button" id="open-with-save" title="添付ファイルを開くアプリの設定を保存">💾 保存</button>
+      </div>
       <div class="dialog-actions">
         <label class="bcc-self" title="新着メールが届いたらデスクトップ通知を表示">
           <input type="checkbox" id="notify-toggle"> 🔔 新着通知

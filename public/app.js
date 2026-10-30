@@ -574,6 +574,8 @@ async function loadTabContent(tab) {
 async function reloadConfig() {
   const config = await api('/api/config');
   state.accounts = config.accounts;
+  state.openWith = config.openWith || {};
+  state.localClient = Boolean(config.localClient);
   if (!state.accounts.find((a) => a.id === state.accountId)) {
     state.accountId = state.accounts[0]?.id || null;
   }
@@ -1152,6 +1154,31 @@ async function saveAttachment(url, filename, statusEl) {
     }
   }
 }
+// 設定したアプリで添付を開く(本体が同じPCで動いているときだけ)。失敗したらダウンロードに切り替える
+async function openAttachmentWithApp(msg, accId, mailbox, idx, statusEl, url, name) {
+  if (statusEl && statusEl.dataset.busy) return;
+  if (statusEl) {
+    statusEl.dataset.busy = '1';
+    statusEl.textContent = ' アプリで開いています…';
+  }
+  try {
+    await api('/api/attachments/open', {
+      method: 'POST',
+      body: JSON.stringify({ account: accId, mailbox, uid: msg.uid, idx }),
+    });
+    if (statusEl) statusEl.textContent = ' ✓ 開きました';
+  } catch (err) {
+    toast(`⚠️ アプリで開けませんでした: ${err.message}\nダウンロードに切り替えます`);
+    if (statusEl) delete statusEl.dataset.busy;
+    return saveAttachment(url, name || 'attachment', statusEl);
+  } finally {
+    if (statusEl) {
+      delete statusEl.dataset.busy;
+      setTimeout(() => (statusEl.textContent = ''), 4000);
+    }
+  }
+}
+
 // 添付のプレビューを開閉する。画像も PDF もメール画面の中に表示するので、
 // 見終わったら「✕ 閉じる」で元のメールにそのまま戻れる
 function closeAttachmentPreview(container) {
@@ -1257,10 +1284,31 @@ function renderAttachments(container, msg, accId, mailbox) {
       }`;
     const link = row.querySelector('a');
     const status = row.querySelector('.att-status');
-    link.onclick = (e) => {
-      e.preventDefault(); // 画面が添付ファイルに切り替わってしまわないように
-      saveAttachment(url, name || 'attachment', status);
-    };
+    // このPCで「アプリで開く」が設定されている種類のファイルは、名前のクリックでそのアプリが開く。
+    // 保存したいときのために「⬇ 保存」も横に出す
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    const openApp = state.localClient && (state.openWith || {})[ext];
+    if (openApp) {
+      link.title = openApp === 'default' ? '既定のアプリで開く' : `${openApp} で開く`;
+      link.onclick = (e) => {
+        e.preventDefault();
+        openAttachmentWithApp(msg, accId, mailbox, i, status, url, name);
+      };
+      const save = document.createElement('a');
+      save.href = url;
+      save.className = 'att-save';
+      save.textContent = '⬇ 保存';
+      save.onclick = (e) => {
+        e.preventDefault();
+        saveAttachment(url, name || 'attachment', status);
+      };
+      status.before(save);
+    } else {
+      link.onclick = (e) => {
+        e.preventDefault(); // 画面が添付ファイルに切り替わってしまわないように
+        saveAttachment(url, name || 'attachment', status);
+      };
+    }
     const btn = row.querySelector('.att-preview-btn');
     if (btn) {
       btn.dataset.label = label;
@@ -3622,9 +3670,54 @@ $('#welcome-import').onclick = () => {
 
 // ---- アカウント設定 ----
 
+function fillOpenWithForm() {
+  const pdf = (state.openWith || {}).pdf || '';
+  const mode = !pdf ? '' : pdf === 'default' ? 'default' : 'custom';
+  $('#open-pdf-mode').value = mode;
+  $('#open-pdf-path').value = mode === 'custom' ? pdf : '';
+  $('#open-pdf-path-label').hidden = mode !== 'custom';
+  // 別の端末(iPad など)から見ているときは、この設定は効かない
+  $('#open-with-row').title = state.localClient
+    ? ''
+    : 'この設定は本体が動いているPCの画面でだけ使えます(別の端末からはダウンロードになります)';
+}
+
+$('#open-pdf-mode').onchange = () => {
+  $('#open-pdf-path-label').hidden = $('#open-pdf-mode').value !== 'custom';
+};
+
+$('#open-with-save').onclick = async () => {
+  const mode = $('#open-pdf-mode').value;
+  const value = mode === 'custom' ? $('#open-pdf-path').value.trim() : mode;
+  if (mode === 'custom' && !value) return toast('⚠️ アプリの場所(.exe のフルパス)を入れてください');
+  try {
+    const r = await api('/api/open-with', { method: 'POST', body: JSON.stringify({ pdf: value }) });
+    state.openWith = r.openWith || {};
+    toast(
+      !state.openWith.pdf
+        ? 'PDF はブラウザでダウンロードします'
+        : state.openWith.pdf === 'default'
+          ? 'PDF は既定のアプリで開きます'
+          : `PDF は ${state.openWith.pdf} で開きます`
+    );
+    fillOpenWithForm();
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+  }
+};
+
 function openSettings(editId = null) {
   renderAccountList(editId);
   fillSettingsForm(editId ? state.accounts.find((a) => a.id === editId) : null);
+  fillOpenWithForm();
+  // 他の画面で変えた設定も拾えるよう、開くたびに読み直す
+  api('/api/open-with')
+    .then((r) => {
+      state.openWith = r.openWith || {};
+      state.localClient = Boolean(r.localClient);
+      fillOpenWithForm();
+    })
+    .catch(() => {});
   $('#settings-error').textContent = '';
   $('#notify-toggle').checked = Boolean(state.ui.notify);
   const dlg = $('#settings-dialog');

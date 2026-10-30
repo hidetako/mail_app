@@ -1407,3 +1407,10 @@ body.dark .thread-count { background: #2c2c34; border-color: var(--border); }
   font-size: 12px;
 }
 body.dark #search-scope { background: var(--bg-pane); }
+
+/* 添付ファイルを開くアプリ(設定画面) */
+.open-with-row { align-items: flex-end; gap: 8px; }
+.open-with-row label { flex: 1; }
+.open-with-row label.narrow { flex: 0 0 auto; }
+.open-with-row #open-pdf-path { width: 100%; }
+.attachment-row .att-save { font-size: 11px; margin-left: 2px; }

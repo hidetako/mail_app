@@ -5601,6 +5601,61 @@ async function imapCheck(fn) {
     const r81f = await httpJson(APP_PORT, `/api/messages?account=${state81AccId()}&mailbox=INBOX&q=${encodeURIComponent('gamma nothing-here')}`);
     assert((r81f.messages || []).length === 0, 'IMAP でも含まれない語が混ざれば見つからない');
 
+    console.log('== 82. PDF の添付を指定したアプリで開ける(このPCだけの設定) ==');
+    // 「アプリ」の代わりに、渡されたファイルの場所を記録するスクリプトを置く
+    const recorder = path.join(tmp, 'open-recorder.sh');
+    const recordLog = path.join(tmp, 'opened.log');
+    fs.writeFileSync(recorder, `#!/bin/sh\necho "$1" >> "${recordLog}"\n`);
+    fs.chmodSync(recorder, 0o755);
+    const pdfBytes82 = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", "utf8");
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        `From: er@example-hosp.jp\r\nTo: ${USER}\r\nSubject: Open with app test\r\n` +
+          'Date: Thu, 29 Oct 2026 10:00:00 +0900\r\nMIME-Version: 1.0\r\n' +
+          'Content-Type: multipart/mixed; boundary="b82"\r\n\r\n' +
+          '--b82\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n' +
+          '--b82\r\nContent-Type: application/pdf; name="=?UTF-8?B?' + Buffer.from('議事録 10月.pdf').toString('base64') + '?="\r\n' +
+          'Content-Disposition: attachment; filename="=?UTF-8?B?' + Buffer.from('議事録 10月.pdf').toString('base64') + '?="\r\n' +
+          'Content-Transfer-Encoding: base64\r\n\r\n' + pdfBytes82.toString('base64') + '\r\n--b82--\r\n',
+        []
+      );
+    });
+    const bad82 = await fetch(`http://localhost:${APP_PORT}/api/open-with`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pdf: path.join(tmp, 'no-such-app.exe') }),
+    }).then((r) => r.json());
+    assert(/見つかりません/.test(bad82.error || ''), '存在しないアプリの場所は保存できない');
+    const set82 = await httpJson(APP_PORT, '/api/open-with', { method: 'POST', body: JSON.stringify({ pdf: recorder }) });
+    assert(set82.openWith?.pdf === recorder, 'PDF を開くアプリを設定できる');
+    const cfg82 = await httpJson(APP_PORT, '/api/config');
+    assert(cfg82.openWith?.pdf === recorder && cfg82.localClient === true, '設定は /api/config で画面に伝わる(同じPCからの接続)');
+    const list82 = await httpJson(APP_PORT, `/api/messages?account=${state81AccId()}&mailbox=INBOX&q=${encodeURIComponent('Open with app test')}`);
+    const msg82 = (list82.messages || [])[0];
+    const open82 = await httpJson(APP_PORT, '/api/attachments/open', {
+      method: 'POST',
+      body: JSON.stringify({ account: state81AccId(), mailbox: 'INBOX', uid: msg82.uid, idx: 0 }),
+    });
+    await new Promise((r) => setTimeout(r, 800));
+    const opened = fs.existsSync(recordLog) ? fs.readFileSync(recordLog, 'utf8').trim().split('\n') : [];
+    assert(
+      open82.ok === true && opened.length === 1 && opened[0].endsWith('議事録 10月.pdf') && fs.readFileSync(opened[0]).equals(pdfBytes82),
+      `添付が一時ファイルに書き出され、指定したアプリに渡される (実際: ${opened[0] || '記録なし'})`
+    );
+    // 画面: 設定ダイアログに反映され、添付の名前クリックがアプリ起動になる
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.waitForFunction(() => document.querySelector('#open-pdf-mode').value === 'custom', null, { timeout: 10000 }).catch(() => {});
+    const mode82 = await page.$eval('#open-pdf-mode', (el) => el.value);
+    const path82 = await page.$eval('#open-pdf-path', (el) => el.value);
+    assert(mode82 === 'custom' && path82 === recorder, `設定画面に「指定したアプリ」とその場所が表示される (実際: ${mode82} / ${path82})`);
+    await page.click('#settings-dialog .cancel');
+    // 設定を戻す(以降のテストに影響しないように)
+    await httpJson(APP_PORT, '/api/open-with', { method: 'POST', body: JSON.stringify({ pdf: '' }) });
+    const cfg82b = await httpJson(APP_PORT, '/api/config');
+    assert(!cfg82b.openWith?.pdf, '空欄にすれば従来どおりダウンロードに戻る');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

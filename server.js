@@ -2306,7 +2306,110 @@ app.get('/api/config', (req, res) => {
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
     version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)
+    openWith: config.openWith || {}, // 添付ファイルを開くアプリ(このPCだけの設定)
+    localClient: isLoopbackRequest(req), // 画面と本体が同じPC(アプリで開くが使える)
   });
+});
+
+// ---- 添付ファイルを指定のアプリで開く(このPCだけの設定。他のPCへは同期しない) ----
+// 画面(ブラウザ)と本体が同じPCで動いているときだけ使える。iPad など別の端末からは
+// 従来どおりダウンロードになる
+function isLoopbackRequest(req) {
+  const ip = String(req.ip || req.socket?.remoteAddress || '');
+  return /^(::1|127\.\d+\.\d+\.\d+|::ffff:127\.\d+\.\d+\.\d+)$/.test(ip);
+}
+
+const OPEN_WITH_EXTS = ['pdf'];
+
+app.get('/api/open-with', (req, res) => {
+  res.json({ openWith: loadConfig().openWith || {}, localClient: isLoopbackRequest(req) });
+});
+
+app.post('/api/open-with', (req, res) => {
+  const body = req.body || {};
+  const config = loadConfig();
+  const out = { ...(config.openWith || {}) };
+  for (const ext of OPEN_WITH_EXTS) {
+    if (!(ext in body)) continue;
+    const v = String(body[ext] || '').trim();
+    if (!v) {
+      delete out[ext]; // 空欄 = ブラウザでダウンロード(従来どおり)
+    } else if (v === 'default') {
+      out[ext] = 'default'; // OS の既定のアプリ
+    } else {
+      if (!fs.existsSync(v)) {
+        return res.status(400).json({ error: `アプリが見つかりません: ${v}` });
+      }
+      out[ext] = v;
+    }
+  }
+  config.openWith = out;
+  saveConfig(config);
+  res.json({ ok: true, openWith: out });
+});
+
+function safeFileName(name) {
+  const base = String(name || 'attachment')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .trim();
+  return base || 'attachment';
+}
+
+// ファイルを OS の既定のアプリ、または指定したアプリで開く
+function openFileWithApp(file, app) {
+  const { spawn } = require('child_process');
+  let child;
+  if (app && app !== 'default') {
+    child = spawn(app, [file], { detached: true, stdio: 'ignore' });
+  } else if (process.platform === 'win32') {
+    child = spawn('cmd', ['/c', 'start', '', file], { detached: true, stdio: 'ignore', windowsHide: true });
+  } else if (process.platform === 'darwin') {
+    child = spawn('open', [file], { detached: true, stdio: 'ignore' });
+  } else {
+    child = spawn('xdg-open', [file], { detached: true, stdio: 'ignore' });
+  }
+  return new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+app.post('/api/attachments/open', async (req, res, next) => {
+  const { account: accountId, mailbox = 'INBOX', uid, idx } = req.body || {};
+  try {
+    if (!isLoopbackRequest(req)) {
+      return res.status(403).json({ error: '別の端末からはアプリで開けません。ダウンロードしてください', localOnly: true });
+    }
+    const account = getAccount(accountId);
+    const parsed = await parseFullMessage(account, String(uid), mailbox);
+    const att = (parsed.attachments || [])[Number(idx)];
+    if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
+    const name = safeFileName(att.filename || generatedName(att.contentType, Number(idx) + 1));
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    const app = (loadConfig().openWith || {})[ext];
+    if (!app) return res.status(400).json({ error: 'このファイルの種類に開くアプリが設定されていません' });
+    const dir = path.join(DATA_DIR, 'opened');
+    fs.mkdirSync(dir, { recursive: true });
+    // 古い一時ファイルは片付ける(7日)
+    for (const f of fs.readdirSync(dir)) {
+      try {
+        const st = fs.statSync(path.join(dir, f));
+        if (Date.now() - st.mtimeMs > 7 * 24 * 60 * 60 * 1000) fs.rmSync(path.join(dir, f), { force: true });
+      } catch {}
+    }
+    const file = path.join(dir, `${Date.now()}-${name}`);
+    fs.writeFileSync(file, att.content);
+    await openFileWithApp(file, app);
+    res.json({ ok: true, file });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return res.status(400).json({ error: `アプリを起動できませんでした(見つかりません): ${err.path || ''}` });
+    }
+    next(err);
+  }
 });
 
 // アカウントの追加・更新
