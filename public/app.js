@@ -2684,6 +2684,35 @@ function signatureOf(accountId) {
   return state.accounts.find((a) => a.id === accountId)?.signature || '';
 }
 
+// 本文の中の署名を入れ替える。
+// - 直前に入れた署名が見つかればそれを置き換える
+// - 見つからなければ、どれかのアカウントの署名が入っていないか探して置き換える
+//   (下書きを開き直したとき・改行コードの違いなどで取りこぼさないように)
+// - どこにも無ければ、返信の引用(「----- 元のメッセージ -----」)の前、なければ末尾に入れる
+function swapSignatureInBody(body, oldSig, newSig) {
+  const nl = (t) => String(t || '').replace(/\r\n?/g, '\n');
+  let text = nl(body);
+  const candidates = [oldSig, ...state.accounts.map((a) => a.signature)]
+    .map((x) => nl(x).trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length); // 長いものから(短い署名が長い署名の一部のとき誤置換しない)
+  const target = nl(newSig).trim();
+  for (const sig of candidates) {
+    if (sig === target && text.includes(sig)) return text; // すでに新しい署名が入っている
+    const at = text.indexOf(sig);
+    if (at === -1) continue;
+    const before = text.slice(0, at);
+    const after = text.slice(at + sig.length);
+    return target ? before + target + after : (before.replace(/\n+$/, '\n') + after.replace(/^\n+/, '\n'));
+  }
+  if (!target) return text;
+  const quoteAt = text.search(/^----- .+ -----$/m);
+  if (quoteAt !== -1) {
+    return `${text.slice(0, quoteAt).replace(/\n*$/, '\n\n')}${target}\n\n${text.slice(quoteAt)}`;
+  }
+  return `${text.replace(/\n*$/, '')}\n\n${target}`;
+}
+
 // 作成画面の現在の内容(下書き保存・変更判定に使う)
 function composeSnapshot() {
   return {
@@ -2872,15 +2901,13 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   }
 
   // 差出人を切り替えたら署名も入れ替える
+  select.title = 'クリックで差出人のアカウントを変更できます(本文の署名も切り替わります)';
   select.onchange = () => {
     const newSig = signatureOf(select.value);
     const ta = $('#compose-text');
-    if (composeSignature && ta.value.includes(composeSignature)) {
-      ta.value = ta.value.replace(composeSignature, newSig);
-    } else if (newSig && !ta.value.includes(newSig)) {
-      ta.value += `\n\n${newSig}`;
-    }
+    ta.value = swapSignatureInBody(ta.value, composeSignature, newSig);
     composeSignature = newSig;
+    toast(`差出人を ${select.options[select.selectedIndex].textContent} に変更しました`);
   };
 
   $('#compose-bcc-self').checked = state.ui.bccSelf !== false;

@@ -5656,6 +5656,60 @@ async function imapCheck(fn) {
     const cfg82b = await httpJson(APP_PORT, '/api/config');
     assert(!cfg82b.openWith?.pdf, '空欄にすれば従来どおりダウンロードに戻る');
 
+    console.log('== 83. 作成中に差出人を切り替えると署名も入れ替わる ==');
+    const accs83 = (await httpJson(APP_PORT, '/api/config')).accounts;
+    const accA83 = accs83.find((a) => a.email === USER);
+    const accB83 = accs83.find((a) => a.email === 'user2@example.org');
+    // 2つ目のアカウントにも署名を付ける
+    await httpJson(APP_PORT, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: accB83.id,
+        name: '別プロバイダ',
+        email: accB83.email,
+        user: accB83.email,
+        imap: { host: '127.0.0.1', port: 3141, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+        signature: '△△クリニック\n別名 次郎',
+      }),
+    });
+    await page.evaluate(() => reloadConfig());
+    const cw83 = await composeWin(() => page.click('#compose-btn'));
+    await cw83.selectOption('#compose-from', accA83.id);
+    await cw83.fill('#compose-text', '本文を書きました。\n\n〇〇病院 放射線科\nテスト 太郎');
+    await cw83.selectOption('#compose-from', accB83.id);
+    let body83 = await cw83.inputValue('#compose-text');
+    assert(
+      body83.includes('△△クリニック') && !body83.includes('〇〇病院 放射線科') && body83.startsWith('本文を書きました。'),
+      `差出人を切り替えると署名が入れ替わる(本文はそのまま) (実際: ${JSON.stringify(body83)})`
+    );
+    await cw83.selectOption('#compose-from', accA83.id);
+    body83 = await cw83.inputValue('#compose-text');
+    assert(
+      body83.includes('〇〇病院 放射線科') && !body83.includes('△△クリニック') && (body83.match(/テスト 太郎/g) || []).length === 1,
+      '戻しても二重にならない'
+    );
+    // 返信中(引用あり)でも、署名は引用の前で入れ替わる
+    await cw83.fill(
+      '#compose-text',
+      'ご連絡ありがとうございます。\n\n〇〇病院 放射線科\nテスト 太郎\n\n----- 元のメッセージ -----\n> 元の本文'
+    );
+    await cw83.selectOption('#compose-from', accB83.id);
+    body83 = await cw83.inputValue('#compose-text');
+    assert(
+      body83.indexOf('△△クリニック') !== -1 && body83.indexOf('△△クリニック') < body83.indexOf('----- 元のメッセージ -----') && !body83.includes('〇〇病院'),
+      '返信中でも署名は引用の前で入れ替わる'
+    );
+    // 署名を消してしまっていても、切り替えで新しい署名が入る(引用の前)
+    await cw83.fill('#compose-text', 'ご連絡ありがとうございます。\n\n----- 元のメッセージ -----\n> 元の本文');
+    await cw83.selectOption('#compose-from', accA83.id);
+    body83 = await cw83.inputValue('#compose-text');
+    assert(
+      body83.indexOf('〇〇病院 放射線科') !== -1 && body83.indexOf('〇〇病院 放射線科') < body83.indexOf('----- 元のメッセージ -----'),
+      '署名が無い本文でも、切り替えで新しい署名が引用の前に入る'
+    );
+    await closeWin(cw83, () => cw83.click('#compose-dialog .cancel'));
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
