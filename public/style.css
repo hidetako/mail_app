@@ -643,6 +643,15 @@ td .dim { color: var(--text-dim); }
 }
 #add-contact-btn { white-space: nowrap; }
 .mail-header .mail-actions button:hover { background: var(--hover); }
+/* ヘッダー内の強調ボタン(✏️ 編集して送信 など)は白地に白文字にならないよう色を保つ */
+.mail-header .mail-actions button.primary,
+body.dark .mail-header .mail-actions button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.mail-header .mail-actions button.primary:hover,
+body.dark .mail-header .mail-actions button.primary:hover { background: var(--accent-dark); }
 .mail-body {
   padding: 16px 18px;
   white-space: pre-wrap;
