@@ -900,6 +900,10 @@ body.standalone #compose-dialog form {
   /* 文字サイズ拡大などで中身が収まらないときはフォーム側をスクロールさせる */
   overflow-y: auto;
 }
+/* 本文は小さくなりすぎないようにする(窓が低いときはフォーム側がスクロールする) */
+body.standalone #compose-dialog .compose-body { min-height: 260px; }
+body.standalone #compose-dialog label { margin-bottom: 4px; }
+body.standalone #compose-dialog h2 { margin-bottom: 6px; }
 /* 送信ボタンの行は下に張り付かせて、スクロールしなくても常に見える・押せる */
 body.standalone #compose-dialog .dialog-actions {
   position: sticky;
@@ -914,9 +918,17 @@ body.dark.standalone #compose-dialog .dialog-actions { background: #26262e; }
 #ai-panel {
   border: 1px solid var(--border-light);
   border-radius: 8px;
-  padding: 6px 10px;
-  margin: 0 0 8px;
+  padding: 4px 10px 6px;
+  margin: 0 0 6px;
+  /* 本文の高さを食わないよう、パターンと指示欄を1行にまとめる(狭ければ折り返す) */
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
 }
+#ai-panel .ai-row { flex: 1 1 320px; }
+#ai-panel .hint, #ai-panel .error { flex-basis: 100%; }
+#ai-panel .error:empty { display: none; }
 #ai-panel legend {
   font-size: 12px;
   color: var(--text-dim);
@@ -926,7 +938,7 @@ body.dark.standalone #compose-dialog .dialog-actions { background: #26262e; }
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 8px;
+  margin-bottom: 0;
 }
 .chip {
   border: 1px solid var(--border);

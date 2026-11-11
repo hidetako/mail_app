@@ -2751,10 +2751,17 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   } catch {
     return openComposeDialog(prefill, replyContext, opts);
   }
+  // 本文を広く使えるよう、画面の大きさに合わせて開く(高さは画面の 9 割まで)
+  const sw = window.screen?.availWidth || 1280;
+  const sh = window.screen?.availHeight || 800;
+  const ww = Math.min(1200, Math.round(sw * 0.9));
+  const wh = Math.min(1100, Math.round(sh * 0.92));
+  const left = Math.max(0, Math.round((sw - ww) / 2));
+  const top = Math.max(0, Math.round((sh - wh) / 2));
   const w = window.open(
     `?standalone=compose&handoff=${encodeURIComponent(key)}`,
     '_blank',
-    'width=1080,height=720'
+    `width=${ww},height=${wh},left=${left},top=${top}`
   );
   if (!w) {
     // ポップアップがブロックされたらその場で開く
