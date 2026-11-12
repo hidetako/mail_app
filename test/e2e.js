@@ -5710,6 +5710,29 @@ async function imapCheck(fn) {
     );
     await closeWin(cw83, () => cw83.click('#compose-dialog .cancel'));
 
+    console.log('== 84. Enter キーだけでは送信されない(送信はボタンか Ctrl+Enter) ==');
+    const sentBefore84 = smtpReceived.length;
+    const cw84 = await composeWin(() => page.click('#compose-btn'));
+    await cw84.fill('#compose-to', 'enter-test@example.jp');
+    await cw84.keyboard.press('Enter'); // 宛先欄: チップになるだけ
+    await cw84.fill('#compose-subject', 'Enter の確認');
+    await cw84.keyboard.press('Enter'); // 件名欄
+    await cw84.click('#ai-instructions');
+    await cw84.keyboard.press('Enter'); // AI の指示欄
+    await cw84.waitForTimeout(800);
+    const stillOpen84 = await cw84.evaluate(() => document.querySelector('#compose-dialog').open === true);
+    assert(
+      stillOpen84 && smtpReceived.length === sentBefore84,
+      `件名欄や指示欄で Enter を押しても送信されない (送信数 ${sentBefore84}→${smtpReceived.length})`
+    );
+    await cw84.fill('#compose-text', 'Ctrl+Enter で送ります。');
+    await closeWin(cw84, () => cw84.keyboard.press('Control+Enter'));
+    await page.waitForTimeout(800);
+    assert(
+      smtpReceived.length === sentBefore84 + 1 && smtpReceived[smtpReceived.length - 1].to.includes('enter-test@example.jp'),
+      `Ctrl+Enter では送信できる (送信数 ${sentBefore84}→${smtpReceived.length})`
+    );
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

@@ -3328,6 +3328,29 @@ async function confirmEmptySubject() {
   }
 }
 
+// Enter キーで送信してしまわないようにする。
+// 件名などの1行入力で Enter を押すとフォームが送信されるのがブラウザの既定だが、
+// メールでは事故になるため止める。送信は「📨 送信」ボタンか Ctrl+Enter(Mac は ⌘+Enter)
+$('#compose-form').addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    const t = e.target;
+    if (e.ctrlKey || e.metaKey) {
+      // Ctrl+Enter: どの欄からでも送信
+      if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
+        e.preventDefault();
+        $('#compose-form').requestSubmit();
+      }
+      return;
+    }
+    if (t.tagName === 'INPUT' && t.type !== 'checkbox' && t.type !== 'file') {
+      e.preventDefault(); // 1行入力の Enter は何もしない(宛先欄は自前の処理でチップにする)
+    }
+  },
+  true
+);
+
 $('#compose-form').onsubmit = async (e) => {
   e.preventDefault();
   if (composeSending) return;
