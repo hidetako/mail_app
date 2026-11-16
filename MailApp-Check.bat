@@ -2,6 +2,7 @@
 chcp 65001 >nul
 title シンプル同期メール 動作チェック
 cd /d "%~dp0"
+if exist "tools\node\node.exe" set "PATH=%~dp0tools\node;%~dp0tools\git\cmd;%PATH%"
 
 echo ============================================================
 echo  シンプル同期メール 動作チェック

@@ -1,3 +1,4 @@
+@if exist "%~dp0tools\node\node.exe" set "PATH=%~dp0tools\node;%~dp0tools\git\cmd;%PATH%"
 @echo off & cd /d "%~dp0" & node scripts\start.js --lan & if not defined NO_PAUSE pause
 
 rem ============================================================

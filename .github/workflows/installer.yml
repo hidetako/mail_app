@@ -1,0 +1,31 @@
+# Windows 用インストーラー(MailApp-Setup-<version>.exe)を作る。
+# 版を上げた push と手動実行で動き、できたファイルは Actions の実行結果(Artifacts)から取れる
+name: installer
+on:
+  push:
+    paths: ['package.json', 'installer/**', 'scripts/build-installer.js', '.github/workflows/installer.yml']
+  workflow_dispatch:
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false   # 配布物に認証情報を混ぜない
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: インストーラーを組み立てる
+        run: node scripts/build-installer.js
+      - name: 同梱物に認証情報が無いことを確認
+        shell: pwsh
+        run: |
+          $cfg = Get-Content dist/stage/app/.git/config -Raw
+          if ($cfg -match 'AUTHORIZATION|extraheader|token') { Write-Error '認証情報が残っています'; exit 1 }
+          Get-ChildItem dist/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MailApp-Setup
+          path: dist/MailApp-Setup-*.exe
+          if-no-files-found: error

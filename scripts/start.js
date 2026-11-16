@@ -22,6 +22,12 @@ const url = `http://localhost:${port}`;
 
 process.chdir(root);
 
+// インストーラー版は Node.js と Git を tools フォルダに同梱している。
+// 更新(git)や部品の取り込み(npm)もそれを使えるよう PATH の先頭に足す
+for (const dir of [path.join(root, 'tools', 'git', 'cmd'), path.join(root, 'tools', 'node')]) {
+  if (fs.existsSync(dir)) process.env.PATH = `${dir}${path.delimiter}${process.env.PATH || ''}`;
+}
+
 // すでに動いているか(接続できるかどうかだけを短時間で確認する)
 function isRunning() {
   return new Promise((resolve) => {

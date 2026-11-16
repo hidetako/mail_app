@@ -269,6 +269,21 @@ git clone <このリポジトリのURL>
 
 あとは **`MailApp.bat` をダブルクリックするだけ**です。
 
+### インストーラーで入れる(Node.js も Git も入っていないPC向け)
+
+GitHub の **Actions → installer** の実行結果にある Artifacts「MailApp-Setup」から
+`MailApp-Setup-<バージョン>.exe` を取り出して実行してください(版を上げるたびに自動で作られます)。
+手元で作るときは Windows で Inno Setup 6 を入れてから `node scripts/build-installer.js` です。
+
+- 管理者権限は不要です。`%LOCALAPPDATA%\SimpleSyncMail` に入り、スタートメニューと
+  (選べば)デスクトップ・スタートアップにアイコンができます
+- Node.js と Git(MinGit)を同梱しているので、PC に何も入っていなくても動きます
+- インストール先も git リポジトリなので、**起動時・深夜の自動更新はそのまま効きます**。
+  ただしこのリポジトリは非公開のため、新しいPCでは最初の更新時に GitHub の認証が必要です
+  (Git for Windows を入れて一度ログインしておくか、更新は新しいインストーラーを実行して行ってください)
+- アンインストールしても設定や取り込んだメール(`config.json`・`pop3/` など)は残ります
+
+
 - 初回は依存ライブラリを自動インストールします(1分ほど)
 - **起動のたびに自動で最新版に更新**します(`git pull`。更新を反映するには
   黒いウィンドウを閉じて `MailApp.bat` を起動し直すだけ)
