@@ -1,0 +1,53 @@
+# タグ付けと GitHub リリースの作成(インストーラーを添付)。
+# 手動実行(Actions → release → Run workflow)で、package.json の版に v を付けたタグを作り、
+# docs/releases/<タグ>.md をリリースノートにして公開する。同じタグのリリースが既にあれば何もしない
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'タグ(空欄なら package.json の版から v1.2.3 の形で決める)'
+        required: false
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: タグ名を決める
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "v" + (Get-Content package.json | ConvertFrom-Json).version }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "tag: $tag"
+      - name: インストーラーを組み立てる
+        run: node scripts/build-installer.js
+      - name: 同梱物に認証情報が無いことを確認
+        shell: pwsh
+        run: |
+          $cfg = Get-Content dist/stage/app/.git/config -Raw
+          if ($cfg -match 'AUTHORIZATION|extraheader|token') { Write-Error '認証情報が残っています'; exit 1 }
+      - name: タグとリリースを作成
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "リリース $env:TAG は既にあります"; exit 0 }
+          $notes = "docs/releases/$env:TAG.md"
+          $exe = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+          if (Test-Path $notes) {
+            gh release create $env:TAG $exe.FullName --target $env:GITHUB_SHA --title $env:TAG --notes-file $notes
+          } else {
+            gh release create $env:TAG $exe.FullName --target $env:GITHUB_SHA --title $env:TAG --generate-notes
+          }
