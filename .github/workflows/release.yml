@@ -1,8 +1,11 @@
 # タグ付けと GitHub リリースの作成(インストーラーを添付)。
-# 手動実行(Actions → release → Run workflow)で、package.json の版に v を付けたタグを作り、
+# リリースノートの push、または手動実行(Actions → release → Run workflow)で、package.json の版に v を付けたタグを作り、
 # docs/releases/<タグ>.md をリリースノートにして公開する。同じタグのリリースが既にあれば何もしない
 name: release
 on:
+  # リリースノート(docs/releases/<タグ>.md)を push すると、その版のリリースを作る
+  push:
+    paths: ['docs/releases/*.md']
   workflow_dispatch:
     inputs:
       tag:
