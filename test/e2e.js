@@ -2618,8 +2618,9 @@ async function imapCheck(fn) {
     const urlTab = await popupFor(() =>
       page.click(`#preview-pane .mail-body a:has-text("manifest.json")`)
     );
-    await urlTab.waitForLoadState('domcontentloaded');
-    assert(urlTab.url().includes('manifest.json'), 'URLリンクをクリックすると新しいタブで開く');
+    // noopener で開いた新しいタブは、作られた直後は about:blank のことがあるので移動先が決まるまで待つ
+    await urlTab.waitForURL(/manifest\.json/, { timeout: 10000 }).catch(() => {});
+    assert(urlTab.url().includes('manifest.json'), `URLリンクをクリックすると新しいタブで開く (実際: ${urlTab.url()})`);
     await urlTab.close();
 
     // メールアドレスのリンク → このアプリの作成ウィンドウが開く
@@ -2643,10 +2644,10 @@ async function imapCheck(fn) {
     const linkFrame = await (await page.$('#preview-pane iframe')).contentFrame();
     await linkFrame.waitForSelector('a', { timeout: 5000 });
     const htmlTab = await popupFor(() => linkFrame.click('a'));
-    await htmlTab.waitForLoadState('domcontentloaded');
+    await htmlTab.waitForURL(/manifest\.json/, { timeout: 10000 }).catch(() => {});
     assert(
       htmlTab.url().includes('manifest.json'),
-      'HTMLメール内のリンクも新しいタブで開く(サンドボックスは維持)'
+      `HTMLメール内のリンクも新しいタブで開く(サンドボックスは維持) (実際: ${htmlTab.url()})`
     );
     await htmlTab.close();
 
@@ -5731,6 +5732,24 @@ async function imapCheck(fn) {
     assert(
       smtpReceived.length === sentBefore84 + 1 && smtpReceived[smtpReceived.length - 1].to.includes('enter-test@example.jp'),
       `Ctrl+Enter では送信できる (送信数 ${sentBefore84}→${smtpReceived.length})`
+    );
+
+    console.log('== 85. IMAP の認証失敗は「Command failed」ではなく原因が分かる文言で伝える ==');
+    const pw85 = await fetch(`http://localhost:${APP_PORT}/api/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '認証失敗テスト',
+        email: 'authfail@example.com',
+        user: 'authfail@example.com',
+        pass: 'wrong-password',
+        imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    }).then((r) => r.json());
+    assert(
+      /認証に失敗/.test(pw85.error || '') && !/Command failed$/.test(pw85.error || ''),
+      `パスワード違いは「認証に失敗」と分かる (実際: ${(pw85.error || '').slice(0, 80)})`
     );
 
     // バージョン表示(更新の反映確認用)

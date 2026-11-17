@@ -419,7 +419,32 @@ const pop3BackfillRunning = new Set();
 // 正しいパスワードでも入れなくなり、他の端末まで巻き込むため
 const POP3_AUTH_BACKOFF_MS = Number(process.env.POP3_AUTH_BACKOFF_MS) || 15 * 60 * 1000;
 const pop3AuthFailedAt = new Map(); // accountId → 最後に認証失敗した時刻
-const isAuthError = (err) => /auth|password|login|credential|認証/i.test(String(err?.message || ''));
+const isAuthError = (err) =>
+  Boolean(err?.authenticationFailed) ||
+  /AUTHENTICATIONFAILED/i.test(String(err?.serverResponseCode || '')) ||
+  /auth|password|login|credential|認証/i.test(`${err?.message || ''} ${err?.responseText || err?.response || ''}`);
+
+// 接続エラーを人が読める形にする。imapflow は認証失敗などで「Command failed」としか
+// 言わないことがあり、サーバーの応答文(Invalid credentials など)は別の項目に入っている
+function describeConnError(err, account) {
+  const text = String(err?.responseText || (typeof err?.response === 'string' ? err.response : '') || '').trim();
+  const code = err?.serverResponseCode ? ` [${err.serverResponseCode}]` : '';
+  let msg = err?.message || String(err);
+  if (text && !msg.includes(text)) msg = `${msg}: ${text}`;
+  msg += code;
+  if (isAuthError(err)) {
+    msg = `認証に失敗しました(ユーザー名かパスワードが拒否されました): ${msg}`;
+    const host = `${account?.imap?.host || ''} ${account?.smtp?.host || ''}`;
+    if (/gmail\.com|google/i.test(host)) {
+      msg +=
+        '\nGoogle のアプリパスワードが無効になった可能性があります(Google 側でのパスワード変更・' +
+        '2段階認証の設定変更・Workspace 管理者による制限など)。' +
+        'myaccount.google.com/apppasswords で新しいアプリパスワードを発行して入れ直してください。' +
+        'Gmail の設定で IMAP が無効になっていないかも確認してください';
+    }
+  }
+  return msg;
+}
 
 // 受信が長引くとき(作り直し後の取り直し・大きな添付など)は、画面を待たせずに
 // 取り込み済みの一覧を返し、受信は裏で続ける。次の「受信」や自動更新で反映される
@@ -1791,7 +1816,7 @@ async function syncPull() {
         result.via.push(label);
         if (changed) result.changed = true;
       } catch (e) {
-        result.errors.push(`${label}: ${e.message}`);
+        result.errors.push(`${label}: ${describeConnError(e, account)}`);
         if (/秒以内に終わりません/.test(e.message)) {
           // 固まった接続は捨てて、次回は張り直す
           const entry = imapPool.get(`${account.id}|sync`);
@@ -2025,8 +2050,8 @@ async function syncPushOnce() {
       await withImapAccount(account, (client) => pushToClient(client, account), 'sync');
       pushed = true;
     } catch (e) {
-      errors.push(`${account.email || account.user}: ${e.message}`);
-      console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${e.message}`);
+      errors.push(`${account.email || account.user}: ${describeConnError(e, account)}`);
+      console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${describeConnError(e, account)}`);
     }
   }
   if (pushed) syncStatus.lastPushAt = Date.now();
@@ -2463,13 +2488,13 @@ app.post('/api/accounts', async (req, res) => {
       }
     } catch (err) {
       const hint = isAuthError(err)
-        ? '\nサーバーがユーザー名かパスワードを拒否しました。このアプリは保存済みのパスワードを書き換えません。' +
+        ? '\nこのアプリは保存済みのパスワードを書き換えません。' +
           'サーバー側(プロバイダの管理画面・ウェブメール)で同じパスワードでログインできるか確認してください。' +
           '失敗が続いたあとは一時的にロックされることがあるので、その場合はしばらく待ってから再度お試しください'
         : '';
       return res
         .status(400)
-        .json({ error: `受信サーバーに接続できませんでした: ${err.message}${hint}` });
+        .json({ error: `受信サーバーに接続できませんでした: ${describeConnError(err, account)}${hint}` });
     }
   }
   pop3AuthFailedAt.delete(account.id); // 接続できたので休止を解除
@@ -2514,7 +2539,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
   } catch (err) {
     return res
       .status(400)
-      .json({ error: `接続できませんでした: ${err.message}` });
+      .json({ error: `接続できませんでした: ${describeConnError(err, account)}` });
   }
   account.pass = pass;
   saveConfig(config);
