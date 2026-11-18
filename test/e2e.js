@@ -5752,6 +5752,29 @@ async function imapCheck(fn) {
       `パスワード違いは「認証に失敗」と分かる (実際: ${(pw85.error || '').slice(0, 80)})`
     );
 
+    console.log('== 86. タスクバー専用アイコンのための「アプリとしてインストール」案内 ==');
+    const ip = await popupFor(() => page.evaluate(() => window.open('/?install=1', '_blank')));
+    await ip.waitForSelector('#pwa-install-banner', { timeout: 10000 });
+    const prompted86 = await ip.evaluate(async () => {
+      const ev = new Event('beforeinstallprompt');
+      ev.prompt = () => { window.__prompted = true; return Promise.resolve(); };
+      window.dispatchEvent(ev);
+      await new Promise((r) => setTimeout(r, 50));
+      const btn = document.querySelector('#pwa-install-now');
+      const enabled = !btn.disabled;
+      btn.click();
+      await new Promise((r) => setTimeout(r, 50));
+      window.dispatchEvent(new Event('appinstalled'));
+      return { enabled, prompted: Boolean(window.__prompted), done: document.querySelector('#pwa-install-banner .box').textContent.includes('インストールしました') };
+    });
+    assert(
+      prompted86.enabled && prompted86.prompted && prompted86.done,
+      `インストール案内から Chrome のインストール確認を出し、完了を知らせる (実際: ${JSON.stringify(prompted86)})`
+    );
+    await ip.close();
+    const man86 = await httpJson(APP_PORT, '/manifest.json');
+    assert(man86.id === '/' && man86.display === 'standalone' && man86.icons.length >= 2, 'アプリのマニフェストに id と大きなアイコンがある');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

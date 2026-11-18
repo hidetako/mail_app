@@ -47,6 +47,7 @@ function git(args) {
   return execFileSync('git', args, {
     cwd: root,
     encoding: 'utf8',
+    timeout: 60 * 1000,
     stdio: ['ignore', 'pipe', 'pipe'],
     // 認証を求められても待たない(画面が見えない起動で止まらないように)
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
@@ -70,7 +71,9 @@ function update() {
   try {
     git(['pull', '--ff-only']);
   } catch (err) {
-    console.log(`更新はスキップしました(このまま起動します): ${String(err.message).split('\n')[0]}`);
+    const reason = String(err.stderr || err.message).split('\n').filter(Boolean).slice(-1)[0] || String(err.message);
+    console.log(`更新はスキップしました(このまま起動します): ${reason}`);
+    writeUpdateStatus({ error: reason, checkedAt: Date.now() }); // 設定画面の「同期の状況」に出す
     return false;
   }
   let after = before;
@@ -113,15 +116,17 @@ function writeUpdateStatus(patch) {
   } catch {}
 }
 
-// 新しい版があるか(取り込みはしない)
+// 新しい版があるか(取り込みはしない)。確認できなかったときは null と理由を返す
+// (GitHub に接続できない・認証が無いなど。「最新版です」と誤って出さないため)
 function updateAvailable() {
-  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return false;
+  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return { available: false };
   try {
     git(['fetch', '--quiet']);
-    return git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']);
+    return { available: git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']) };
   } catch (err) {
-    console.log(`更新の確認に失敗しました(次回また確認します): ${String(err.message).split('\n')[0]}`);
-    return false;
+    const reason = String(err.stderr || err.message).split('\n').filter(Boolean).slice(-1)[0] || String(err.message);
+    console.log(`更新の確認に失敗しました(次回また確認します): ${reason}`);
+    return { available: null, error: reason };
   }
 }
 
@@ -252,11 +257,11 @@ function supervise() {
   launch();
 
   // 実行中の更新確認(起動直後は起動時の更新が済んでいるので、少し待ってから)
-  writeUpdateStatus({ available: false, checkedAt: Date.now() });
+  writeUpdateStatus({ available: null, error: '', checkedAt: 0, startedAt: Date.now() }); // まだ確認していない
   const check = () => {
     if (!stillMine() || restartingForUpdate) return;
-    const available = updateAvailable();
-    writeUpdateStatus({ available, checkedAt: Date.now() });
+    const { available, error } = updateAvailable();
+    writeUpdateStatus({ available, error: error || '', checkedAt: Date.now() });
     if (!available || !inUpdateHours()) return;
     if (!update()) return; // 取り込めなかった(ネットワーク等)。次回また試す
     writeUpdateStatus({ available: false, appliedAt: Date.now() });

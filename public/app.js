@@ -3739,6 +3739,11 @@ function fillOpenWithForm() {
     : 'この設定は本体が動いているPCの画面でだけ使えます(別の端末からはダウンロードになります)';
 }
 
+$('#pwa-install-btn').onclick = () => {
+  // アプリ窓からは通常のタブで開く(インストールは通常のタブからしかできない)
+  window.open(`${location.origin}/?install=1`, '_blank');
+};
+
 $('#open-pdf-mode').onchange = () => {
   $('#open-pdf-path-label').hidden = $('#open-pdf-mode').value !== 'custom';
 };
@@ -3837,11 +3842,19 @@ function renderSyncStatus(st) {
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
   if (st.update) {
-    lines.push(
-      st.update.available
-        ? '🆕 新しい版があります(深夜 3〜5 時に自動で更新して立ち上げ直します。今すぐ反映するには MailApp を起動し直してください)'
-        : `✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`
-    );
+    if (st.update.error) {
+      lines.push(
+        `⚠️ 更新の確認に失敗しました(${fmtSyncTime(st.update.checkedAt)}): ${st.update.error}` +
+          ' — このPCから GitHub に接続できていません。ネットワークか Git の認証(非公開リポジトリのため必要)を確認してください。' +
+          '確認できるまで自動更新は行われません'
+      );
+    } else if (st.update.available === true) {
+      lines.push('🆕 新しい版があります(深夜 3〜5 時に自動で更新して立ち上げ直します。今すぐ反映するには MailApp を起動し直してください)');
+    } else if (st.update.available === false && st.update.checkedAt) {
+      lines.push(`✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`);
+    } else {
+      lines.push('🔄 更新の確認はまだです(起動から 10 分後、以後 1 時間ごとに確認します)');
+    }
   }
   el.innerHTML = lines.map((l) => escapeHtml(l)).join('<br>');
 }
@@ -4861,10 +4874,74 @@ function showServerDown() {
   }, 10000);
 }
 
+// ---- Chrome に「アプリとしてインストール」(タスクバーに専用アイコンで出すため) ----
+// --app=URL で開いた窓はタスクバーで Chrome にまとめられる。インストール済みアプリなら
+// 専用のアイコンになるので、通常のタブ(?install=1)でインストールを促す
+let pwaInstallEvent = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  pwaInstallEvent = e;
+  const btn = document.querySelector('#pwa-install-now');
+  if (btn) btn.disabled = false;
+});
+window.addEventListener('appinstalled', () => {
+  const box = document.querySelector('#pwa-install-banner .box');
+  if (box) {
+    box.innerHTML =
+      '<h2>✅ インストールしました</h2>' +
+      '<p>次回から、タスクバーにはこのアプリ専用のアイコンで表示されます。' +
+      'メールアプリは「シンプル同期メール」のアイコン(スタートメニューにも入ります)から開いてください。' +
+      'このタブは閉じて構いません。</p>';
+  }
+});
+
+function showPwaInstallBanner() {
+  const standaloneMode = window.matchMedia('(display-mode: standalone)').matches;
+  const el = document.createElement('div');
+  el.id = 'pwa-install-banner';
+  el.innerHTML = `<div class="box">
+    <h2>📌 アプリとしてインストール</h2>
+    <p>${standaloneMode
+      ? 'この画面はすでにアプリとして開いています。インストール済みなら、次回からタスクバーに専用のアイコンで表示されます。'
+      : 'Chrome にアプリとしてインストールすると、タスクバーに Chrome ではなく「シンプル同期メール」専用のアイコンで表示されます。'}</p>
+    <p class="hint" id="pwa-install-hint">インストールの準備をしています…</p>
+    <div class="actions">
+      <button type="button" id="pwa-install-close">閉じる</button>
+      <button type="button" class="primary" id="pwa-install-now" disabled>インストール</button>
+    </div>
+  </div>`;
+  document.body.appendChild(el);
+  el.querySelector('#pwa-install-close').onclick = () => el.remove();
+  el.querySelector('#pwa-install-now').onclick = async () => {
+    if (!pwaInstallEvent) return;
+    const ev = pwaInstallEvent;
+    pwaInstallEvent = null;
+    el.querySelector('#pwa-install-now').disabled = true;
+    try {
+      await ev.prompt();
+    } catch {}
+  };
+  if (pwaInstallEvent) el.querySelector('#pwa-install-now').disabled = false;
+  // Chrome がインストール可能と判断しない(既にインストール済み・対応外ブラウザ)ときは手順を案内
+  setTimeout(() => {
+    const hint = document.querySelector('#pwa-install-hint');
+    if (!hint) return;
+    if (pwaInstallEvent) {
+      hint.textContent = '「インストール」を押すと Chrome の確認が出ます。';
+    } else {
+      hint.innerHTML =
+        'このブラウザでは自動のインストール案内が出ませんでした。すでにインストール済みか、Chrome 以外のブラウザです。<br>' +
+        'Chrome で手動で行う場合:<ol><li>アドレスバー右端の「インストール」アイコン(画面にモニターと矢印のマーク)を押す</li>' +
+        '<li>無ければ Chrome メニュー(⋮)→「キャスト、保存、共有」→「ページをアプリとしてインストール」</li></ol>';
+    }
+  }, 2500);
+}
+
 async function init() {
   const params = new URLSearchParams(location.search);
   state.standalone = params.get('standalone'); // 'msg' | 'compose' | null
   if (state.standalone) document.body.classList.add('standalone');
+  if (params.get('install') === '1') showPwaInstallBanner();
   loadUi();
   loadFoldersCache();
   applyLayout();

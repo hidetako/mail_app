@@ -1444,3 +1444,18 @@ body.dark #search-scope { background: var(--bg-pane); }
   background-color: var(--accent-light);
   color: var(--accent-text);
 }
+
+/* アプリとしてのインストール案内(?install=1 で開いたタブ) */
+#pwa-install-banner {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.55);
+}
+#pwa-install-banner .box {
+  background: var(--bg-pane); color: var(--text); border: 1px solid var(--border);
+  border-radius: 12px; padding: 22px 26px; max-width: 520px; width: calc(100% - 32px);
+  box-shadow: 0 8px 30px rgba(0,0,0,0.3); font-size: 14px; line-height: 1.7;
+}
+#pwa-install-banner h2 { margin: 0 0 8px; font-size: 17px; }
+#pwa-install-banner .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+#pwa-install-banner ol { margin: 8px 0 0 18px; padding: 0; }
