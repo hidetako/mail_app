@@ -1684,6 +1684,23 @@ function decryptJson(entry, password) {
   return JSON.parse(out.toString('utf8'));
 }
 
+// パスワード束の項目を {pass, ts} の形で取り出す(旧形式の文字列は束全体の時刻を使う)
+function bundleItem(bundle, key, bundleTs) {
+  const v = bundle?.[key];
+  if (!v) return null;
+  if (typeof v === 'string') return { pass: v, ts: bundleTs || 0 };
+  return v.pass ? { pass: v.pass, ts: v.ts || bundleTs || 0 } : null;
+}
+
+function normalizeBundle(bundle, bundleTs) {
+  const out = {};
+  for (const k of Object.keys(bundle || {})) {
+    const item = bundleItem(bundle, k, bundleTs);
+    if (item) out[k] = item;
+  }
+  return out;
+}
+
 // ローカルで同期対象データが変わったときに呼ぶ
 function markSync(section) {
   const config = loadConfig();
@@ -1990,14 +2007,16 @@ async function pullFromClient(client, viaAccount) {
       if (entry) {
         try {
           const bundle = decryptJson(entry, viaAccount.pass);
-          const remoteNewerPw = (entry.ts || 0) > (stamps.passwords || 0);
           let applied = false;
           for (const a of config.accounts) {
-            const p = bundle[accountSyncKey(a)];
-            if (!p || p === a.pass) continue;
-            // 未入力はいつでも埋める。入力済みの上書きはリモートが新しい場合のみ
-            if (!a.pass || remoteNewerPw) {
-              a.pass = p;
+            const item = bundleItem(bundle, accountSyncKey(a), entry.ts || 0);
+            if (!item || item.pass === a.pass) continue;
+            // 未入力はいつでも埋める。入力済みの上書きは、そのパスワードの方が新しい場合のみ
+            // (束ごとの新旧ではなくパスワード1つずつの新旧で決める。束ごとだと、古い
+            //  パスワードしか知らないPCの保存が新しいパスワードを押し戻してしまう)
+            if (!a.pass || item.ts > (a.passTs || 0)) {
+              a.pass = item.pass;
+              a.passTs = item.ts;
               applied = true;
             }
           }
@@ -2132,31 +2151,36 @@ async function pushToClient(client, account) {
         const out = { ...(remoteDoc?.passwords || {}) };
         const withPass = config.accounts.filter((a) => a.pass);
         if (!withPass.length) return out;
-        const bundle = Object.fromEntries(withPass.map((a) => [accountSyncKey(a), a.pass]));
         const localTs = localStamps.passwords || 0;
-        const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+        // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts}}。
+        // (以前の {key: 'pass'} 形式も読めるようにしてある)
+        const bundle = Object.fromEntries(
+          withPass.map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || localTs }])
+        );
+        const canon = (o) =>
+          JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k].pass, o[k].ts]));
         for (const t of getSyncAccounts()) {
           const key = accountSyncKey(t);
           const remoteEntry = out[key];
           const remoteTs = remoteEntry?.ts || 0;
-          // サーバー上の束(このPCが復号できるもの)と合わせて書き戻す。
-          // 丸ごと置き換えると、他のPCだけが知っているパスワードが束から消えて
-          // 新しいPCに届かなくなるため、知らない分は残し、重なる分は新しい方を採る
+          // サーバー上の束(このPCが復号できるもの)と1つずつ突き合わせ、新しい方を残す。
+          // 丸ごと置き換えると、他のPCだけが知っているパスワードが消えたり、
+          // 古いパスワードが新しいパスワードを押し戻したりするため
           let remoteBundle = null;
           if (remoteEntry) {
             try {
-              remoteBundle = decryptJson(remoteEntry, t.pass);
+              remoteBundle = normalizeBundle(decryptJson(remoteEntry, t.pass), remoteTs);
             } catch {
               remoteBundle = null; // 復号できない(経由アカウントのパスワード変更後など)
             }
           }
-          if (remoteEntry && !remoteBundle && localTs < remoteTs) continue; // 新しい束は触らない
-          const merged =
-            localTs >= remoteTs
-              ? { ...(remoteBundle || {}), ...bundle }
-              : { ...bundle, ...(remoteBundle || {}) };
+          const merged = { ...(remoteBundle || {}) };
+          for (const [k, v] of Object.entries(bundle)) {
+            if (!merged[k] || v.ts >= merged[k].ts) merged[k] = v;
+          }
           if (remoteBundle && canon(merged) === canon(remoteBundle)) continue; // 変化なし
-          out[key] = { ts: Math.max(localTs, remoteTs), ...encryptJson(merged, t.pass) };
+          const ts = Math.max(0, ...Object.values(merged).map((v) => v.ts || 0));
+          out[key] = { ts, ...encryptJson(merged, t.pass) };
         }
         return out;
       })(),
@@ -2501,6 +2525,11 @@ app.post('/api/accounts', async (req, res) => {
   const sigChanged = existing
     ? signature !== undefined && String(signature) !== (existing.signature || '')
     : Boolean(signature);
+  // 上書き(Object.assign)の前に判定する。後で比べると常に同じになり、
+  // 設定画面で入れ直したパスワードが他のPCへ送られなかった
+  const passChanged = Boolean(pass) && pass !== (existing?.pass || '');
+  if (passChanged) account.passTs = Date.now(); // このパスワードの更新時刻(1つずつ新旧を比べる)
+  else if (existing?.passTs) account.passTs = existing.passTs;
   if (existing) {
     Object.assign(existing, account);
   } else {
@@ -2512,7 +2541,7 @@ app.post('/api/accounts', async (req, res) => {
   );
   saveConfig(config);
   if (sigChanged) markSync('signatures');
-  if (pass && pass !== (existing?.pass || '')) markSync('passwords');
+  if (passChanged) markSync('passwords');
   markSync('accounts');
   // 使えるアカウントができたので、共有設定(アドレス帳など)をすぐ取り込む
   if (account.pass && !process.env.SYNC_DISABLED) {
@@ -2542,6 +2571,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
       .json({ error: `接続できませんでした: ${describeConnError(err, account)}` });
   }
   account.pass = pass;
+  account.passTs = Date.now();
   saveConfig(config);
   markSync('passwords');
   // 初ログイン直後に共有設定(アドレス帳など)をすぐ取り込む(5分の定期同期を待たない)

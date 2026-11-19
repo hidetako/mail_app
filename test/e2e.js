@@ -235,7 +235,7 @@ function startPop3(messages) {
         case 'PASS':
           pop3Auth.attempts++;
           socket.write(
-            !pop3Auth.reject && user === POP_USER && args[0] === POP_PASS
+            !pop3Auth.reject && user === POP_USER && args[0] === (pop3Auth.pass || POP_PASS)
               ? '+OK\r\n'
               : '-ERR [AUTH] Authentication failed.\r\n'
           );
@@ -5774,6 +5774,38 @@ async function imapCheck(fn) {
     await ip.close();
     const man86 = await httpJson(APP_PORT, '/manifest.json');
     assert(man86.id === '/' && man86.display === 'standalone' && man86.icons.length >= 2, 'アプリのマニフェストに id と大きなアイコンがある');
+
+    console.log('== 87. 変更したパスワードが他のPCへ届き、古いパスワードに押し戻されない ==');
+    const popA87 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === POP_USER);
+    const readPass = (dir) => {
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+      return (cfg.accounts.find((a) => a.email === POP_USER) || {}).pass;
+    };
+    // PC-I 側を先に「自分の方が新しい」状態にしておく(以前はこれで新しいパスワードが届かなかった)
+    await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    // サーバー(モック)側でパスワードが変わった → PC-A の設定画面で入れ直す(アカウント保存)
+    pop3Auth.pass = 'poppass-new';
+    const save87 = await httpJson(APP_PORT, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: popA87.id,
+        name: popA87.name,
+        email: POP_USER,
+        user: POP_USER,
+        pass: 'poppass-new',
+        type: 'pop3',
+        imap: { host: '127.0.0.1', port: POP3_PORT, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    assert(save87.ok === true && readPass(dataDir) === 'poppass-new', '設定画面からの入れ直しが保存される');
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    assert(readPass(dataDirI) === 'poppass-new', `入れ直したパスワードが他のPCへ届く (PC-I: ${readPass(dataDirI) === 'poppass-new' ? '新' : '旧のまま'})`);
+    // 古い方しか知らなかったPCが保存し直しても、新しいパスワードは押し戻されない
+    await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    assert(readPass(dataDir) === 'poppass-new' && readPass(dataDirI) === 'poppass-new', '往復しても新しいパスワードのまま');
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
