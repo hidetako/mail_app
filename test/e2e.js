@@ -5807,6 +5807,51 @@ async function imapCheck(fn) {
     await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
     assert(readPass(dataDir) === 'poppass-new' && readPass(dataDirI) === 'poppass-new', '往復しても新しいパスワードのまま');
 
+    console.log('== 88. 後からアドレス帳に登録した相手は、一覧の「通信相手」が登録名になる ==');
+    await imapCheck(async (client) => {
+      await client.append(
+        'INBOX',
+        `From: later@example.org\r\nTo: ${USER}\r\nSubject: Register later test\r\n` +
+          `Date: ${new Date(Date.now() + 60000).toUTCString()}\r\n\r\nname shows up after registering`,
+        []
+      );
+    });
+    await page.click('.tab[data-view="mail"]');
+    await page.evaluate(async () => {
+      state.searchQ = '';
+      state.unreadOnly = false;
+      state.listFilter = { flagged: false, needsReply: false };
+      state.ui.sort = { key: 'date', dir: 'desc' };
+      await selectAccount(state.accounts[0].id);
+    });
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("Register later test")', { timeout: 15000 });
+    const rowSel88 = '#list-items tr:has-text("Register later test")';
+    const corrBefore = await page.$eval(rowSel88, (tr) => tr.textContent);
+    assert(corrBefore.includes('later@example.org'), `登録前はアドレスで表示される (実際: ${corrBefore.slice(0, 60)})`);
+    await httpJson(APP_PORT, '/api/contacts', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'あとから 登録', email: 'later@example.org' }),
+    });
+    await page.evaluate(() => reloadContacts());
+    await page.waitForFunction(
+      () =>
+        [...document.querySelectorAll('#list-items tr')].some(
+          (tr) => tr.textContent.includes('Register later test') && tr.textContent.includes('あとから 登録')
+        ),
+      null,
+      { timeout: 10000 }
+    ).catch(() => {});
+    const corrAfter = await page.$eval(rowSel88, (tr) => tr.textContent);
+    assert(
+      corrAfter.includes('あとから 登録') && !corrAfter.includes('later@example.org'),
+      `登録すると一覧が登録名に置き換わる(再読み込み不要) (実際: ${corrAfter.slice(0, 60)})`
+    );
+    await page.click(rowSel88);
+    await page.waitForSelector('#preview-pane .from-name', { timeout: 10000 });
+    const headerName = await page.textContent('#preview-pane .from-name');
+    assert(headerName.includes('あとから 登録'), `メール表示のヘッダーも登録名になる (実際: ${headerName.trim()})`);
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

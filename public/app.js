@@ -343,9 +343,14 @@ function addrListHtml(addrText) {
     .filter(Boolean)
     .map((part) => {
       const email = extractEmail(part);
-      return `<span class="addr" data-email="${escapeHtml(email)}" data-name="${escapeHtml(
-        displayName(part)
-      )}" title="右クリックでアドレス帳の編集・登録など">${escapeHtml(prettyAddress(part))}</span>`;
+      // 登録済みの相手は登録名で表示(アドレスは添える)
+      const registered = contactNameFor(email);
+      const shown = registered
+        ? `${registered} <${email}>`
+        : prettyAddress(part);
+      return `<span class="addr${registered ? ' addr-known' : ''}" data-email="${escapeHtml(email)}" data-name="${escapeHtml(
+        registered || displayName(part)
+      )}" title="右クリックでアドレス帳の編集・登録など">${escapeHtml(shown)}</span>`;
     })
     .join(', ');
 }
@@ -1491,14 +1496,35 @@ async function toggleMark(msg, key) {
 
 // 一覧の「通信相手」に出す相手。自分が差出人のメール(送信済み・自分宛BCCの
 // 送信控え)は、自分の名前ではなく宛先を「→」付きで表示する
+// アドレス帳に登録済みなら登録名を返す(後から登録した相手も、一覧・ヘッダーに即反映)
+function contactNameFor(email) {
+  const key = String(email || '').toLowerCase();
+  if (!key) return '';
+  const c = (state.contacts || []).find((x) => (x.email || '').toLowerCase() === key);
+  return (c && c.name) || '';
+}
+
+// "名前 <a@x>, b@y" を、登録名 > メールの表示名 > アドレス の順で人が読める形にする
+function friendlyAddrText(addrText) {
+  return String(addrText || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const email = extractEmail(part);
+      return contactNameFor(email) || displayName(part) || email;
+    })
+    .join(', ');
+}
+
 function correspondentOf(msg) {
   const inSentBox = !state.unified && !state.special && state.mailboxSpecialUse === '\\Sent';
   const fromEmail = extractEmail(msg.from || '').toLowerCase();
   const fromMe =
     Boolean(fromEmail) &&
     state.accounts.some((a) => (a.email || '').toLowerCase() === fromEmail);
-  if ((inSentBox || fromMe) && msg.to) return `→ ${msg.to}`;
-  return msg.from;
+  if ((inSentBox || fromMe) && msg.to) return `→ ${friendlyAddrText(msg.to)}`;
+  return friendlyAddrText(msg.from);
 }
 
 function buildMessageRow(msg) {
@@ -4082,6 +4108,8 @@ $('#password-form').onsubmit = async (e) => {
 async function reloadContacts() {
   state.contacts = await api('/api/contacts');
   if (state.view === 'abook') renderContacts();
+  // 一覧の「通信相手」は登録名で表示しているので、登録・変更をすぐ反映する
+  if (state.loadedMessages?.length) renderList();
 }
 
 // アドレス帳のグループ名一覧
