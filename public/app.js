@@ -3930,6 +3930,21 @@ function renderSyncStatus(st) {
   }
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
+  if (st.update?.startup) {
+    const su = st.update.startup;
+    const when = fmtSyncTime(su.at);
+    lines.push(
+      su.result === 'updated'
+        ? `🚀 起動時の更新確認(${when}): v${su.from || '?'} → v${su.version} に更新しました`
+        : su.result === 'uptodate'
+          ? `🚀 起動時の更新確認(${when}): 最新版でした(v${su.version})`
+          : su.result === 'failed'
+            ? `⚠️ 起動時の更新確認(${when})に失敗: ${su.error}`
+            : su.result === 'disabled'
+              ? `🚀 起動時の更新確認(${when}): 無効(NO_UPDATE)`
+              : `🚀 起動時の更新確認(${when}): git が無いため行いません`
+    );
+  }
   if (st.update) {
     if (st.update.error) {
       lines.push(

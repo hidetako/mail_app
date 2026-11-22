@@ -87,6 +87,7 @@ async function version() {
       st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
     } catch {}
     assert(st && st.available === false && st.checkedAt > 0, '新しい版が無いときは「最新版」と記録される');
+    assert(st.startup && st.startup.result === 'uptodate' && st.startup.at > 0, `起動時の更新確認の結果が記録される (実際: ${JSON.stringify(st.startup)})`);
 
     // 配布元に新しい版(バージョンを上げただけ)を置く
     const pkgPath = path.join(work, 'package.json');
@@ -107,6 +108,7 @@ async function version() {
       st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
     } catch {}
     assert(st && st.appliedAt > 0 && st.available === false, '更新を取り込んだ時刻が記録される');
+    assert(st.startup && st.startup.result === 'updated' && st.startup.from && st.startup.version === newVersion, `深夜の更新も「v○→v○ に更新」として記録される (実際: ${JSON.stringify(st.startup)})`);
     assert(log.includes('更新を反映するため立ち上げ直します'), '立ち上げ直しの記録が残る');
   } finally {
     // MailApp-Stop と同じ手順で止める(pidファイルを消してから)

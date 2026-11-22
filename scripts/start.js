@@ -54,15 +54,29 @@ function git(args) {
   }).trim();
 }
 
-// 最新版に更新する。失敗しても起動は続ける。更新できたら true
+// 最新版に更新する。失敗しても起動は続ける。更新できたら true。
+// 結果は mailapp-update.json に残し、設定画面の「同期の状況」で確認できるようにする
+function readVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+  } catch {
+    return '';
+  }
+}
+
 function update() {
-  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return false;
+  if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) {
+    writeUpdateStatus({ startup: { at: Date.now(), result: 'disabled', version: readVersion() } });
+    return false;
+  }
   let before = '';
   try {
     before = git(['rev-parse', 'HEAD']);
   } catch {
+    writeUpdateStatus({ startup: { at: Date.now(), result: 'no-git', version: readVersion() } });
     return false; // git が無い・リポジトリでない
   }
+  const versionBefore = readVersion();
   console.log('更新を確認しています…');
   try {
     // npm install が書き換える package-lock.json は更新の邪魔になるので戻す
@@ -73,14 +87,26 @@ function update() {
   } catch (err) {
     const reason = String(err.stderr || err.message).split('\n').filter(Boolean).slice(-1)[0] || String(err.message);
     console.log(`更新はスキップしました(このまま起動します): ${reason}`);
-    writeUpdateStatus({ error: reason, checkedAt: Date.now() }); // 設定画面の「同期の状況」に出す
+    writeUpdateStatus({
+      error: reason,
+      checkedAt: Date.now(),
+      startup: { at: Date.now(), result: 'failed', error: reason, version: versionBefore },
+    }); // 設定画面の「同期の状況」に出す
     return false;
   }
   let after = before;
   try {
     after = git(['rev-parse', 'HEAD']);
   } catch {}
-  if (after === before) return false;
+  if (after === before) {
+    writeUpdateStatus({ startup: { at: Date.now(), result: 'uptodate', version: versionBefore } });
+    return false;
+  }
+  writeUpdateStatus({
+    startup: { at: Date.now(), result: 'updated', from: versionBefore, version: readVersion() },
+    available: false,
+    error: '',
+  });
   // 部品(依存パッケージ)が変わったときだけ npm install を走らせる
   let depsChanged = true;
   try {
