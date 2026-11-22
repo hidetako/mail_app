@@ -2059,8 +2059,10 @@ async function loadMessages(append = false) {
     if (reqId !== loadSeq) return; // 古い読み込みの失敗は表示しない
     if (!append) {
       if (state.loadedMessages?.length) {
-        // 取得できなくても、前回の内容は消さずに残す(圏外・サーバー停止時)
-        $('#page-info').textContent = '⚠️ 更新できませんでした(前回の内容を表示中)';
+        // 取得できなくても、前回の内容は消さずに残す(圏外・サーバー停止時)。
+        // 原因の1行目(認証失敗など)も添えて、何が起きたか分かるようにする
+        $('#page-info').textContent =
+          `⚠️ 更新できませんでした(前回の内容を表示中): ${String(err.message || '').split('\n')[0].slice(0, 120)}`;
       } else {
         tbody.innerHTML = `<tr><td colspan="7">⚠️ ${escapeHtml(err.message)}</td></tr>`;
       }

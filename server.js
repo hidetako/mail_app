@@ -4594,8 +4594,18 @@ app.get('/api/unread-counts', async (req, res) => {
 
 // エラーハンドラ
 app.use((err, req, res, next) => {
-  console.error(err.message);
-  res.status(err.status || 500).json({ error: err.message, code: err.code });
+  // IMAP のエラーは「Command failed」だけでは原因が分からないので、
+  // サーバーの応答文(認証失敗など)と対処を添えて返す
+  let message = err.message;
+  if (err.authenticationFailed || err.responseText || err.serverResponseCode) {
+    let account = null;
+    try {
+      account = req.query?.account ? getAccount(req.query.account) : null;
+    } catch {}
+    message = describeConnError(err, account);
+  }
+  console.error(message);
+  res.status(err.status || 500).json({ error: message, code: err.code });
 });
 
 // 既定のブラウザでURLを開く(NO_BROWSER=1 で抑止)
