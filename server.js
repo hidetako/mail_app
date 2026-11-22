@@ -2425,6 +2425,22 @@ function readUpdateStatus() {
   }
 }
 
+// 画面の「今すぐ更新」: 監視役(scripts/start.js)に更新と立ち上げ直しを頼む
+app.post('/api/update/now', (req, res) => {
+  const supervised = fs.existsSync(path.join(__dirname, 'mailapp-supervisor.pid'));
+  if (!supervised) {
+    return res.status(400).json({
+      error: '起動スクリプト(MailApp)経由で動いていないため、ここからは更新できません。MailApp を起動し直してください',
+    });
+  }
+  try {
+    fs.writeFileSync(path.join(__dirname, 'mailapp-update-request'), String(Date.now()));
+    res.json({ ok: true, version: APP_VERSION });
+  } catch (err) {
+    res.status(500).json({ error: `更新の依頼を書き込めませんでした: ${err.message}` });
+  }
+});
+
 app.get('/api/sync/status', (req, res) => {
   res.json({ ...syncStatus, hostname: os.hostname(), version: APP_VERSION, update: readUpdateStatus() });
 });

@@ -3953,14 +3953,59 @@ function renderSyncStatus(st) {
           '確認できるまで自動更新は行われません'
       );
     } else if (st.update.available === true) {
-      lines.push('🆕 新しい版があります(深夜 3〜5 時に自動で更新して立ち上げ直します。今すぐ反映するには MailApp を起動し直してください)');
+      lines.push('🆕 新しい版があります(深夜 3〜5 時に自動で更新します)。__UPDATE_NOW__');
     } else if (st.update.available === false && st.update.checkedAt) {
       lines.push(`✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`);
     } else {
       lines.push('🔄 更新の確認はまだです(起動から 10 分後、以後 1 時間ごとに確認します)');
     }
   }
-  el.innerHTML = lines.map((l) => escapeHtml(l)).join('<br>');
+  el.innerHTML = lines
+    .map((l) =>
+      escapeHtml(l).replace(
+        '__UPDATE_NOW__',
+        '<button type="button" id="update-now-btn" title="いま更新して本体を立ち上げ直します(数十秒)">⬇ 今すぐ更新して立ち上げ直す</button>'
+      )
+    )
+    .join('<br>');
+  const btn = el.querySelector('#update-now-btn');
+  if (btn) btn.onclick = () => updateNow(btn);
+}
+
+// 「今すぐ更新」: 監視役に頼み、版が変わったら画面を読み込み直す
+async function updateNow(btn) {
+  btn.disabled = true;
+  btn.textContent = '⬇ 更新しています…';
+  let before = '';
+  try {
+    before = (await api('/api/config')).version;
+    await api('/api/update/now', { method: 'POST' });
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+    btn.disabled = false;
+    btn.textContent = '⬇ 今すぐ更新して立ち上げ直す';
+    return;
+  }
+  toast('更新しています。本体を立ち上げ直したら画面を読み込み直します(数十秒)');
+  const started = Date.now();
+  const poll = setInterval(async () => {
+    try {
+      const v = (await api('/api/config')).version;
+      if (v && v !== before) {
+        clearInterval(poll);
+        toast(`v${v} に更新しました。画面を読み込み直します`);
+        setTimeout(() => location.reload(), 1200);
+      }
+    } catch {
+      // 立ち上げ直し中は応答が無い。待つ
+    }
+    if (Date.now() - started > 3 * 60 * 1000) {
+      clearInterval(poll);
+      btn.disabled = false;
+      btn.textContent = '⬇ 今すぐ更新して立ち上げ直す';
+      toast('⚠️ 3分たっても版が変わりません。アプリのフォルダの mailapp-start.log を確認してください');
+    }
+  }, 4000);
 }
 
 function renderAccountList(editId) {

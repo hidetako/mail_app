@@ -297,4 +297,29 @@ function supervise() {
   };
   setTimeout(check, Math.min(UPDATE_CHECK_MS, 10 * 60 * 1000));
   setInterval(check, UPDATE_CHECK_MS);
+
+  // 画面の「今すぐ更新」: 本体が mailapp-update-request を置いたら、時間帯に関係なく
+  // すぐ更新して立ち上げ直す(新しい版が無ければ確認結果だけ記録する)
+  const requestPath = path.join(root, 'mailapp-update-request');
+  setInterval(() => {
+    if (!fs.existsSync(requestPath) || !stillMine() || restartingForUpdate) return;
+    try {
+      fs.rmSync(requestPath, { force: true });
+    } catch {}
+    console.log('画面からの指示で更新を確認します…');
+    const updated = update();
+    const cur = (() => {
+      try {
+        return JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
+      } catch {
+        return {};
+      }
+    })();
+    writeUpdateStatus({ startup: { ...(cur.startup || {}), manual: true }, available: false, checkedAt: Date.now() });
+    if (!updated) return;
+    writeUpdateStatus({ appliedAt: Date.now() });
+    restartingForUpdate = true;
+    if (child && child.exitCode === null) child.kill();
+    else launch();
+  }, 5000);
 }

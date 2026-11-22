@@ -89,6 +89,14 @@ async function version() {
     assert(st && st.available === false && st.checkedAt > 0, '新しい版が無いときは「最新版」と記録される');
     assert(st.startup && st.startup.result === 'uptodate' && st.startup.at > 0, `起動時の更新確認の結果が記録される (実際: ${JSON.stringify(st.startup)})`);
 
+    // 画面の「今すぐ更新」(新しい版が無い場合): 確認だけ行い manual として記録される
+    fs.writeFileSync(path.join(app, 'mailapp-update-request'), String(Date.now()));
+    await sleep(7000);
+    try {
+      st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+    } catch {}
+    assert(st && st.startup?.manual === true && !fs.existsSync(path.join(app, 'mailapp-update-request')), `「今すぐ更新」の依頼を処理して記録する (実際: ${JSON.stringify(st?.startup)})`);
+
     // 配布元に新しい版(バージョンを上げただけ)を置く
     const pkgPath = path.join(work, 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
