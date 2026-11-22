@@ -5883,6 +5883,13 @@ async function imapCheck(fn) {
     );
     // Google 向けの判定(別アカウントで作ったアプリパスワード・通常パスワードの混同)
     const { explainFailure } = require('../lib/diagnose');
+    const netV = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'x', connectError: 'ETIMEDOUT' });
+    const tlsV = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'x', tlsError: 'handshake failed' });
+    const authV = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'x', loginOk: false, loginText: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' });
+    assert(
+      netV.kind === 'network' && tlsV.kind === 'network' && authV.kind === 'account',
+      '接続・TLS の失敗は「通信の問題(network)」、認証の失敗はアカウントの問題として区別される(全アカウント同時失敗をネットワーク断と見分けるため)'
+    );
     const gA = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'abcd efgh ijkl mnop', loginOk: false, loginText: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' });
     const gB = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'NormalPassword1', loginOk: false, loginText: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' });
     const gC = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'abcdefghijklmnop', loginOk: false, loginText: 'NO [ALERT] Application-specific password required' });

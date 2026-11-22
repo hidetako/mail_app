@@ -350,21 +350,20 @@ function noteAccountOk(account) {
   h.diagnosedAt = 0; // 次に失敗したときはすぐ診断し直す
 }
 
-function noteAccountFailure(account, err) {
-  if (!account?.id || !account.pass) return;
-  const h = healthOf(account.id);
-  if (!h.failing) h.since = Date.now();
-  h.failing = true;
-  const text = describeConnError(err, account).split('\n')[0];
-  const changed = text !== h.lastError;
-  h.lastError = text;
-  h.lastErrorAt = Date.now();
-  // 立て続けに失敗しても診断は一定間隔で1回だけ(診断自体が接続を試すため)。
-  // ただし失敗の内容が変わったときはすぐ診断し直す
-  if (h.diagnosing || (!changed && Date.now() - h.diagnosedAt < HEALTH_DIAG_INTERVAL_MS)) return;
+// このPC側の通信の問題(ネットワーク断・名前解決不可・接続拒否・TLS失敗)か。
+// 認証エラーと違い、全アカウントで同時に起き、つながれば何もしなくても直る
+function isNetworkError(err) {
+  const code = String(err?.code || '');
+  if (/^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE)$/.test(code)) return true;
+  if (/^(ERR_TLS_|ERR_SSL_|UNABLE_TO_|CERT_|DEPTH_ZERO|SELF_SIGNED)/.test(code)) return true;
+  const msg = String(err?.message || err || '');
+  return /socket hang up|getaddrinfo|handshake|ECONN|ETIMEDOUT|network|Connection not available|Connection closed/i.test(msg) && !isAuthError(err);
+}
+
+function runDiagnosis(account, h) {
   h.diagnosing = true;
   const { diagnoseAccount } = require('./lib/diagnose');
-  diagnoseAccount({
+  return diagnoseAccount({
     user: account.user,
     pass: account.pass,
     type: account.type,
@@ -374,22 +373,74 @@ function noteAccountFailure(account, err) {
     .then((r) => {
       h.diagnosis = r;
       h.diagnosedAt = Date.now();
+      if (r.verdict?.kind === 'network') h.network = true;
       console.log(`自動診断: ${account.email || account.user} → ${r.verdict?.title || '?'}`);
+      // 診断で受信・送信ともにログインできたなら、接続は回復している(つながるのを待っていた場合)
+      if (r.verdict?.severity === 'ok') noteAccountOk(account);
+      return r;
     })
     .catch((e) => {
       h.diagnosis = { checks: [], verdict: { title: `診断に失敗しました: ${e.message}`, severity: 'error', steps: [] } };
       h.diagnosedAt = Date.now();
+      return h.diagnosis;
     })
     .finally(() => {
       h.diagnosing = false;
     });
 }
 
+function noteAccountFailure(account, err) {
+  if (!account?.id || !account.pass) return;
+  const h = healthOf(account.id);
+  if (!h.failing) h.since = Date.now();
+  h.failing = true;
+  const text = describeConnError(err, account).split('\n')[0];
+  const changed = text !== h.lastError;
+  h.lastError = text;
+  h.lastErrorAt = Date.now();
+  h.network = isNetworkError(err);
+  // 立て続けに失敗しても診断は一定間隔で1回だけ(診断自体が接続を試すため)。
+  // ただし失敗の内容が変わったときはすぐ診断し直す
+  if (h.diagnosing || (!changed && Date.now() - h.diagnosedAt < HEALTH_DIAG_INTERVAL_MS)) return;
+  runDiagnosis(account, h);
+}
+
+// 通信の問題で失敗しているアカウントは、つながったかどうかを1分ごとに確かめる
+// (PC起動直後に Wi-Fi がまだつながっていない、などは放っておけば直るので、
+//  いつまでも「接続できません」を出し続けないため)。認証エラーは対象外(試し続けると
+//  ロックされることがあるため、10分ごとの診断に任せる)
+const HEALTH_RETRY_MS = Number(process.env.HEALTH_RETRY_MS) || 60 * 1000;
+setInterval(() => {
+  let config;
+  try {
+    config = loadConfig();
+  } catch {
+    return;
+  }
+  for (const a of config.accounts) {
+    const h = accountHealth.get(a.id);
+    if (!h?.failing || !h.network || h.diagnosing || !a.pass) continue;
+    if (Date.now() - h.diagnosedAt < HEALTH_RETRY_MS * 0.9) continue;
+    runDiagnosis(a, h).catch(() => {});
+  }
+}, HEALTH_RETRY_MS).unref();
+
 app.get('/api/health', (req, res) => {
   const config = loadConfig();
+  const withPass = config.accounts.filter((a) => a.pass);
+  const failing = withPass.filter((a) => accountHealth.get(a.id)?.failing);
+  // 全アカウントが「通信の問題」で同時に失敗 → このPCがインターネットにつながっていない
+  const networkDown =
+    withPass.length > 0 &&
+    failing.length === withPass.length &&
+    failing.every((a) => {
+      const h = accountHealth.get(a.id);
+      return h.network || h.diagnosis?.verdict?.kind === 'network';
+    });
   res.json({
     version: APP_VERSION,
     update: readUpdateStatus(), // 新しい版の案内と、本体が入れ替わったときの画面の読み込み直しに使う
+    networkDown,
     accounts: config.accounts
       .filter((a) => a.pass)
       .map((a) => {
@@ -402,6 +453,7 @@ app.get('/api/health', (req, res) => {
           since: h?.since || 0,
           lastError: h?.lastError || '',
           diagnosing: Boolean(h?.diagnosing),
+          network: Boolean(h?.failing && h.network),
           diagnosis: h?.failing ? h.diagnosis : null,
         };
       }),

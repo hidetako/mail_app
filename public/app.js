@@ -2656,11 +2656,24 @@ async function refreshBadges() {
 const healthDismissed = new Set(); // 「閉じる」した案内(同じ原因のうちは出さない)
 const healthOpen = new Set(); // 対処を展開中のアカウント
 
+let healthRetryTimer = null;
 async function refreshHealth() {
   if (state.standalone) return;
   const h = await api('/api/health');
+  const wasFailing = (state.health || []).some((a) => a.failing);
+  const wasNetworkDown = Boolean(state.networkDown);
   state.health = h.accounts || [];
+  state.networkDown = Boolean(h.networkDown);
   renderHealthBanner();
+  const nowFailing = state.health.some((a) => a.failing);
+  // 接続できないアカウントがある間は 30 秒ごとに確かめ、回復したら一覧を読み直す
+  // (PC起動直後にネットワークがまだつながっていない、などは放っておけば直る)
+  clearTimeout(healthRetryTimer);
+  if (nowFailing) healthRetryTimer = setTimeout(() => refreshHealth().catch(() => {}), 30 * 1000);
+  if (wasNetworkDown && wasFailing && !nowFailing) {
+    toast('接続が回復しました。最新のメールを確認します');
+    if (state.view === 'mail' && (state.accountId || state.unified) && !document.querySelector('dialog[open]')) loadMessages();
+  }
   state.update = h.update || null;
   renderUpdateBanner();
   // 本体が新しい版に入れ替わっていたら(深夜の更新・アイコンの押し直し・他の窓からの「今すぐ更新」)、
@@ -2708,6 +2721,24 @@ function renderHealthBanner() {
     return;
   }
   el.hidden = false;
+  // 全アカウントが同時に「通信の問題」で失敗 → アカウントではなくこのPCの接続の問題。1本にまとめて出す
+  if (state.networkDown) {
+    if (healthDismissed.has('network')) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.innerHTML = `<div class="health-item" data-id="network">
+      <span>📡</span><strong>インターネットに接続できていないようです</strong>
+      <span>(すべてのアカウントで接続に失敗。Wi-Fi/有線の接続を確認してください。つながれば 1 分以内に自動で回復します)</span>
+      <button type="button" class="health-close-btn" title="この案内を閉じる">閉じる</button>
+    </div>`;
+    el.querySelector('.health-close-btn').addEventListener('click', () => {
+      healthDismissed.add('network');
+      renderHealthBanner();
+    });
+    return;
+  }
   el.innerHTML = items
     .map((a) => {
       const v = a.diagnosis?.verdict;
