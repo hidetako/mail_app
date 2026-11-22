@@ -1995,8 +1995,9 @@ async function syncPull() {
           // 同期の暗号鍵はこのアカウントのパスワード自身。パスワードが変わると、
           // 新しいパスワードを他のPCから自動で受け取ることはできない(鍵が無いため)
           msg +=
-            '\n→ このアカウントのパスワード(アプリパスワード)を他のPCで変えた場合、新しいパスワードは自動では届きません。' +
-            'このPCの「⚙️ アカウント設定」で一度入れ直してください(入れ直せば他の設定の同期も再開します)';
+            '\n→ このアカウントのパスワード(アプリパスワード)を他のPCで変えた可能性があります。' +
+            '同期に使う他のアカウント(IMAP/Google)のどれか1つでもつながっていれば、新しいパスワードはそこから自動で届きます。' +
+            'どれもつながらない場合だけ、このPCの「⚙️ アカウント設定」でどれか1つを入れ直してください(残りは自動で届きます)';
         }
         result.errors.push(`${label}: ${msg}`);
         if (/秒以内に終わりません/.test(e.message)) {
@@ -2166,34 +2167,40 @@ async function pullFromClient(client, viaAccount) {
     }
     });
     await section('パスワード', async () => {
-    // パスワード(経由アカウント自身のパスワードで復号できた場合のみ)
-    if (doc.passwords && viaAccount?.pass) {
-      const entry = doc.passwords[accountSyncKey(viaAccount)];
-      if (entry) {
+    // パスワード束は経由アカウントごとに置かれ、それぞれそのアカウントのパスワードが鍵。
+    // このPCが鍵を持つ束は全部開けて取り込む(経由アカウント自身の束に限らない)。
+    // 経由アカウントのどれか1つでも正しいパスワードを知っていれば、残りのアカウントの
+    // パスワード(他の Google アカウント、GMO の POP3 など)は全部そこから届く
+    if (doc.passwords) {
+      let applied = false;
+      for (const keyAcc of config.accounts) {
+        if (!keyAcc.pass || isPop3(keyAcc)) continue;
+        const entry = doc.passwords[accountSyncKey(keyAcc)];
+        if (!entry) continue;
+        let bundle;
         try {
-          const bundle = decryptJson(entry, viaAccount.pass);
-          let applied = false;
-          for (const a of config.accounts) {
-            const item = bundleItem(bundle, accountSyncKey(a), entry.ts || 0);
-            if (!item || item.pass === a.pass) continue;
-            // 未入力はいつでも埋める。入力済みの上書きは、そのパスワードの方が新しい場合のみ
-            // (束ごとの新旧ではなくパスワード1つずつの新旧で決める。束ごとだと、古い
-            //  パスワードしか知らないPCの保存が新しいパスワードを押し戻してしまう)
-            if (!a.pass || item.ts > (a.passTs || 0)) {
-              a.pass = item.pass;
-              a.passTs = item.ts;
-              applied = true;
-            }
-          }
-          if (applied) {
-            // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
-            stamps.passwords = Date.now();
-            changed = true;
-            console.log('設定同期: 他のPCからパスワードを取り込みました');
-          }
+          bundle = decryptJson(entry, keyAcc.pass);
         } catch {
-          // 復号できない(古い形式・パスワード変更後など)場合は無視
+          continue; // 復号できない(古い形式・このPCのパスワードが古いなど)束は飛ばす
         }
+        for (const a of config.accounts) {
+          const item = bundleItem(bundle, accountSyncKey(a), entry.ts || 0);
+          if (!item || item.pass === a.pass) continue;
+          // 未入力はいつでも埋める。入力済みの上書きは、そのパスワードの方が新しい場合のみ
+          // (束ごとの新旧ではなくパスワード1つずつの新旧で決める。束ごとだと、古い
+          //  パスワードしか知らないPCの保存が新しいパスワードを押し戻してしまう)
+          if (!a.pass || item.ts > (a.passTs || 0)) {
+            a.pass = item.pass;
+            a.passTs = item.ts;
+            applied = true;
+          }
+        }
+      }
+      if (applied) {
+        // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
+        stamps.passwords = Date.now();
+        changed = true;
+        console.log(`設定同期: 他のPCからパスワードを取り込みました(${viaAccount?.email || viaAccount?.user} 経由)`);
       }
     }
     });
@@ -2338,6 +2345,11 @@ async function pushToClient(client, account) {
             } catch {
               remoteBundle = null; // 復号できない(経由アカウントのパスワード変更後など)
             }
+            // 復号できない束を作り直してよいのは、その経由アカウント自身で今まさに接続できた
+            // (=このPCの持つパスワードが正しいと分かった)ときだけ。古いパスワードしか
+            // 知らないPCが、新しいパスワードで暗号化された束を古い鍵で上書きしないため
+            // ただし、このPCでそのパスワードを入れ直したばかり(サーバー上の束より新しい)なら作り直す
+            if (!remoteBundle && accountSyncKey(account) !== key && (t.passTs || 0) <= remoteTs) continue;
           }
           const merged = { ...(remoteBundle || {}) };
           for (const [k, v] of Object.entries(bundle)) {

@@ -414,6 +414,7 @@ async function imapCheck(fn) {
   let appProcG = null;
   let appProcH = null;
   let appProcI = null;
+  let appProcJ = null;
   let imapServer2 = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
@@ -5810,6 +5811,98 @@ async function imapCheck(fn) {
     await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
     assert(readPass(dataDir) === 'poppass-new' && readPass(dataDirI) === 'poppass-new', '往復しても新しいパスワードのまま');
 
+    console.log('== 87b. 同期アカウントのどれか1つのパスワードが合っていれば、残りのパスワードは自動で届く ==');
+    // Google 2 アカウントのうち片方(USER2)のアプリパスワードが変わった状況を模擬する
+    const cfgA87b = await httpJson(APP_PORT, '/api/config');
+    const u2A = cfgA87b.accounts.find((a) => a.email === 'user2@example.org');
+    const readPassOf = (dir, email) => {
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+      return (cfg.accounts.find((a) => a.email === email) || {}).pass;
+    };
+    imapServer2.users['user2@example.org'].password = 'pass2-new'; // サーバー側で変わった
+    await httpJson(3990, '/api/sync/now', { method: 'POST' }).catch(() => {}); // PC-I はまだ旧パスワードのまま
+    // PC-A で USER2 だけ入れ直す
+    const save87b = await httpJson(APP_PORT, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: u2A.id,
+        name: u2A.name,
+        email: 'user2@example.org',
+        user: 'user2@example.org',
+        pass: 'pass2-new',
+        imap: { host: '127.0.0.1', port: 3141, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    assert(save87b.ok === true, 'PC-A で片方(USER2)の新しいパスワードを保存できる');
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    // 旧パスワードしか知らない PC-I が先に(取り込む前に)保存だけしても、新しい鍵で暗号化された束を壊さない
+    await httpJson(3990, '/api/contacts', { method: 'POST', body: JSON.stringify({ name: '束確認', email: 'bundle-check@example.co.jp' }) });
+    await new Promise((r) => setTimeout(r, 4000)); // 連絡先追加で予約された自動送信(2秒後)を待つ
+    const bundle87b = await imapCheck(async (client) => {
+      const lock = await client.getMailboxLock('SimpleSyncMail');
+      try {
+        const { simpleParser } = require('mailparser');
+        const msgs = [];
+        for await (const m of client.fetch('1:*', { uid: true, source: true })) msgs.push(m);
+        const last = msgs[msgs.length - 1];
+        const parsed = await simpleParser(last.source);
+        const att = (parsed.attachments || []).find((a) => a.filename === 'settings.json');
+        return JSON.parse(att.content.toString('utf8')).passwords;
+      } finally {
+        lock.release();
+      }
+    });
+    const decrypt87b = (entry, password) => {
+      const crypto = require('crypto');
+      const key = crypto.scryptSync(String(password), Buffer.from(entry.salt, 'base64'), 32);
+      const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(entry.iv, 'base64'));
+      d.setAuthTag(Buffer.from(entry.tag, 'base64'));
+      return JSON.parse(Buffer.concat([d.update(Buffer.from(entry.data, 'base64')), d.final()]).toString('utf8'));
+    };
+    let u2BundleOk = false;
+    try {
+      u2BundleOk = Boolean(decrypt87b(bundle87b['user2@example.org'], 'pass2-new'));
+    } catch {}
+    assert(u2BundleOk, '旧パスワードしか知らないPCが保存しても、新しいパスワードで暗号化された束は上書きされない');
+    // PC-I: USER2 は旧パスワードで失敗するが、USER 経由で新しいパスワードが届く
+    const syncI87b = await httpJson(3990, '/api/sync/now', { method: 'POST' });
+    assert(
+      readPassOf(dataDirI, 'user2@example.org') === 'pass2-new',
+      `もう片方のアカウント経由で新しいパスワードが届く (PC-I の USER2: ${readPassOf(dataDirI, 'user2@example.org') === 'pass2-new' ? '新' : '旧のまま'})`
+    );
+    const u2OnI87b = (await httpJson(3990, '/api/config')).accounts.find((a) => a.email === 'user2@example.org');
+    const listI87b = await httpJson(3990, `/api/messages?account=${u2OnI87b.id}&mailbox=INBOX`);
+    assert(Array.isArray(listI87b.messages || listI87b), '届いたパスワードで実際にそのアカウントに接続できる');
+    assert(
+      (syncI87b.errors || []).some((e) => /自動で届きます/.test(e)) || (syncI87b.errors || []).length === 0,
+      `失敗したアカウントの案内は「他のアカウント経由で自動で届く」になっている (実際: ${(syncI87b.errors || []).join(' / ').slice(0, 120) || 'エラーなし'})`
+    );
+    // 新しいPC(PC-J)に USER2 の新パスワードだけ入れても、残り(USER・POP3)のパスワードが届く
+    const dataDirJ = path.join(tmp, 'dataJ');
+    fs.mkdirSync(dataDirJ, { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'homeJ'), { recursive: true });
+    appProcJ = await startApp({ PORT: '3989', DATA_DIR: dataDirJ, HOME: path.join(tmp, 'homeJ'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+    await httpJson(3989, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: '別プロバイダ',
+        email: 'user2@example.org',
+        user: 'user2@example.org',
+        pass: 'pass2-new',
+        imap: { host: '127.0.0.1', port: 3141, secure: false },
+        smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+      }),
+    });
+    await httpJson(3989, '/api/sync/now', { method: 'POST' });
+    const cfgJ = await httpJson(3989, '/api/config');
+    const userOnJ = cfgJ.accounts.find((a) => a.email === USER);
+    const popOnJ = cfgJ.accounts.find((a) => a.email === POP_USER);
+    assert(
+      userOnJ?.hasPass === true && popOnJ?.hasPass === true && readPassOf(dataDirJ, USER) === PASS,
+      `新しいPCに1つだけ入れれば残りのパスワードも届く (USER: ${userOnJ?.hasPass ? '有' : '無'}, POP3: ${popOnJ?.hasPass ? '有' : '無'})`
+    );
+
     console.log('== 88. 後からアドレス帳に登録した相手は、一覧の「通信相手」が登録名になる ==');
     await imapCheck(async (client) => {
       await client.append(
@@ -5996,6 +6089,7 @@ async function imapCheck(fn) {
     if (appProcG) appProcG.kill();
     if (appProcH) appProcH.kill();
     if (appProcI) appProcI.kill();
+    if (appProcJ) appProcJ.kill();
     if (imapServer2) imapServer2.close();
     imapServer.close();
     smtpServer.close();
