@@ -388,6 +388,8 @@ function noteAccountFailure(account, err) {
 app.get('/api/health', (req, res) => {
   const config = loadConfig();
   res.json({
+    version: APP_VERSION,
+    update: readUpdateStatus(), // 新しい版の案内と、本体が入れ替わったときの画面の読み込み直しに使う
     accounts: config.accounts
       .filter((a) => a.pass)
       .map((a) => {

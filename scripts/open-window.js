@@ -1,11 +1,23 @@
-// すでに動いているアプリの画面を開くだけの小さな入口。
-// アイコンを2回目以降に押したとき、更新も再起動もせずここだけが走る。
+// すでに動いているアプリの画面を開く小さな入口。
+// アイコンを2回目以降に押したとき(窓を閉じてまた開いたとき)はここだけが走る。
+// 以前は画面を開くだけだったが、それだと裏で動き続けている本体が古い版のまま
+// 「立ち上げ直したのに更新されない」ように見える。そこで先に監視役へ
+// 「いま更新して」と頼み、新しい版で立ち上がってから画面を開く(数秒〜数十秒)。
 const { openBrowser } = require('../lib/open-browser');
+const { updateRunningApp } = require('../lib/request-update');
 
-const url = `http://localhost:${process.env.PORT || 3000}`;
-const how = openBrowser(url);
-console.log(
-  how === 'skipped'
-    ? 'すでに起動しています(画面は開きません)'
-    : `すでに起動しています。画面を開きました: ${url}`
-);
+const port = Number(process.env.PORT) || 3000;
+const url = `http://localhost:${port}`;
+
+(async () => {
+  const r = await updateRunningApp({ port, log: console.log });
+  if (r === 'updated') console.log('新しい版に更新しました。');
+  else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
+  else if (r === 'unsupported') console.log('監視役が古いため更新できません。「シンプル同期メール を停止」してから起動し直してください。');
+  const how = openBrowser(url);
+  console.log(
+    how === 'skipped'
+      ? 'すでに起動しています(画面は開きません)'
+      : `すでに起動しています。画面を開きました: ${url}`
+  );
+})();

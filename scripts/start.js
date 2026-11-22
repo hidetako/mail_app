@@ -14,6 +14,7 @@ const path = require('path');
 const readline = require('readline');
 const { execFileSync, spawnSync } = require('child_process');
 const { openBrowser } = require('../lib/open-browser');
+const { updateRunningApp } = require('../lib/request-update');
 
 const root = path.join(__dirname, '..');
 const lan = process.argv.includes('--lan');
@@ -148,7 +149,14 @@ function updateAvailable() {
   if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return { available: false };
   try {
     git(['fetch', '--quiet']);
-    return { available: git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']) };
+    const available = git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']);
+    let availableVersion = '';
+    if (available) {
+      try {
+        availableVersion = JSON.parse(git(['show', '@{u}:package.json'])).version || '';
+      } catch {}
+    }
+    return { available, availableVersion };
   } catch (err) {
     const reason = String(err.stderr || err.message).split('\n').filter(Boolean).slice(-1)[0] || String(err.message);
     console.log(`更新の確認に失敗しました(次回また確認します): ${reason}`);
@@ -213,6 +221,12 @@ function ask(question) {
 
 (async () => {
   if (await isRunning()) {
+    // 裏で動いている監視役に「いま更新して」と頼み、新しい版で立ち上がってから画面を開く
+    // (そうしないと「立ち上げ直したのに版が変わらない」ように見える)
+    const r = await updateRunningApp({ port, log: console.log });
+    if (r === 'updated') console.log('新しい版に更新しました。');
+    else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
+    else if (r === 'unsupported') console.log('監視役が古いため更新できません。MailApp-Stop.bat で止めてから起動し直してください。');
     console.log(`すでに起動しています → ${url} を開きます`);
     openBrowser(url);
     setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
@@ -286,11 +300,11 @@ function supervise() {
   writeUpdateStatus({ available: null, error: '', checkedAt: 0, startedAt: Date.now() }); // まだ確認していない
   const check = () => {
     if (!stillMine() || restartingForUpdate) return;
-    const { available, error } = updateAvailable();
-    writeUpdateStatus({ available, error: error || '', checkedAt: Date.now() });
+    const { available, availableVersion, error } = updateAvailable();
+    writeUpdateStatus({ available, availableVersion: availableVersion || '', error: error || '', checkedAt: Date.now() });
     if (!available || !inUpdateHours()) return;
     if (!update()) return; // 取り込めなかった(ネットワーク等)。次回また試す
-    writeUpdateStatus({ available: false, appliedAt: Date.now() });
+    writeUpdateStatus({ available: false, availableVersion: '', appliedAt: Date.now() });
     restartingForUpdate = true;
     if (child && child.exitCode === null) child.kill();
     else launch();
@@ -315,7 +329,7 @@ function supervise() {
         return {};
       }
     })();
-    writeUpdateStatus({ startup: { ...(cur.startup || {}), manual: true }, available: false, checkedAt: Date.now() });
+    writeUpdateStatus({ startup: { ...(cur.startup || {}), manual: true }, available: false, availableVersion: '', checkedAt: Date.now() });
     if (!updated) return;
     writeUpdateStatus({ appliedAt: Date.now() });
     restartingForUpdate = true;

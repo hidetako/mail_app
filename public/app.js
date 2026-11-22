@@ -2661,6 +2661,40 @@ async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h.accounts || [];
   renderHealthBanner();
+  state.update = h.update || null;
+  renderUpdateBanner();
+  // 本体が新しい版に入れ替わっていたら(深夜の更新・アイコンの押し直し・他の窓からの「今すぐ更新」)、
+  // 古い画面のまま使い続けないよう読み込み直す。書きかけ(ダイアログ)があるときは待つ
+  if (h.version && state.loadedVersion && h.version !== state.loadedVersion && !document.querySelector('dialog[open]')) {
+    toast(`v${h.version} に更新されました。画面を読み込み直します`);
+    setTimeout(() => location.reload(), 1500);
+  }
+}
+
+const updateDismissed = new Set(); // 「あとで」にした版(同じ版のうちは出さない)
+
+// 新しい版があるときの画面上部の案内(設定を開かなくても気づけるように)
+function renderUpdateBanner() {
+  const el = $('#update-banner');
+  if (!el) return;
+  const u = state.update;
+  const ver = u?.availableVersion || '';
+  if (!u || u.available !== true || updateDismissed.has(ver || '*') || updatingNow) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML =
+    `<span>🆕</span><strong>新しい版${ver ? ` v${escapeHtml(ver)}` : ''}があります</strong>` +
+    `<span>(いまは v${escapeHtml(state.loadedVersion || '?')}。放っておいても深夜 3〜5 時に更新します)</span>` +
+    '<button type="button" class="primary" id="update-banner-now" title="いま更新して本体を立ち上げ直します(数十秒)">⬇ 今すぐ更新して立ち上げ直す</button>' +
+    '<button type="button" id="update-banner-later">あとで</button>';
+  el.querySelector('#update-banner-now').onclick = (e) => updateNow(e.currentTarget);
+  el.querySelector('#update-banner-later').onclick = () => {
+    updateDismissed.add(ver || '*');
+    renderUpdateBanner();
+  };
 }
 
 function renderHealthBanner() {
@@ -3953,7 +3987,9 @@ function renderSyncStatus(st) {
           '確認できるまで自動更新は行われません'
       );
     } else if (st.update.available === true) {
-      lines.push('🆕 新しい版があります(深夜 3〜5 時に自動で更新します)。__UPDATE_NOW__');
+      lines.push(
+        `🆕 新しい版${st.update.availableVersion ? ` v${st.update.availableVersion}` : ''}があります(深夜 3〜5 時に自動で更新します)。__UPDATE_NOW__`
+      );
     } else if (st.update.available === false && st.update.checkedAt) {
       lines.push(`✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`);
     } else {
@@ -3973,6 +4009,7 @@ function renderSyncStatus(st) {
 }
 
 // 「今すぐ更新」: 監視役に頼み、版が変わったら画面を読み込み直す
+let updatingNow = false;
 async function updateNow(btn) {
   btn.disabled = true;
   btn.textContent = '⬇ 更新しています…';
@@ -3986,6 +4023,7 @@ async function updateNow(btn) {
     btn.textContent = '⬇ 今すぐ更新して立ち上げ直す';
     return;
   }
+  updatingNow = true;
   toast('更新しています。本体を立ち上げ直したら画面を読み込み直します(数十秒)');
   const started = Date.now();
   const poll = setInterval(async () => {
@@ -4001,6 +4039,7 @@ async function updateNow(btn) {
     }
     if (Date.now() - started > 3 * 60 * 1000) {
       clearInterval(poll);
+      updatingNow = false;
       btn.disabled = false;
       btn.textContent = '⬇ 今すぐ更新して立ち上げ直す';
       toast('⚠️ 3分たっても版が変わりません。アプリのフォルダの mailapp-start.log を確認してください');
@@ -5158,6 +5197,7 @@ async function init() {
   await reloadAiConfig();
   state.accounts = config.accounts;
   if (config.version) $('#app-version').textContent = `v${config.version}`;
+  state.loadedVersion = config.version || '';
 
   // 別ウィンドウ(メール表示)モード
   if (state.standalone === 'msg') {

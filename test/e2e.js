@@ -5940,6 +5940,39 @@ async function imapCheck(fn) {
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
 
+    console.log('== 91. 新しい版があると画面上部に版数つきで案内が出て、「あとで」で閉じられる ==');
+    // 監視役(scripts/start.js)が書く mailapp-update.json を本体のフォルダに置いて見せる
+    const updPath = path.join(__dirname, '..', 'mailapp-update.json');
+    const updBackup = fs.existsSync(updPath) ? fs.readFileSync(updPath) : null;
+    try {
+      fs.writeFileSync(updPath, JSON.stringify({ available: true, availableVersion: '9.9.9-test', checkedAt: Date.now() }));
+      const health91 = await httpJson(APP_PORT, '/api/health');
+      assert(
+        health91.version === verText.slice(1) && health91.update?.availableVersion === '9.9.9-test',
+        '/api/health が本体の版と新しい版の情報を返す(画面の読み込み直しと案内に使う)'
+      );
+      await page.evaluate(() => refreshHealth());
+      await page.waitForFunction(() => !document.querySelector('#update-banner').hidden, null, { timeout: 10000 });
+      const updText = await page.textContent('#update-banner');
+      assert(
+        /新しい版 v9\.9\.9-test/.test(updText) && updText.includes(verText) && /今すぐ更新して立ち上げ直す/.test(updText),
+        `上部に「新しい版 v○」と現在の版、「今すぐ更新」ボタンが出る (実際: ${updText.replace(/\s+/g, ' ').slice(0, 100)})`
+      );
+      await page.click('#update-banner-later');
+      await page.evaluate(() => refreshHealth());
+      await new Promise((r) => setTimeout(r, 500));
+      assert(await page.$eval('#update-banner', (el) => el.hidden), '「あとで」を押すと同じ版のうちは出てこない');
+      // 設定画面の「同期の状況」にも版数つきで出る
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings-dialog[open]');
+      await page.waitForFunction(() => /新しい版 v9\.9\.9-test/.test(document.querySelector('#sync-status')?.textContent || ''), null, { timeout: 10000 });
+      assert(true, '「同期の状況」にも新しい版の版数が出る');
+      await page.click('#settings-dialog .cancel');
+    } finally {
+      if (updBackup) fs.writeFileSync(updPath, updBackup);
+      else fs.rmSync(updPath, { force: true });
+    }
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

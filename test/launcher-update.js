@@ -40,7 +40,7 @@ async function version() {
   fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(app, 'node_modules'), 'junction');
   // まだコミットしていない手元の変更も試せるように、変更中のファイルは複製へ写す
   for (const line of git(ROOT, ['status', '--porcelain']).split('\n')) {
-    const m = line.match(/^ ?[MA]M? (.+)$/);
+    const m = line.match(/^(?: ?[MA]M?|\?\?) (.+)$/); // 変更したファイルと、まだ追加していない新しいファイル
     if (!m) continue;
     const rel = m[1];
     if (rel === 'package.json' || rel === 'package-lock.json') continue;
@@ -54,71 +54,47 @@ async function version() {
   }
   const dataDir = path.join(tmp, 'data');
   fs.mkdirSync(dataDir);
-  console.log('== 起動しっぱなしのPCが深夜に新しい版へ更新される ==');
-  const sup = spawn(process.execPath, [path.join(app, 'scripts', 'start.js')], {
-    cwd: app,
-    env: {
-      ...process.env,
-      PORT: String(PORT),
-      DATA_DIR: dataDir,
-      HOME: tmp,
-      NO_BROWSER: '1',
-      SYNC_DISABLED: '1',
-      NO_UPDATE: '',
-      MAILAPP_UPDATE_CHECK_MS: '2000', // 2秒ごとに確認
-      MAILAPP_UPDATE_HOURS: '0-24', // いつでも取り込んでよい
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let log = '';
-  sup.stdout.on('data', (d) => (log += d));
-  sup.stderr.on('data', (d) => (log += d));
-  try {
-    let v0 = null;
-    for (let i = 0; i < 60 && !v0; i++) {
-      await sleep(1000);
-      v0 = await version();
+  const statusPath = path.join(app, 'mailapp-update.json');
+  const readStatus = () => {
+    try {
+      return JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+    } catch {
+      return null;
     }
-    assert(Boolean(v0), `起動スクリプト経由で本体が起動する (v${v0})`);
-    const statusPath = path.join(app, 'mailapp-update.json');
-    await sleep(3000);
-    let st = null;
-    try {
-      st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-    } catch {}
-    assert(st && st.available === false && st.checkedAt > 0, '新しい版が無いときは「最新版」と記録される');
-    assert(st.startup && st.startup.result === 'uptodate' && st.startup.at > 0, `起動時の更新確認の結果が記録される (実際: ${JSON.stringify(st.startup)})`);
-
-    // 画面の「今すぐ更新」(新しい版が無い場合): 確認だけ行い manual として記録される
-    fs.writeFileSync(path.join(app, 'mailapp-update-request'), String(Date.now()));
-    await sleep(7000);
-    try {
-      st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-    } catch {}
-    assert(st && st.startup?.manual === true && !fs.existsSync(path.join(app, 'mailapp-update-request')), `「今すぐ更新」の依頼を処理して記録する (実際: ${JSON.stringify(st?.startup)})`);
-
-    // 配布元に新しい版(バージョンを上げただけ)を置く
-    const pkgPath = path.join(work, 'package.json');
+  };
+  const baseEnv = {
+    ...process.env,
+    PORT: String(PORT),
+    DATA_DIR: dataDir,
+    HOME: tmp,
+    NO_BROWSER: '1',
+    SYNC_DISABLED: '1',
+    NO_UPDATE: '',
+    MAILAPP_UPDATE_CHECK_MS: '2000', // 2秒ごとに確認
+  };
+  // 配布元に新しい版(バージョンを上げただけ)を置く
+  const pkgPath = path.join(work, 'package.json');
+  const pushBump = () => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    const newVersion = pkg.version.replace(/\d+$/, (n) => String(Number(n) + 1)) + '-test';
-    pkg.version = newVersion;
+    const m = pkg.version.match(/^(.*?)(\d+)(-test)?$/);
+    pkg.version = `${m[1]}${Number(m[2]) + 1}-test`;
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
     git(work, ['commit', '-qam', 'test: bump version']);
     git(work, ['push', '-q', 'origin', branch]);
-
-    let v1 = v0;
-    for (let i = 0; i < 40 && v1 !== newVersion; i++) {
-      await sleep(1000);
-      v1 = (await version()) || v1;
-    }
-    assert(v1 === newVersion, `新しい版を取り込んで本体が立ち上げ直される (v${v0} → v${v1})`);
-    try {
-      st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-    } catch {}
-    assert(st && st.appliedAt > 0 && st.available === false, '更新を取り込んだ時刻が記録される');
-    assert(st.startup && st.startup.result === 'updated' && st.startup.from && st.startup.version === newVersion, `深夜の更新も「v○→v○ に更新」として記録される (実際: ${JSON.stringify(st.startup)})`);
-    assert(log.includes('更新を反映するため立ち上げ直します'), '立ち上げ直しの記録が残る');
-  } finally {
+    return pkg.version;
+  };
+  const startSupervisor = (hours) => {
+    const sup = spawn(process.execPath, [path.join(app, 'scripts', 'start.js')], {
+      cwd: app,
+      env: { ...baseEnv, MAILAPP_UPDATE_HOURS: hours },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    sup.log = '';
+    sup.stdout.on('data', (d) => (sup.log += d));
+    sup.stderr.on('data', (d) => (sup.log += d));
+    return sup;
+  };
+  const stopSupervisor = async (sup) => {
     // MailApp-Stop と同じ手順で止める(pidファイルを消してから)
     try {
       fs.rmSync(path.join(app, 'mailapp-supervisor.pid'), { force: true });
@@ -131,7 +107,103 @@ async function version() {
       } catch {}
       await sleep(500);
     }
-    if (failures || process.env.DEBUG_LOG) console.log(log.split('\n').slice(-30).join('\n'));
+    await sleep(500);
+  };
+  const waitVersion = async (want, tries = 40) => {
+    let v = null;
+    for (let i = 0; i < tries && v !== want; i++) {
+      await sleep(1000);
+      v = (await version()) || v;
+    }
+    return v;
+  };
+  const logs = [];
+  console.log('== 新しい版があっても深夜以外は取り込まず、アイコンの押し直し(open-window)で更新される ==');
+  let sup = startSupervisor('25-25'); // 自動では決して取り込まない時間帯
+  try {
+    let v0 = null;
+    for (let i = 0; i < 60 && !v0; i++) {
+      await sleep(1000);
+      v0 = await version();
+    }
+    assert(Boolean(v0), `起動スクリプト経由で本体が起動する (v${v0})`);
+    await sleep(3000);
+    let st = readStatus();
+    assert(st && st.available === false && st.checkedAt > 0, '新しい版が無いときは「最新版」と記録される');
+    assert(st.startup && st.startup.result === 'uptodate' && st.startup.at > 0, `起動時の更新確認の結果が記録される (実際: ${JSON.stringify(st.startup)})`);
+
+    // 画面の「今すぐ更新」(新しい版が無い場合): 確認だけ行い manual として記録される
+    fs.writeFileSync(path.join(app, 'mailapp-update-request'), String(Date.now()));
+    await sleep(7000);
+    st = readStatus();
+    assert(st && st.startup?.manual === true && !fs.existsSync(path.join(app, 'mailapp-update-request')), `「今すぐ更新」の依頼を処理して記録する (実際: ${JSON.stringify(st?.startup)})`);
+
+    const newVersion = pushBump();
+    for (let i = 0; i < 15 && readStatus()?.available !== true; i++) await sleep(1000);
+    st = readStatus();
+    assert(st?.available === true && st.availableVersion === newVersion, `新しい版があることと、その版数が記録される (実際: ${JSON.stringify({ available: st?.available, availableVersion: st?.availableVersion })})`);
+    await sleep(3000);
+    assert((await version()) === v0, '深夜以外は勝手に取り込まない');
+
+    // アイコンの押し直し: open-window.js が監視役に更新を頼み、新しい版で立ち上がってから画面を開く
+    const ow = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], {
+      cwd: app,
+      env: baseEnv,
+      encoding: 'utf8',
+      timeout: 120 * 1000,
+    });
+    assert(ow.includes('新しい版に更新しました') && ow.includes('すでに起動しています'), `open-window が更新してから画面を開く (出力: ${ow.trim().split('\n').join(' / ')})`);
+    assert((await version()) === newVersion, `open-window の後は新しい版で動いている (v${v0} → v${newVersion})`);
+    st = readStatus();
+    assert(st?.startup?.result === 'updated' && st.startup.manual === true && st.available === false && !st.availableVersion, `手動更新の結果が記録され「新しい版あり」が消える (実際: ${JSON.stringify(st?.startup)})`);
+
+    // すでに最新なら open-window はすぐ画面を開く
+    const ow2 = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], {
+      cwd: app,
+      env: baseEnv,
+      encoding: 'utf8',
+      timeout: 60 * 1000,
+    });
+    assert(!ow2.includes('更新しました') && ow2.includes('すでに起動しています'), '最新版なら open-window は画面を開くだけ');
+
+    // 監視役がいない(pid ファイルが無い)ときは待たずに画面を開く
+    const pidBackup = fs.readFileSync(path.join(app, 'mailapp-supervisor.pid'), 'utf8');
+    fs.rmSync(path.join(app, 'mailapp-supervisor.pid'));
+    const t = Date.now();
+    const ow3 = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], {
+      cwd: app,
+      env: baseEnv,
+      encoding: 'utf8',
+      timeout: 60 * 1000,
+    });
+    fs.writeFileSync(path.join(app, 'mailapp-supervisor.pid'), pidBackup);
+    assert(Date.now() - t < 5000 && ow3.includes('すでに起動しています') && !fs.existsSync(path.join(app, 'mailapp-update-request')), '監視役がいなければ待たずに画面を開く');
+  } finally {
+    logs.push(sup.log);
+    await stopSupervisor(sup);
+  }
+
+  console.log('== 起動しっぱなしのPCが深夜に新しい版へ更新される ==');
+  sup = startSupervisor('0-24'); // いつでも取り込んでよい
+  try {
+    let v0 = null;
+    for (let i = 0; i < 60 && !v0; i++) {
+      await sleep(1000);
+      v0 = await version();
+    }
+    assert(Boolean(v0), `2回目の起動も本体が起動する (v${v0})`);
+    await sleep(3000);
+    const newVersion = pushBump();
+    const v1 = await waitVersion(newVersion);
+    assert(v1 === newVersion, `新しい版を取り込んで本体が立ち上げ直される (v${v0} → v${v1})`);
+    const st = readStatus();
+    assert(st && st.appliedAt > 0 && st.available === false, '更新を取り込んだ時刻が記録される');
+    assert(st.startup && st.startup.result === 'updated' && st.startup.from && st.startup.version === newVersion, `深夜の更新も「v○→v○ に更新」として記録される (実際: ${JSON.stringify(st.startup)})`);
+    assert(sup.log.includes('更新を反映するため立ち上げ直します'), '立ち上げ直しの記録が残る');
+  } finally {
+    logs.push(sup.log);
+    await stopSupervisor(sup);
+    if (failures || process.env.DEBUG_LOG) console.log(logs.map((l) => l.split('\n').slice(-30).join('\n')).join('\n----\n'));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
   console.log(`\n結果: 失敗 ${failures}`);
