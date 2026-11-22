@@ -1833,7 +1833,15 @@ async function syncPull() {
         result.via.push(label);
         if (changed) result.changed = true;
       } catch (e) {
-        result.errors.push(`${label}: ${describeConnError(e, account)}`);
+        let msg = describeConnError(e, account);
+        if (isAuthError(e)) {
+          // 同期の暗号鍵はこのアカウントのパスワード自身。パスワードが変わると、
+          // 新しいパスワードを他のPCから自動で受け取ることはできない(鍵が無いため)
+          msg +=
+            '\n→ このアカウントのパスワード(アプリパスワード)を他のPCで変えた場合、新しいパスワードは自動では届きません。' +
+            'このPCの「⚙️ アカウント設定」で一度入れ直してください(入れ直せば他の設定の同期も再開します)';
+        }
+        result.errors.push(`${label}: ${msg}`);
         if (/秒以内に終わりません/.test(e.message)) {
           // 固まった接続は捨てて、次回は張り直す
           const entry = imapPool.get(`${account.id}|sync`);
