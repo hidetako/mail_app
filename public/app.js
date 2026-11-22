@@ -2648,6 +2648,66 @@ async function refreshBadges() {
     state.drafts = drafts;
     renderFolderPane();
   } catch {}
+  refreshHealth().catch(() => {});
+}
+
+// ---- 接続できないアカウントの自動診断(画面上部の案内) ----
+// 本体が接続・認証に失敗したアカウントを覚えて裏で診断している。その結果を出す
+const healthDismissed = new Set(); // 「閉じる」した案内(同じ原因のうちは出さない)
+const healthOpen = new Set(); // 対処を展開中のアカウント
+
+async function refreshHealth() {
+  if (state.standalone) return;
+  const h = await api('/api/health');
+  state.health = h.accounts || [];
+  renderHealthBanner();
+}
+
+function renderHealthBanner() {
+  const el = $('#health-banner');
+  if (!el) return;
+  const failing = (state.health || []).filter((a) => a.failing);
+  const items = failing.filter((a) => !healthDismissed.has(`${a.id}:${a.diagnosis?.verdict?.title || a.lastError}`));
+  if (!items.length) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = items
+    .map((a) => {
+      const v = a.diagnosis?.verdict;
+      const title = v ? v.title : a.diagnosing ? '原因を診断しています…' : a.lastError || '接続できません';
+      const open = healthOpen.has(a.id);
+      return `<div class="health-item" data-id="${escapeHtml(a.id)}">
+        <span>⚠️</span><strong>${escapeHtml(a.name)}</strong> に接続できません: <span>${escapeHtml(title)}</span>
+        ${v?.steps?.length ? `<button type="button" class="health-steps-btn">${open ? '対処を隠す' : '対処を見る'}</button>` : ''}
+        <button type="button" class="health-settings-btn">⚙️ 設定を開く</button>
+        <button type="button" class="health-close-btn" title="この案内を閉じる(原因が変われば再表示)">閉じる</button>
+        ${open && v?.steps?.length ? `<ol class="health-steps">${v.steps.map((st) => `<li>${escapeHtml(st)}</li>`).join('')}</ol>` : ''}
+      </div>`;
+    })
+    .join('');
+  for (const row of el.querySelectorAll('.health-item')) {
+    const id = row.dataset.id;
+    const acc = items.find((a) => a.id === id);
+    row.querySelector('.health-steps-btn')?.addEventListener('click', () => {
+      if (healthOpen.has(id)) healthOpen.delete(id);
+      else healthOpen.add(id);
+      renderHealthBanner();
+    });
+    row.querySelector('.health-settings-btn').addEventListener('click', () => {
+      openSettings(id);
+      if (acc?.diagnosis) {
+        $('#diag-result').hidden = false;
+        renderDiagnosis(acc.diagnosis);
+      }
+    });
+    row.querySelector('.health-close-btn').addEventListener('click', () => {
+      healthDismissed.add(`${id}:${acc?.diagnosis?.verdict?.title || acc?.lastError}`);
+      renderHealthBanner();
+    });
+  }
 }
 
 // ---- 新着デスクトップ通知 ----

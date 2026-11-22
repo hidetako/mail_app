@@ -5469,12 +5469,14 @@ async function imapCheck(fn) {
     pop3Auth.attempts = 0;
     const list79a = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
     assert(
-      (list79a.messages || []).length > 0 && pop3Auth.attempts === 1,
+      (list79a.messages || []).length > 0 && pop3Auth.attempts >= 1,
       `拒否されても取り込み済みのメールは表示できる (試行 ${pop3Auth.attempts} 回)`
     );
+    await new Promise((r) => setTimeout(r, 1500)); // 初回の失敗で裏の自動診断が1回ログインを試すのを待つ
+    const base79 = pop3Auth.attempts;
     await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
     assert(
-      pop3Auth.attempts === 1,
+      pop3Auth.attempts === base79,
       `休止中はサーバーに再試行しない(失敗の繰り返しでロックされないように) (試行 ${pop3Auth.attempts} 回)`
     );
     const save79 = await fetch(`http://localhost:${APP_PORT}/api/accounts`, {
@@ -5497,12 +5499,13 @@ async function imapCheck(fn) {
     );
     await new Promise((r) => setTimeout(r, 3500));
     await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
-    assert(pop3Auth.attempts === 3, `休止が明けたら再試行する (試行 ${pop3Auth.attempts} 回)`);
+    await new Promise((r) => setTimeout(r, 500));
+    assert(pop3Auth.attempts === base79 + 2, `休止が明けたら再試行する(保存時の接続テスト分を含む) (試行 ${pop3Auth.attempts} 回)`);
     pop3Auth.reject = false; // サーバー側が復旧
     await new Promise((r) => setTimeout(r, 3500));
     const list79b = await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
     assert(
-      (list79b.messages || []).length > 0 && pop3Auth.attempts === 4,
+      (list79b.messages || []).length > 0 && pop3Auth.attempts === base79 + 3,
       `復旧後は通常どおり受信できる (試行 ${pop3Auth.attempts} 回)`
     );
 
@@ -5901,6 +5904,37 @@ async function imapCheck(fn) {
       `保存に失敗すると設定画面に診断結果と対処が自動で出る (実際: ${diagText.replace(/\s+/g, ' ').slice(0, 120)})`
     );
     await page.click('#settings-dialog .cancel');
+
+    console.log('== 90. 接続できないアカウントは自動で診断され、画面上部に原因と対処が出る ==');
+    pop3Auth.reject = true; // サーバー側でパスワードが拒否される状態
+    await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`); // 受信に失敗 → 自動診断が走る
+    let health90 = null;
+    for (let i = 0; i < 40; i++) {
+      health90 = await httpJson(APP_PORT, '/api/health');
+      const a = health90.accounts.find((x) => x.id === popAccA79.id);
+      if (a?.failing && a.diagnosis) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const popHealth = health90.accounts.find((x) => x.id === popAccA79.id);
+    assert(
+      popHealth?.failing === true && popHealth.diagnosis?.verdict?.steps?.length > 0 && /拒否/.test(popHealth.diagnosis.verdict.title),
+      `受信に失敗したアカウントは自動で診断される (実際: ${popHealth?.diagnosis?.verdict?.title})`
+    );
+    await page.evaluate(() => refreshHealth());
+    await page.waitForFunction(() => !document.querySelector('#health-banner').hidden, null, { timeout: 10000 });
+    const bannerText = await page.textContent('#health-banner');
+    assert(/に接続できません/.test(bannerText) && /拒否/.test(bannerText), `画面上部に「接続できません」と原因が出る (実際: ${bannerText.replace(/\s+/g, ' ').slice(0, 80)})`);
+    await page.click('#health-banner .health-steps-btn');
+    const stepsCount = await page.$$eval('#health-banner .health-steps li', (els) => els.length);
+    assert(stepsCount > 0, `「対処を見る」で手順が展開される (${stepsCount} 項目)`);
+    // 復旧したら案内は消える
+    pop3Auth.reject = false;
+    await new Promise((r) => setTimeout(r, 3500)); // 認証失敗後の休止(テストでは3秒)が明けるのを待つ
+    await httpJson(APP_PORT, `/api/messages?account=${popAccA79.id}&mailbox=INBOX`);
+    await page.evaluate(() => refreshHealth());
+    await page.waitForFunction(() => document.querySelector('#health-banner').hidden, null, { timeout: 10000 }).catch(() => {});
+    const hidden90 = await page.$eval('#health-banner', (el) => el.hidden);
+    assert(hidden90 === true, '接続が回復すると案内は自動で消える');
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');

@@ -324,16 +324,107 @@ async function pooledImapClient(account, lane = 'main') {
   return client;
 }
 
+// ---- アカウントごとの接続状態と自動診断 ----
+// 接続・認証に失敗したアカウントを覚えておき、裏で自動診断(lib/diagnose.js)を走らせる。
+// 画面は /api/health を見て、失敗中のアカウントと原因・対処を上部に出す
+const accountHealth = new Map(); // accountId → { failing, since, lastError, lastErrorAt, diagnosis, diagnosedAt, diagnosing }
+const HEALTH_DIAG_INTERVAL_MS = Number(process.env.HEALTH_DIAG_INTERVAL_MS) || 10 * 60 * 1000;
+
+function healthOf(accountId) {
+  let h = accountHealth.get(accountId);
+  if (!h) {
+    h = { failing: false, since: 0, lastError: '', lastErrorAt: 0, diagnosis: null, diagnosedAt: 0, diagnosing: false };
+    accountHealth.set(accountId, h);
+  }
+  return h;
+}
+
+function noteAccountOk(account) {
+  if (!account?.id) return;
+  const h = healthOf(account.id);
+  if (h.failing) console.log(`接続が回復しました: ${account.email || account.user}`);
+  h.failing = false;
+  h.since = 0;
+  h.lastError = '';
+  h.diagnosis = null;
+  h.diagnosedAt = 0; // 次に失敗したときはすぐ診断し直す
+}
+
+function noteAccountFailure(account, err) {
+  if (!account?.id || !account.pass) return;
+  const h = healthOf(account.id);
+  if (!h.failing) h.since = Date.now();
+  h.failing = true;
+  const text = describeConnError(err, account).split('\n')[0];
+  const changed = text !== h.lastError;
+  h.lastError = text;
+  h.lastErrorAt = Date.now();
+  // 立て続けに失敗しても診断は一定間隔で1回だけ(診断自体が接続を試すため)。
+  // ただし失敗の内容が変わったときはすぐ診断し直す
+  if (h.diagnosing || (!changed && Date.now() - h.diagnosedAt < HEALTH_DIAG_INTERVAL_MS)) return;
+  h.diagnosing = true;
+  const { diagnoseAccount } = require('./lib/diagnose');
+  diagnoseAccount({
+    user: account.user,
+    pass: account.pass,
+    type: account.type,
+    imap: account.imap,
+    smtp: account.smtp,
+  })
+    .then((r) => {
+      h.diagnosis = r;
+      h.diagnosedAt = Date.now();
+      console.log(`自動診断: ${account.email || account.user} → ${r.verdict?.title || '?'}`);
+    })
+    .catch((e) => {
+      h.diagnosis = { checks: [], verdict: { title: `診断に失敗しました: ${e.message}`, severity: 'error', steps: [] } };
+      h.diagnosedAt = Date.now();
+    })
+    .finally(() => {
+      h.diagnosing = false;
+    });
+}
+
+app.get('/api/health', (req, res) => {
+  const config = loadConfig();
+  res.json({
+    accounts: config.accounts
+      .filter((a) => a.pass)
+      .map((a) => {
+        const h = accountHealth.get(a.id);
+        return {
+          id: a.id,
+          name: a.name || a.email || a.user,
+          email: a.email || a.user,
+          failing: Boolean(h?.failing),
+          since: h?.since || 0,
+          lastError: h?.lastError || '',
+          diagnosing: Boolean(h?.diagnosing),
+          diagnosis: h?.failing ? h.diagnosis : null,
+        };
+      }),
+  });
+});
+
 async function withImapAccount(account, fn, lane = 'main') {
   try {
     const client = await pooledImapClient(account, lane);
-    return await fn(client, account);
+    const r = await fn(client, account);
+    noteAccountOk(account);
+    return r;
   } catch (err) {
     // アプリ由来のエラー(404など)はそのまま。接続切れの可能性だけ張り直して1回再試行
     if (err.status) throw err;
     imapPool.delete(`${account.id}|${lane}`);
-    const client = await pooledImapClient(account, lane);
-    return await fn(client, account);
+    try {
+      const client = await pooledImapClient(account, lane);
+      const r = await fn(client, account);
+      noteAccountOk(account);
+      return r;
+    } catch (err2) {
+      if (!err2.status) noteAccountFailure(account, err2);
+      throw err2;
+    }
   }
 }
 
@@ -485,10 +576,12 @@ function pop3Refresh(account) {
     try {
       const { remaining, deduped } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
       pop3AuthFailedAt.delete(account.id);
+      noteAccountOk(account);
       if (remaining > 0) schedulePop3Backfill(account);
       // 付け替えた識別子で既読状態を他のPCにも届ける(index 保存後に送る)
       if (deduped > 0) setTimeout(() => markSync('pop3'), 500);
     } catch (err) {
+      noteAccountFailure(account, err);
       if (isAuthError(err)) {
         pop3AuthFailedAt.set(account.id, Date.now());
         console.log(
@@ -2566,6 +2659,7 @@ app.post('/api/accounts', async (req, res) => {
     }
   }
   pop3AuthFailedAt.delete(account.id); // 接続できたので休止を解除
+  if (account.pass) noteAccountOk(account); // 保存時の接続テストが通った
   const sigChanged = existing
     ? signature !== undefined && String(signature) !== (existing.signature || '')
     : Boolean(signature);
@@ -2617,6 +2711,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
   account.pass = pass;
   account.passTs = Date.now();
   saveConfig(config);
+  noteAccountOk(account);
   markSync('passwords');
   // 初ログイン直後に共有設定(アドレス帳など)をすぐ取り込む(5分の定期同期を待たない)
   if (!process.env.SYNC_DISABLED) {
