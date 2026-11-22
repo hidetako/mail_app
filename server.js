@@ -2378,6 +2378,42 @@ function isLoopbackRequest(req) {
 
 const OPEN_WITH_EXTS = ['pdf'];
 
+// 接続の自動診断: 保存前の入力内容(またはパスワード空欄なら保存済みの値)で、
+// 名前解決・接続・ログイン・SMTP を順に調べ、原因と対処を返す
+const { diagnoseAccount } = require('./lib/diagnose');
+app.post('/api/accounts/diagnose', async (req, res) => {
+  const b = req.body || {};
+  const config = loadConfig();
+  const existing = b.id ? config.accounts.find((a) => a.id === b.id) : null;
+  const user = String(b.user || b.email || existing?.user || '').trim();
+  const pass = String(b.pass || '') || existing?.pass || '';
+  if (!user || !b.imap?.host) return res.status(400).json({ error: 'メールアドレスと受信サーバーを入力してください' });
+  if (!pass) return res.status(400).json({ error: 'パスワードを入力してください' });
+  const acc = {
+    user,
+    pass,
+    type: b.type === 'pop3' ? 'pop3' : 'imap',
+    imap: {
+      host: String(b.imap.host).trim(),
+      port: Number(b.imap.port) || (b.type === 'pop3' ? 995 : 993),
+      secure: b.imap.secure !== undefined ? Boolean(b.imap.secure) : ![143, 110].includes(Number(b.imap.port)),
+    },
+    smtp: b.smtp?.host
+      ? {
+          host: String(b.smtp.host).trim(),
+          port: Number(b.smtp.port) || 465,
+          secure: b.smtp.secure !== undefined ? Boolean(b.smtp.secure) : Number(b.smtp.port) === 465,
+        }
+      : null,
+  };
+  try {
+    const result = await diagnoseAccount(acc);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: `診断に失敗しました: ${err.message}` });
+  }
+});
+
 app.get('/api/open-with', (req, res) => {
   res.json({ openWith: loadConfig().openWith || {}, localClient: isLoopbackRequest(req) });
 });

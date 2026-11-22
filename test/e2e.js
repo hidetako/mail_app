@@ -5852,6 +5852,56 @@ async function imapCheck(fn) {
     const headerName = await page.textContent('#preview-pane .from-name');
     assert(headerName.includes('あとから 登録'), `メール表示のヘッダーも登録名になる (実際: ${headerName.trim()})`);
 
+    console.log('== 89. 接続の自動診断: 段階ごとの結果と対処がその場で出る ==');
+    const diagBody = (pass, port = IMAP_PORT) => ({
+      name: '診断',
+      email: USER,
+      user: USER,
+      pass,
+      type: 'imap',
+      imap: { host: '127.0.0.1', port, secure: false },
+      smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false },
+    });
+    const dOk = await httpJson(APP_PORT, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify(diagBody(PASS)) });
+    assert(
+      dOk.verdict?.severity === 'ok' && dOk.checks.every((c) => c.ok) && dOk.checks.some((c) => /IMAP ログイン/.test(c.name)),
+      `正しい設定なら全段階 ✅ (実際: ${dOk.verdict?.title})`
+    );
+    const dBad = await httpJson(APP_PORT, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify(diagBody('wrong-pass')) });
+    const loginCheck = dBad.checks.find((c) => /IMAP ログイン/.test(c.name));
+    assert(
+      loginCheck && loginCheck.ok === false && /NO/.test(loginCheck.detail) && dBad.verdict.severity === 'error' && dBad.verdict.steps.length > 0 && /拒否/.test(dBad.verdict.title),
+      `パスワード違いはログイン段階で止まり、サーバーの返答と対処が出る (実際: ${loginCheck?.detail} / ${dBad.verdict?.title})`
+    );
+    const dPort = await httpJson(APP_PORT, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify(diagBody(PASS, 3999 + 70)) });
+    assert(
+      /接続できません/.test(dPort.verdict?.title || '') && dPort.checks.some((c) => !c.ok && /接続/.test(c.name)),
+      `ポート違いは接続段階で止まる (実際: ${dPort.verdict?.title})`
+    );
+    // Google 向けの判定(別アカウントで作ったアプリパスワード・通常パスワードの混同)
+    const { explainFailure } = require('../lib/diagnose');
+    const gA = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'abcd efgh ijkl mnop', loginOk: false, loginText: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' });
+    const gB = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'NormalPassword1', loginOk: false, loginText: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' });
+    const gC = explainFailure({ recvHost: 'imap.gmail.com', user: 'x@example.com', pass: 'abcdefghijklmnop', loginOk: false, loginText: 'NO [ALERT] Application-specific password required' });
+    assert(
+      gA.steps.some((t) => t.includes('別の Google アカウント')) && gB.steps.some((t) => t.includes('英字16文字')) && /アプリパスワードが必要/.test(gC.title),
+      'Google の典型的な失敗(別アカウントのアプリパスワード・通常パスワード・アプリパスワード必須)を言い分ける'
+    );
+    // 画面: 保存に失敗したら自動で診断結果が出る
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.click('#account-list .acc');
+    await page.fill('#cfg-pass', 'wrong-pass');
+    await page.click('#settings-form button.primary');
+    await page.waitForFunction(() => document.querySelector('#diag-result .verdict'), null, { timeout: 60000 });
+    const diagText = await page.textContent('#diag-result');
+    const diagHasVerdict = await page.$eval('#diag-result .verdict', (el) => el.querySelectorAll('li').length > 0 || /問題は見つかりません/.test(el.textContent));
+    assert(
+      /診断結果/.test(diagText) && diagHasVerdict,
+      `保存に失敗すると設定画面に診断結果と対処が自動で出る (実際: ${diagText.replace(/\s+/g, ' ').slice(0, 120)})`
+    );
+    await page.click('#settings-dialog .cancel');
+
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);

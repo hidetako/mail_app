@@ -1459,3 +1459,16 @@ body.dark #search-scope { background: var(--bg-pane); }
 #pwa-install-banner h2 { margin: 0 0 8px; font-size: 17px; }
 #pwa-install-banner .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 #pwa-install-banner ol { margin: 8px 0 0 18px; padding: 0; }
+
+/* 接続の自動診断 */
+#diag-result { margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; background: var(--bg-pane); }
+#diag-result h3 { margin: 0 0 6px; font-size: 13px; }
+#diag-result ul.checks { list-style: none; margin: 0 0 8px; padding: 0; }
+#diag-result ul.checks li { padding: 2px 0; }
+#diag-result ul.checks .detail { color: var(--text-dim); margin-left: 6px; word-break: break-all; }
+#diag-result .verdict { border-left: 4px solid var(--accent); padding: 6px 10px; border-radius: 4px; background: var(--accent-light); }
+#diag-result .verdict.error { border-left-color: #c0392b; background: rgba(192, 57, 43, 0.08); }
+#diag-result .verdict.warn { border-left-color: #d68910; background: rgba(214, 137, 16, 0.1); }
+#diag-result .verdict.ok { border-left-color: #1e8449; background: rgba(30, 132, 73, 0.1); }
+#diag-result .verdict ol { margin: 6px 0 0 18px; padding: 0; }
+#diag-result .verdict li { margin: 3px 0; line-height: 1.6; }

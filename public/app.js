@@ -3800,6 +3800,7 @@ function openSettings(editId = null) {
   renderAccountList(editId);
   fillSettingsForm(editId ? state.accounts.find((a) => a.id === editId) : null);
   fillOpenWithForm();
+  $('#diag-result').hidden = true;
   // 他の画面で変えた設定も拾えるよう、開くたびに読み直す
   api('/api/open-with')
     .then((r) => {
@@ -3969,36 +3970,72 @@ function updateAvatarPreview(acc) {
 $('#cfg-avatar-color').oninput = () => updateAvatarPreview();
 $('#cfg-avatar-text').oninput = () => updateAvatarPreview();
 
+// 設定画面の入力内容(アカウント1件分)。保存と診断で共通
+function settingsFormPayload() {
+  const user = $('#cfg-user').value.trim();
+  return {
+    id: $('#cfg-id').value || undefined,
+    name: $('#cfg-name').value.trim(),
+    email: user,
+    user,
+    type: $('#cfg-recv-type').value,
+    pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
+    signature: $('#cfg-signature').value.trim(),
+    avatarColor: $('#cfg-avatar-color').value,
+    avatarText: $('#cfg-avatar-text').value.trim(),
+    imap: {
+      host: $('#cfg-imap-host').value.trim(),
+      port: $('#cfg-imap-port').value,
+      secure: $('#cfg-imap-sec').value === 'ssl',
+    },
+    smtp: {
+      host: $('#cfg-smtp-host').value.trim(),
+      port: $('#cfg-smtp-port').value,
+      secure: $('#cfg-smtp-sec').value === 'ssl',
+    },
+  };
+}
+
+// 接続の自動診断: 結果(どの段階で何が返ったか)と、原因・対処をその場に出す
+async function runDiagnosis() {
+  const box = $('#diag-result');
+  box.hidden = false;
+  box.innerHTML = '<h3>🩺 接続を診断しています…</h3><p class="hint">名前解決 → 接続 → ログイン → 送信サーバー の順に調べます(最長 1 分ほど)</p>';
+  try {
+    const r = await api('/api/accounts/diagnose', { method: 'POST', body: JSON.stringify(settingsFormPayload()) });
+    renderDiagnosis(r);
+    return r;
+  } catch (err) {
+    box.innerHTML = `<h3>🩺 診断できませんでした</h3><p class="error">${escapeHtml(err.message)}</p>`;
+    return null;
+  }
+}
+
+function renderDiagnosis(r) {
+  const box = $('#diag-result');
+  const checks = (r.checks || [])
+    .map(
+      (c) =>
+        `<li>${c.ok ? '✅' : '❌'} ${escapeHtml(c.name)}${c.detail ? `<span class="detail">${escapeHtml(c.detail)}</span>` : ''}</li>`
+    )
+    .join('');
+  const v = r.verdict || { title: '', steps: [], severity: 'error' };
+  box.innerHTML =
+    `<h3>🩺 診断結果</h3><ul class="checks">${checks}</ul>` +
+    `<div class="verdict ${escapeHtml(v.severity || 'error')}"><strong>${escapeHtml(v.title)}</strong>` +
+    (v.steps?.length ? `<ol>${v.steps.map((st) => `<li>${escapeHtml(st)}</li>`).join('')}</ol>` : '') +
+    `</div>`;
+}
+
+$('#diag-btn').onclick = () => runDiagnosis();
+
 $('#settings-form').onsubmit = async (e) => {
   e.preventDefault();
   const errEl = $('#settings-error');
   errEl.textContent = '接続テスト中…';
+  $('#diag-result').hidden = true;
   try {
-    const user = $('#cfg-user').value.trim();
-    await api('/api/accounts', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: $('#cfg-id').value || undefined,
-        name: $('#cfg-name').value.trim(),
-        email: user,
-        user,
-        type: $('#cfg-recv-type').value,
-        pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
-        signature: $('#cfg-signature').value.trim(),
-        avatarColor: $('#cfg-avatar-color').value,
-        avatarText: $('#cfg-avatar-text').value.trim(),
-        imap: {
-          host: $('#cfg-imap-host').value.trim(),
-          port: $('#cfg-imap-port').value,
-          secure: $('#cfg-imap-sec').value === 'ssl',
-        },
-        smtp: {
-          host: $('#cfg-smtp-host').value.trim(),
-          port: $('#cfg-smtp-port').value,
-          secure: $('#cfg-smtp-sec').value === 'ssl',
-        },
-      }),
-    });
+    await api('/api/accounts', { method: 'POST', body: JSON.stringify(settingsFormPayload()) });
     $('#settings-dialog').close();
     toast('アカウントを保存しました');
     await reloadConfig();
@@ -4006,6 +4043,10 @@ $('#settings-form').onsubmit = async (e) => {
     pullSharedSettings(); // かんたん設定・新規登録の直後に共有設定を取り込む
   } catch (err) {
     errEl.textContent = err.message;
+    // 接続・認証で失敗したら、その場で自動診断して原因と対処を示す
+    if (/接続できませんでした|認証に失敗|Command failed|ECONN|ENOTFOUND|timeout|タイムアウト/i.test(err.message)) {
+      runDiagnosis();
+    }
   }
 };
 

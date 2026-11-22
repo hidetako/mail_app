@@ -273,12 +273,14 @@
           <input type="checkbox" id="notify-toggle"> 🔔 新着通知
         </label>
         <button type="button" id="account-delete-btn" class="danger" hidden>削除</button>
+        <button type="button" id="diag-btn" title="いま入力している内容で、名前解決・接続・ログイン・送信サーバーを順に調べ、原因と対処を表示します">🩺 接続を診断</button>
         <button type="button" id="sync-now-btn" title="他のPCとの設定同期をすぐに実行">🔄 今すぐ同期</button>
         <div class="spacer"></div>
         <button type="button" class="cancel">閉じる</button>
         <button type="submit" class="primary">接続して保存</button>
       </div>
       <p class="error" id="settings-error"></p>
+      <div id="diag-result" hidden></div>
     </form>
   </dialog>
 
