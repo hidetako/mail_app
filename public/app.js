@@ -2700,7 +2700,7 @@ function renderUpdateBanner() {
   el.hidden = false;
   el.innerHTML =
     `<span>🆕</span><strong>新しい版${ver ? ` v${escapeHtml(ver)}` : ''}があります</strong>` +
-    `<span>(いまは v${escapeHtml(state.loadedVersion || '?')}。放っておいても深夜 3〜5 時に更新します)</span>` +
+    `<span>(いまは v${escapeHtml(state.loadedVersion || '?')}。画面を閉じて 15 分たつか深夜 3〜5 時になれば自動で更新します)</span>` +
     '<button type="button" class="primary" id="update-banner-now" title="いま更新して本体を立ち上げ直します(数十秒)">⬇ 今すぐ更新して立ち上げ直す</button>' +
     '<button type="button" id="update-banner-later">あとで</button>';
   el.querySelector('#update-banner-now').onclick = (e) => updateNow(e.currentTarget);
@@ -4019,7 +4019,7 @@ function renderSyncStatus(st) {
       );
     } else if (st.update.available === true) {
       lines.push(
-        `🆕 新しい版${st.update.availableVersion ? ` v${st.update.availableVersion}` : ''}があります(深夜 3〜5 時に自動で更新します)。__UPDATE_NOW__`
+        `🆕 新しい版${st.update.availableVersion ? ` v${st.update.availableVersion}` : ''}があります(画面を閉じて 15 分たつか深夜 3〜5 時に自動で更新します)。__UPDATE_NOW__`
       );
     } else if (st.update.available === false && st.update.checkedAt) {
       lines.push(`✅ アプリは最新版です(確認: ${fmtSyncTime(st.update.checkedAt)})`);

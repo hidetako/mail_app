@@ -169,6 +169,31 @@ function inUpdateHours() {
   return h >= UPDATE_HOUR_FROM && h < UPDATE_HOUR_TO;
 }
 
+// 画面を閉じて放置している(この時間以上、画面からの操作が無い)なら深夜を待たずに更新してよい。
+// 深夜に PC が眠っている・窓を閉じて開き直すだけで立ち上げ直さない、という使い方でも
+// 新しい版が届くようにするため
+const IDLE_UPDATE_MS = Number(process.env.MAILAPP_IDLE_UPDATE_MS) || 15 * 60 * 1000;
+function idleLongEnough() {
+  return new Promise((resolve) => {
+    const req = require('http').get({ host: '127.0.0.1', port, path: '/api/idle', timeout: 3000 }, (res) => {
+      let body = '';
+      res.on('data', (d) => (body += d));
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(body).idleMs >= IDLE_UPDATE_MS);
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
 // 初回起動(まだ node_modules が無い)なら、必要な部品を取り込む。
 // 以前のバッチにはあった確認で、Node 化のときに抜けていた
 function ensureDeps() {
@@ -298,11 +323,23 @@ function supervise() {
 
   // 実行中の更新確認(起動直後は起動時の更新が済んでいるので、少し待ってから)
   writeUpdateStatus({ available: null, error: '', checkedAt: 0, startedAt: Date.now() }); // まだ確認していない
-  const check = () => {
-    if (!stillMine() || restartingForUpdate) return;
-    const { available, availableVersion, error } = updateAvailable();
-    writeUpdateStatus({ available, availableVersion: availableVersion || '', error: error || '', checkedAt: Date.now() });
-    if (!available || !inUpdateHours()) return;
+  let checking = false;
+  const check = async () => {
+    if (!stillMine() || restartingForUpdate || checking) return;
+    checking = true;
+    try {
+      const { available, availableVersion, error } = updateAvailable();
+      writeUpdateStatus({ available, availableVersion: availableVersion || '', error: error || '', checkedAt: Date.now() });
+      if (!available) return;
+      // 深夜か、画面を閉じて放置しているときだけ取り込む(使っている最中に止めない)
+      if (!inUpdateHours() && !(await idleLongEnough())) return;
+      if (!stillMine() || restartingForUpdate) return;
+      applyUpdate();
+    } finally {
+      checking = false;
+    }
+  };
+  const applyUpdate = () => {
     if (!update()) return; // 取り込めなかった(ネットワーク等)。次回また試す
     writeUpdateStatus({ available: false, availableVersion: '', appliedAt: Date.now() });
     restartingForUpdate = true;
@@ -311,6 +348,14 @@ function supervise() {
   };
   setTimeout(check, Math.min(UPDATE_CHECK_MS, 10 * 60 * 1000));
   setInterval(check, UPDATE_CHECK_MS);
+  // 新しい版があると分かっている間は、放置に入ったら早めに(1分ごとに見て)取り込む
+  setInterval(() => {
+    let st = {};
+    try {
+      st = JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
+    } catch {}
+    if (st.available === true) check();
+  }, Math.min(UPDATE_CHECK_MS, 60 * 1000));
 
   // 画面の「今すぐ更新」: 本体が mailapp-update-request を置いたら、時間帯に関係なく
   // すぐ更新して立ち上げ直す(新しい版が無ければ確認結果だけ記録する)

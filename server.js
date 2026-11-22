@@ -65,6 +65,16 @@ try {
 const app = express();
 app.use(express.json({ limit: '30mb' }));
 
+// 画面(ブラウザ)から最後に使われた時刻。監視役(scripts/start.js)が「画面を閉じて放置している
+// 間なら深夜を待たずに更新してよい」と判断するのに使う。起動時点を最後の操作として扱う
+let lastUiRequestAt = Date.now();
+app.use((req, res, next) => {
+  // /api/idle は監視役の問い合わせ、/api/config は更新待ちの版確認にも使うので操作に数えない
+  if (req.path.startsWith('/api/') && req.path !== '/api/idle' && req.path !== '/api/config') lastUiRequestAt = Date.now();
+  next();
+});
+app.get('/api/idle', (req, res) => res.json({ idleMs: Date.now() - lastUiRequestAt, lastUiRequestAt }));
+
 // LAN公開時(HOST=0.0.0.0)の認証。LAN_PIN 設定時のみ有効。
 // ログイン画面+セッションCookie方式(curl等向けにBasic認証も併用可)
 const SESSIONS_PATH = () => path.join(DATA_DIR, 'sessions.json');

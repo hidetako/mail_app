@@ -83,10 +83,11 @@ async function version() {
     git(work, ['push', '-q', 'origin', branch]);
     return pkg.version;
   };
-  const startSupervisor = (hours) => {
+  const uiRequest = () => fetch(`http://127.0.0.1:${PORT}/api/drafts`).then((r) => r.json()).catch(() => null); // 画面からの操作に相当
+  const startSupervisor = (hours, idleMs = 20 * 1000) => {
     const sup = spawn(process.execPath, [path.join(app, 'scripts', 'start.js')], {
       cwd: app,
-      env: { ...baseEnv, MAILAPP_UPDATE_HOURS: hours },
+      env: { ...baseEnv, MAILAPP_UPDATE_HOURS: hours, MAILAPP_IDLE_UPDATE_MS: String(idleMs) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     sup.log = '';
@@ -138,12 +139,14 @@ async function version() {
     st = readStatus();
     assert(st && st.startup?.manual === true && !fs.existsSync(path.join(app, 'mailapp-update-request')), `「今すぐ更新」の依頼を処理して記録する (実際: ${JSON.stringify(st?.startup)})`);
 
+    await uiRequest(); // 画面を使っている最中
     const newVersion = pushBump();
     for (let i = 0; i < 15 && readStatus()?.available !== true; i++) await sleep(1000);
     st = readStatus();
     assert(st?.available === true && st.availableVersion === newVersion, `新しい版があることと、その版数が記録される (実際: ${JSON.stringify({ available: st?.available, availableVersion: st?.availableVersion })})`);
+    await uiRequest();
     await sleep(3000);
-    assert((await version()) === v0, '深夜以外は勝手に取り込まない');
+    assert((await version()) === v0, '使っている最中(深夜以外)は勝手に取り込まない');
 
     // アイコンの押し直し: open-window.js が監視役に更新を頼み、新しい版で立ち上がってから画面を開く
     const ow = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], {
@@ -166,6 +169,13 @@ async function version() {
     });
     assert(!ow2.includes('更新しました') && ow2.includes('すでに起動しています'), '最新版なら open-window は画面を開くだけ');
 
+    // 画面を閉じて放置(テストでは20秒操作なし)すれば、深夜を待たずに取り込む
+    const idleVersion = pushBump();
+    const vIdle = await waitVersion(idleVersion, 60);
+    assert(vIdle === idleVersion, `画面を閉じて放置していれば深夜を待たずに取り込む (v${newVersion} → v${vIdle})`);
+    st = readStatus();
+    assert(st?.startup?.result === 'updated' && st.startup.version === idleVersion && !st.startup.manual, `放置中の更新も記録される (実際: ${JSON.stringify(st?.startup)})`);
+
     // 監視役がいない(pid ファイルが無い)ときは待たずに画面を開く
     const pidBackup = fs.readFileSync(path.join(app, 'mailapp-supervisor.pid'), 'utf8');
     fs.rmSync(path.join(app, 'mailapp-supervisor.pid'));
@@ -184,7 +194,7 @@ async function version() {
   }
 
   console.log('== 起動しっぱなしのPCが深夜に新しい版へ更新される ==');
-  sup = startSupervisor('0-24'); // いつでも取り込んでよい
+  sup = startSupervisor('0-24', 60 * 60 * 1000); // いつでも取り込んでよい(放置判定は効かせない)
   try {
     let v0 = null;
     for (let i = 0; i < 60 && !v0; i++) {
