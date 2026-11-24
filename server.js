@@ -4338,25 +4338,93 @@ async function resolveForwardAttachments(forwardFrom) {
   }));
 }
 
+// ---- 二重送信の防止 ----
+// 同じメールが 2 回送られる経路を全部ふさぐ:
+//  - 同じ作成画面からの送り直し(ボタンの二度押し・通信の切れ目での再送): 作成画面ごとの sendId で見分ける
+//  - 別の窓・別の経路からの同じ内容: 宛先・件名・本文・添付の指紋が 2 分以内に一致したら止める
+//  - 送信中(SMTP 応答待ち)にもう一度来た場合: 送信中として止める
+// 記録は sent-log.json に残し(本文は残さない)、本体を立ち上げ直しても効く
+const SENT_LOG_PATH = path.join(DATA_DIR, 'sent-log.json');
+const SEND_DEDUPE_ID_MS = 10 * 60 * 1000; // 同じ sendId は 10 分間
+const SEND_DEDUPE_FP_MS = 2 * 60 * 1000; // 同じ内容は 2 分間
+const sendingNow = new Map(); // key -> 開始時刻(送信中)
+
+function loadSentLog() {
+  try {
+    return JSON.parse(fs.readFileSync(SENT_LOG_PATH, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function recordSent(entry) {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const log = loadSentLog().filter((e) => e.at > cutoff).slice(-500);
+  log.push(entry);
+  try {
+    fs.writeFileSync(SENT_LOG_PATH, JSON.stringify(log));
+  } catch {}
+}
+
+function sendFingerprint(accountId, { to, cc, bcc, subject, text, attachments }) {
+  const att = (attachments || []).map((a) => `${a.filename || ''}:${(a.data || '').length}`).join(',');
+  return crypto
+    .createHash('sha256')
+    .update([accountId, to || '', cc || '', bcc || '', subject || '', text || '', att].join('\u0000'))
+    .digest('hex');
+}
+
+// 送ってよければ null、止めるべきなら {status, body} を返す
+function checkDuplicateSend(sendId, fp) {
+  const now = Date.now();
+  for (const [key, at] of sendingNow) if (now - at > 10 * 60 * 1000) sendingNow.delete(key);
+  if ((sendId && sendingNow.has(`id:${sendId}`)) || sendingNow.has(`fp:${fp}`)) {
+    return { status: 409, body: { error: 'このメールはいま送信中です(二重送信を防ぎました)。しばらく待ってから送信済みを確認してください', duplicate: true } };
+  }
+  const log = loadSentLog();
+  const byId = sendId && log.find((e) => e.sendId === sendId && now - e.at < SEND_DEDUPE_ID_MS);
+  if (byId) return { status: 200, body: { ok: true, duplicate: true, sentAt: byId.at } }; // 同じ画面からの送り直し: 送ったことにする
+  const byFp = log.find((e) => e.fp === fp && now - e.at < SEND_DEDUPE_FP_MS);
+  if (byFp) {
+    const sec = Math.round((now - byFp.at) / 1000);
+    return {
+      status: 409,
+      body: { error: `同じ内容のメールを ${sec} 秒前に送信済みです(二重送信を防ぎました)。もう一度送りたい場合は 2 分以上あけてください`, duplicate: true },
+    };
+  }
+  return null;
+}
+
 // メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
 app.post('/api/send', async (req, res, next) => {
-  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom } =
+  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom, sendId } =
     req.body || {};
   if (!to || !text) {
     return res.status(400).json({ error: '宛先と本文は必須です' });
   }
+  const fp = sendFingerprint(accountId, { to, cc, bcc, subject, text, attachments });
+  const keys = [`fp:${fp}`, ...(sendId ? [`id:${sendId}`] : [])];
   try {
     const account = getAccount(accountId);
+    const dup = checkDuplicateSend(sendId, fp);
+    if (dup) {
+      console.log(
+        `送信を止めました(重複): ${account.email || account.user} → ${String(to).slice(0, 80)} ` +
+          `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} sendId=${String(sendId || '').slice(0, 8) || '-'} → ${dup.body.error || '送信済み扱い'}`
+      );
+      return res.status(dup.status).json(dup.body);
+    }
+    for (const k of keys) sendingNow.set(k, Date.now());
     const allAttachments = [
       ...(attachments || []),
       ...(await resolveForwardAttachments(forwardFrom)), // 転送時は元の添付も含める
     ];
-    // 送信の記録(件名が空で届いた、という報告の切り分け用。本文は残さない)
+    // 送信の記録(件名が空で届いた、二重に届いた、という報告の切り分け用。本文は残さない)
     console.log(
       `送信: ${account.email || account.user} → ${String(to).slice(0, 80)} ` +
-        `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} 添付=${allAttachments.length}`
+        `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} 添付=${allAttachments.length} sendId=${String(sendId || '').slice(0, 8) || '-'}`
     );
-    await deliverMail(account, {
+    const info = await deliverMail(account, {
       to,
       cc,
       bcc,
@@ -4365,10 +4433,26 @@ app.post('/api/send', async (req, res, next) => {
       bccSelf,
       attachments: allAttachments,
     });
+    recordSent({
+      at: Date.now(),
+      sendId: sendId || '',
+      fp,
+      account: account.email || account.user,
+      to: String(to).slice(0, 200),
+      subject: String(subject || '').slice(0, 100),
+      messageId: info?.messageId || '',
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);
+  } finally {
+    for (const k of keys) sendingNow.delete(k);
   }
+});
+
+// 最近の送信記録(二重送信の切り分け用。本文は含まない)
+app.get('/api/sent-log', (req, res) => {
+  res.json(loadSentLog().slice(-50).reverse());
 });
 
 // ---- 下書き ----

@@ -6040,6 +6040,35 @@ async function imapCheck(fn) {
     const verText = await page.textContent('#app-version');
     assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
 
+    console.log('== 92. 二重送信の防止(同じ画面からの送り直し・同じ内容・送信中) ==');
+    const accA92 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+    const mail92 = { account: accA92.id, to: 'dup@example.org', subject: '二重送信テスト', text: '同じ内容を2回', sendId: 'send-92-a' };
+    const before92 = smtpReceived.length;
+    const r92a = await httpJson(APP_PORT, '/api/send', { method: 'POST', body: JSON.stringify(mail92) });
+    const r92b = await httpJson(APP_PORT, '/api/send', { method: 'POST', body: JSON.stringify(mail92) });
+    assert(r92a.ok === true && !r92a.duplicate && r92b.ok === true && r92b.duplicate === true && smtpReceived.length === before92 + 1,
+      `同じ画面(sendId)からの送り直しは 1 通しか送られない (SMTP 受信 ${smtpReceived.length - before92} 通)`);
+    const r92c = await fetch(`http://localhost:${APP_PORT}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...mail92, sendId: 'send-92-other-window' }),
+    });
+    const j92c = await r92c.json();
+    assert(r92c.status === 409 && /秒前に送信済み/.test(j92c.error) && smtpReceived.length === before92 + 1,
+      `別の窓から同じ内容を 2 分以内に送ると止まる (実際: ${r92c.status} ${j92c.error || ''})`);
+    const r92d = await httpJson(APP_PORT, '/api/send', { method: 'POST', body: JSON.stringify({ ...mail92, text: '内容が違えば送れる', sendId: 'send-92-b' }) });
+    assert(r92d.ok === true && !r92d.duplicate && smtpReceived.length === before92 + 2, '内容が違うメールは普通に送れる');
+    // 同時に 2 回来た場合(送信中)も 1 通
+    const mail92e = { account: accA92.id, to: 'dup2@example.org', subject: '同時送信', text: '同時に2回', sendId: 'send-92-e' };
+    const both = await Promise.all([
+      fetch(`http://localhost:${APP_PORT}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(mail92e) }),
+      fetch(`http://localhost:${APP_PORT}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(mail92e) }),
+    ]);
+    const statuses92 = both.map((r) => r.status).sort();
+    assert(statuses92.join(',') === '200,409' && smtpReceived.length === before92 + 3, `同時に 2 回押しても 1 通だけ送られる (応答: ${statuses92.join(',')})`);
+    const log92 = await httpJson(APP_PORT, '/api/sent-log');
+    assert(log92.length >= 3 && log92[0].to === 'dup2@example.org' && !('text' in log92[0]), '送信記録(本文なし)が残り、切り分けに使える');
+
     console.log('== 91. 新しい版があると画面上部に版数つきで案内が出て、「あとで」で閉じられる ==');
     // 監視役(scripts/start.js)が書く mailapp-update.json を本体のフォルダに置いて見せる
     const updPath = path.join(__dirname, '..', 'mailapp-update.json');

@@ -2831,6 +2831,7 @@ function openOutboxDialog() {
 
 let composeSignature = ''; // 現在本文に挿入されている署名
 let composeSent = false; // このダイアログで送信(または予約)が完了したか
+let composeSendId = ''; // この作成画面の送信識別子(同じ画面からの送り直しを本体側で 1 通にまとめる)
 let composeInitial = ''; // 開いた時点の内容(閉じるときの下書き保存の判定用)
 
 function signatureOf(accountId) {
@@ -3080,6 +3081,7 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   renderAiPanel();
   hideToSuggest();
   composeSent = false;
+  composeSendId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
   composeInitial = JSON.stringify({ ...composeSnapshot(), account: '', bccSelf: false });
   $('#compose-dialog').showModal();
   startComposeAutoSave();
@@ -3541,6 +3543,7 @@ $('#compose-form').onsubmit = async (e) => {
       bccSelf,
       attachments: await collectAttachments(),
       forwardFrom: state.forwardFrom,
+      sendId: composeSendId,
     };
     if (!payload.to) throw new Error('宛先を入力してください');
     if (sendAtValue) {
@@ -3557,10 +3560,10 @@ $('#compose-form').onsubmit = async (e) => {
       toast(`${when.toLocaleString('ja-JP')} に送信を予約しました`);
       refreshBadges();
     } else {
-      await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
+      const sent = await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
       composeSent = true;
       $('#compose-dialog').close();
-      toast('送信しました');
+      toast(sent.duplicate ? '送信済みでした(同じメールを二重に送らないようにしました)' : '送信しました');
     }
     // サーバー上の下書き(Gmailなど)から送信した場合は、その下書きを消す
     if (state.serverDraft) {
