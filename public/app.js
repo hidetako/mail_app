@@ -2851,7 +2851,14 @@ function notifyOtherWindows(type) {
 }
 let draftsDialogAcc = null; // 下書き一覧を開いているアカウント(更新時に同じ絞り込みで描き直す)
 async function onOtherWindowEvent(msg) {
-  if (state.standalone || !msg?.type) return;
+  if (!msg?.type) return;
+  if (msg.type === 'ai') {
+    // 返信パターンの変更: どの窓でも読み直し、作成画面ならボタンを描き直す
+    await reloadAiConfig();
+    if ($('#compose-dialog')?.open) renderAiPanel();
+    return;
+  }
+  if (state.standalone) return;
   await refreshBadges();
   if ($('#drafts-dialog')?.open) openDraftsDialog(draftsDialogAcc);
   if (msg.type === 'sent' && state.view === 'mail' && !document.querySelector('dialog[open]')) {
@@ -3784,7 +3791,13 @@ $('#ai-generate-btn').onclick = async () => {
 
 // AI設定ダイアログ
 
-function openAiSettings() {
+const AI_PATTERN_LIMIT = 3; // 返信パターンは 3 種類まで(本体側も同じ上限)
+let aiDialogPatternsOnly = false; // 作成画面の「パターンを編集」から開いた(APIキー欄は出さない)
+
+function openAiSettings(opts = {}) {
+  aiDialogPatternsOnly = Boolean(opts.patternsOnly);
+  $('#ai-key-section').hidden = aiDialogPatternsOnly;
+  $('#ai-dialog-title').textContent = aiDialogPatternsOnly ? '✏️ 返信パターンの編集(3 種類まで)' : '✨ AI設定 (Claude API)';
   $('#ai-key').value = '';
   $('#ai-key').placeholder = state.ai.configured
     ? '設定済み(変更する場合のみ入力)'
@@ -3798,9 +3811,19 @@ function openAiSettings() {
 function renderAiPatternEditor() {
   const list = $('#ai-pattern-list');
   list.innerHTML = '';
-  for (const p of state.ai.patterns) {
+  for (const p of state.ai.patterns.slice(0, AI_PATTERN_LIMIT)) {
     list.appendChild(aiPatternRow(p));
   }
+  updateAiPatternLimit();
+}
+
+// 3 種類に達したら「追加」を止める(行の削除で再び追加できる)
+function updateAiPatternLimit() {
+  const n = $$('#ai-pattern-list .ai-pattern-row').length;
+  const full = n >= AI_PATTERN_LIMIT;
+  $('#ai-add-pattern').disabled = full;
+  $('#ai-add-pattern').textContent = full ? `＋ パターンを追加(${AI_PATTERN_LIMIT} 種類まで)` : `＋ パターンを追加(あと ${AI_PATTERN_LIMIT - n})`;
+  $('#ai-pattern-limit').hidden = !full;
 }
 
 function aiPatternRow(p = { id: '', label: '', instruction: '' }) {
@@ -3812,15 +3835,24 @@ function aiPatternRow(p = { id: '', label: '', instruction: '' }) {
     <textarea class="p-instruction" rows="2"
       placeholder="AIへの指示(トーン・書き出し・注意点など)">${escapeHtml(p.instruction)}</textarea>
     <button type="button" class="p-delete" title="このパターンを削除">🗑️</button>`;
-  row.querySelector('.p-delete').onclick = () => row.remove();
+  row.querySelector('.p-delete').onclick = () => {
+    row.remove();
+    updateAiPatternLimit();
+  };
   return row;
 }
 
 $('#ai-add-pattern').onclick = () => {
-  $('#ai-pattern-list').appendChild(aiPatternRow());
+  if ($$('#ai-pattern-list .ai-pattern-row').length >= AI_PATTERN_LIMIT) return;
+  const row = aiPatternRow();
+  $('#ai-pattern-list').appendChild(row);
+  row.querySelector('.p-label').focus();
+  updateAiPatternLimit();
 };
 
-$('#ai-settings-btn').onclick = openAiSettings;
+$('#ai-settings-btn').onclick = () => openAiSettings();
+// 作成画面から: 名前と指示文だけを編集する(APIキーはこのPCの設定なので出さない)
+$('#ai-edit-patterns-btn').onclick = () => openAiSettings({ patternsOnly: true });
 
 $('#ai-form').onsubmit = async (e) => {
   e.preventDefault();
@@ -3831,17 +3863,23 @@ $('#ai-form').onsubmit = async (e) => {
     label: row.querySelector('.p-label').value.trim(),
     instruction: row.querySelector('.p-instruction').value.trim(),
   }));
+  if (patterns.length > AI_PATTERN_LIMIT) {
+    errEl.textContent = `返信パターンは ${AI_PATTERN_LIMIT} 種類までです`;
+    return;
+  }
   try {
     await api('/api/ai/config', {
       method: 'POST',
       body: JSON.stringify({
-        apiKey: $('#ai-key').value.trim() || undefined,
+        apiKey: aiDialogPatternsOnly ? undefined : $('#ai-key').value.trim() || undefined,
         patterns,
       }),
     });
     await reloadAiConfig();
+    renderAiPanel(); // 作成画面を開いたまま編集したときは、ボタンの並びをすぐ入れ替える
     $('#ai-dialog').close();
-    toast('AI設定を保存しました');
+    toast(aiDialogPatternsOnly ? '返信パターンを保存しました(全PCで共有されます)' : 'AI設定を保存しました');
+    notifyOtherWindows('ai'); // 他の窓(メイン/他の作成ウィンドウ)にも反映
   } catch (err) {
     errEl.textContent = err.message;
   }

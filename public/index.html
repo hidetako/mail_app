@@ -383,7 +383,10 @@
       </label>
       <fieldset id="ai-panel">
         <legend>✨ AI返信アシスト</legend>
-        <div id="ai-patterns"></div>
+        <div class="ai-pattern-bar">
+          <div id="ai-patterns"></div>
+          <button type="button" id="ai-edit-patterns-btn" title="パターンの名前と AI への指示文を変更・追加します(3 種類まで。全PCで共有)">✏️ パターンを編集</button>
+        </div>
         <div class="ai-row">
           <input type="text" id="ai-instructions"
                  placeholder="追加の指示(任意)例: 金曜は都合が悪いと伝える">
@@ -570,18 +573,23 @@
   <!-- AI設定ダイアログ -->
   <dialog id="ai-dialog">
     <form id="ai-form">
-      <h2>✨ AI設定 (Claude API)</h2>
-      <label>Claude APIキー
-        <input type="password" id="ai-key" placeholder="sk-ant-…(設定済みの場合は空欄で維持)">
-      </label>
-      <p class="hint">
-        APIキーは <a href="https://console.anthropic.com/settings/keys" target="_blank">Anthropic Console</a>
-        で取得できます。キーはこのPCの config.json にのみ保存されます。
-        モデル: <code id="ai-model-label"></code>
-      </p>
-      <h3>返信パターン</h3>
+      <h2 id="ai-dialog-title">✨ AI設定 (Claude API)</h2>
+      <div id="ai-key-section">
+        <label>Claude APIキー
+          <input type="password" id="ai-key" placeholder="sk-ant-…(設定済みの場合は空欄で維持)">
+        </label>
+        <p class="hint">
+          APIキーは <a href="https://console.anthropic.com/settings/keys" target="_blank">Anthropic Console</a>
+          で取得できます。キーはこのPCの config.json にのみ保存されます。
+          モデル: <code id="ai-model-label"></code>
+        </p>
+      </div>
+      <h3>返信パターン(3 種類まで)</h3>
+      <p class="hint">名前(ボタンに出る短い呼び名)と、AI への指示(トーン・書き出し・結び・注意点など)を自由に書けます。
+        変更は全PCで共有されます。</p>
       <div id="ai-pattern-list"></div>
       <button type="button" id="ai-add-pattern">＋ パターンを追加</button>
+      <span class="hint" id="ai-pattern-limit" hidden>(3 種類まで。増やすには使っていないものを削除してください)</span>
       <div class="dialog-actions">
         <button type="button" class="cancel">キャンセル</button>
         <button type="submit" class="primary">保存</button>

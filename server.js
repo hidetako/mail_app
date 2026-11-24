@@ -1385,6 +1385,7 @@ function importContacts(parsedContacts) {
 // ---- AI 返信アシスト (Claude API) ----
 
 const AI_MODEL = 'claude-opus-4-8';
+const AI_PATTERN_LIMIT = 3; // 返信パターンは 3 種類まで(名前と指示文は自由に変更できる)
 
 // 初期の返信パターン(あくまで初期値。名前・指示文ともAI設定画面で自由に編集・追加・削除できる)
 // 以前の院内用の指示文。硬すぎるという声を受けて書き換えたため、
@@ -1430,7 +1431,7 @@ function getAiSettings() {
 // APIキーは返さない
 app.get('/api/ai/config', (req, res) => {
   const ai = getAiSettings();
-  res.json({ configured: Boolean(ai.apiKey), model: AI_MODEL, patterns: ai.patterns });
+  res.json({ configured: Boolean(ai.apiKey), model: AI_MODEL, patterns: ai.patterns, patternLimit: AI_PATTERN_LIMIT });
 });
 
 app.post('/api/ai/config', (req, res) => {
@@ -1445,7 +1446,8 @@ app.post('/api/ai/config', (req, res) => {
         label: String(p.label || '').trim(),
         instruction: String(p.instruction || '').trim(),
       }))
-      .filter((p) => p.label && p.instruction);
+      .filter((p) => p.label && p.instruction)
+      .slice(0, AI_PATTERN_LIMIT); // 画面のボタンに収まる数(3 種類まで)
     if (!cleaned.length) {
       return res.status(400).json({ error: '返信パターンを1つ以上設定してください' });
     }

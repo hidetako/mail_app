@@ -767,6 +767,32 @@ async function imapCheck(fn) {
     const cw11 = await composeWin(() => page.click('#reply-btn'));
     const chips = await cw11.$$('#ai-patterns .chip');
     assert(chips.length === 3, `パターンチップが 3 件表示される (実際: ${chips.length})`);
+    // 作成画面から直接「パターンを編集」できる(名前と指示文。3 種類まで)
+    await cw11.click('#ai-edit-patterns-btn');
+    await cw11.waitForSelector('#ai-dialog[open]');
+    const keyHidden11 = await cw11.$eval('#ai-key-section', (el) => el.hidden);
+    const addDisabled11 = await cw11.$eval('#ai-add-pattern', (el) => el.disabled);
+    const rows11 = await cw11.$$('#ai-pattern-list .ai-pattern-row');
+    assert(keyHidden11 && rows11.length === 3 && addDisabled11, `作成画面からの編集は名前と指示文だけ、3 種類に達すると「追加」は押せない (行 ${rows11.length}, 追加不可 ${addDisabled11})`);
+    const engRow = await cw11.$('#ai-pattern-list .ai-pattern-row:has(input[value="英語で"])');
+    await (await engRow.$('.p-label')).fill('English');
+    await (await engRow.$('.p-instruction')).fill('Reply in polite business English.');
+    await cw11.click('#ai-form button.primary');
+    await cw11.waitForFunction(() => !document.querySelector('#ai-dialog[open]'), { timeout: 5000 });
+    await cw11.waitForFunction(() => [...document.querySelectorAll('#ai-patterns .chip')].some((c) => c.textContent === 'English'), null, { timeout: 5000 });
+    const chipsAfter = await cw11.$$eval('#ai-patterns .chip', (els) => els.map((e) => e.textContent));
+    assert(chipsAfter.includes('English') && !chipsAfter.includes('英語で') && chipsAfter.length === 3, `名前の変更が作成画面のボタンにすぐ反映される (実際: ${chipsAfter.join(', ')})`);
+    // 行を消せば追加できる(3 種類の枠の入れ替え)
+    await cw11.click('#ai-edit-patterns-btn');
+    await cw11.waitForSelector('#ai-dialog[open]');
+    await cw11.click('#ai-pattern-list .ai-pattern-row:last-child .p-delete');
+    const addEnabled11 = await cw11.$eval('#ai-add-pattern', (el) => !el.disabled);
+    assert(addEnabled11, '1 つ消すと「追加」がまた押せる');
+    await cw11.click('#ai-dialog .cancel');
+    // メインの窓にも届いている(他の窓への通知)
+    await page.waitForFunction(() => (state.ai?.patterns || []).some((p) => p.label === 'English'), null, { timeout: 5000 }).catch(() => {});
+    const mainLabels11 = await page.evaluate(() => (state.ai?.patterns || []).map((p) => p.label));
+    assert(mainLabels11.includes('English'), `メインの窓の設定にもすぐ反映される (実際: ${mainLabels11.join(', ')})`);
     const chipLabels = await cw11.$$eval('#ai-patterns .chip', (els) => els.map((e) => e.textContent));
     assert(chipLabels.includes('取引先用'), `編集したラベル名がチップに反映される (実際: ${chipLabels.join(', ')})`);
     const genEnabled = await cw11.$eval('#ai-generate-btn', (b) => !b.disabled);
@@ -1072,7 +1098,7 @@ async function imapCheck(fn) {
     const aiB = await httpJson(3998, '/api/ai/config');
     assert(
       aiB.patterns.some((p) => p.label === '取引先用') &&
-        aiB.patterns.some((p) => p.label === '英語で'),
+        aiB.patterns.some((p) => p.label === 'English'),
       'AI返信パターンが PC-B に同期される'
     );
 

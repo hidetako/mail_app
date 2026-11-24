@@ -942,6 +942,10 @@ body.dark.standalone #compose-dialog .dialog-actions { background: #26262e; }
   gap: 6px;
   margin-bottom: 0;
 }
+.ai-pattern-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ai-pattern-bar #ai-patterns { flex: 1; }
+#ai-edit-patterns-btn { font-size: 12px; padding: 3px 10px; color: var(--accent-text); background: none; border: 1px dashed var(--border); }
+#ai-edit-patterns-btn:hover { background: var(--hover); }
 .chip {
   border: 1px solid var(--border);
   border-radius: 14px;
