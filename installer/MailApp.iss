@@ -53,6 +53,33 @@ Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"""; WorkingD
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c ""{app}\MailApp-Stop.bat"""; WorkingDir: "{app}"; Flags: runhidden; RunOnceId: "StopMailApp"
 
+[Code]
+{ 上書きインストールのとき、動いているアプリ(同梱の node.exe)を先に止める。
+  止めずに進めると tools\node\node.exe の置き換えで「アクセスが拒否されました」になる }
+procedure StopRunningApp();
+var
+  ResultCode: Integer;
+  AppDir, StopBat, PsCmd: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  StopBat := AppDir + '\MailApp-Stop.bat';
+  if FileExists(StopBat) then
+    Exec(ExpandConstant('{cmd}'), '/c ""' + StopBat + '""', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { 念のため、このフォルダの tools 配下から動いているプロセス(本体・監視役・入口)も止める }
+  PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ' +
+    'Where-Object { $_.ExecutablePath -like ''' + AppDir + '\tools\*'' } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(2000);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if DirExists(ExpandConstant('{app}')) then
+    StopRunningApp();
+end;
+
 [Messages]
 ; 設定・取り込んだメールは消さない(インストーラーが入れたファイルだけを削除する)
 ConfirmUninstall=シンプル同期メール をアンインストールしますか?%n%n設定やこのPCに取り込んだメール(config.json・pop3 フォルダなど)は残ります。
