@@ -6104,6 +6104,17 @@ async function imapCheck(fn) {
       await page.waitForFunction(() => /新しい版 v9\.9\.9-test/.test(document.querySelector('#sync-status')?.textContent || ''), null, { timeout: 10000 });
       assert(true, '「同期の状況」にも新しい版の版数が出る');
       await page.click('#settings-dialog .cancel');
+      // 新しい版が無い(最新版)ときも「いま更新を確認する」ボタンがあり、1時間ごとの確認を待たずに確かめられる
+      fs.writeFileSync(updPath, JSON.stringify({ available: false, availableVersion: '', checkedAt: Date.now() }));
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings-dialog[open]');
+      await page.waitForFunction(() => document.querySelector('#update-check-btn'), null, { timeout: 10000 });
+      assert(true, '最新版のときも「同期の状況」に「🔄 いま更新を確認する」ボタンが出る');
+      await page.click('#update-check-btn');
+      await page.waitForFunction(() => /起動スクリプト/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      const toast91 = await page.textContent('#toast');
+      assert(/起動スクリプト/.test(toast91), `監視役なしで押すと理由が出る (実際: ${toast91.slice(0, 60)})`);
+      await page.click('#settings-dialog .cancel');
     } finally {
       if (updBackup) fs.writeFileSync(updPath, updBackup);
       else fs.rmSync(updPath, { force: true });
