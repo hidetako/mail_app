@@ -2830,6 +2830,43 @@ function openOutboxDialog() {
 // ---- 作成 ----
 
 let composeSignature = ''; // 現在本文に挿入されている署名
+// ---- 窓どうしの通知 ----
+// 作成ウィンドウ(別窓)で送信・下書き保存・削除をしたら、メインの窓に知らせて
+// 下書きの数や一覧をすぐ更新する(以前は「受信」を押すか 3 分後まで古いままだった)
+const windowEvents = (() => {
+  try {
+    return new BroadcastChannel('mailapp-events');
+  } catch {
+    return null;
+  }
+})();
+function notifyOtherWindows(type) {
+  const msg = { type, at: Date.now() };
+  try {
+    windowEvents?.postMessage(msg);
+  } catch {}
+  try {
+    localStorage.setItem('mailapp-event', JSON.stringify(msg)); // BroadcastChannel が無い環境向け
+  } catch {}
+}
+let draftsDialogAcc = null; // 下書き一覧を開いているアカウント(更新時に同じ絞り込みで描き直す)
+async function onOtherWindowEvent(msg) {
+  if (state.standalone || !msg?.type) return;
+  await refreshBadges();
+  if ($('#drafts-dialog')?.open) openDraftsDialog(draftsDialogAcc);
+  if (msg.type === 'sent' && state.view === 'mail' && !document.querySelector('dialog[open]')) {
+    const box = (typeof viewMailbox === 'function' && viewMailbox()) || '';
+    if (state.special === 'sent' || /sent|送信済/i.test(box)) loadMessages();
+  }
+}
+windowEvents?.addEventListener('message', (e) => onOtherWindowEvent(e.data).catch(() => {}));
+window.addEventListener('storage', (e) => {
+  if (e.key !== 'mailapp-event' || !e.newValue) return;
+  try {
+    onOtherWindowEvent(JSON.parse(e.newValue)).catch(() => {});
+  } catch {}
+});
+
 let composeSent = false; // このダイアログで送信(または予約)が完了したか
 let composeSendId = ''; // この作成画面の送信識別子(同じ画面からの送り直しを本体側で 1 通にまとめる)
 let composeInitial = ''; // 開いた時点の内容(閉じるときの下書き保存の判定用)
@@ -2953,6 +2990,7 @@ function trackComposeWindow(w) {
     if (!w.closed) return;
     clearInterval(timer);
     updateComposeIndicator();
+    refreshBadges(); // 送信・下書き保存の結果(下書きの数など)を反映
   }, 2000);
 }
 
@@ -3094,6 +3132,7 @@ async function saveComposeAsDraft() {
     body: JSON.stringify({ id: state.composeDraftId || undefined, ...composeSnapshot() }),
   });
   state.composeDraftId = draft.id;
+  notifyOtherWindows('drafts');
   return draft;
 }
 
@@ -3559,11 +3598,13 @@ $('#compose-form').onsubmit = async (e) => {
       $('#compose-dialog').close();
       toast(`${when.toLocaleString('ja-JP')} に送信を予約しました`);
       refreshBadges();
+      notifyOtherWindows('outbox');
     } else {
       const sent = await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
       composeSent = true;
       $('#compose-dialog').close();
       toast(sent.duplicate ? '送信済みでした(同じメールを二重に送らないようにしました)' : '送信しました');
+      notifyOtherWindows('sent');
     }
     // サーバー上の下書き(Gmailなど)から送信した場合は、その下書きを消す
     if (state.serverDraft) {
@@ -3580,6 +3621,7 @@ $('#compose-form').onsubmit = async (e) => {
       await api(`/api/drafts/${state.composeDraftId}`, { method: 'DELETE' }).catch(() => {});
       state.composeDraftId = null;
       refreshBadges();
+      notifyOtherWindows('drafts');
     }
   } catch (err) {
     errEl.textContent = err.message;
@@ -3601,6 +3643,7 @@ $('#compose-discard').onclick = async () => {
     if (state.composeDraftId) {
       await api(`/api/drafts/${state.composeDraftId}`, { method: 'DELETE' });
       state.composeDraftId = null;
+      notifyOtherWindows('drafts');
     }
     composeSent = true; // 閉じるときの自動保存を止める
     $('#compose-dialog').close();
@@ -3626,6 +3669,7 @@ $('#compose-save-draft').onclick = async () => {
 
 // accId を渡すと、そのアカウントで書いた下書きだけを表示する
 function openDraftsDialog(accId = null) {
+  draftsDialogAcc = accId;
   const tbody = $('#drafts-items');
   tbody.innerHTML = '';
   const list = accId ? state.drafts.filter((d) => d.account === accId) : state.drafts;

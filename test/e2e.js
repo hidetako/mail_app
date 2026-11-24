@@ -1945,6 +1945,13 @@ async function imapCheck(fn) {
       r.json()
     );
     assert(draftsAfterSend.length === 0, '下書きから送信すると下書きは消える');
+    // メインの窓は「受信」を押さなくても下書きの表示が消える(別窓からの通知で更新)
+    let draftsRowGone = false;
+    try {
+      await page.waitForFunction(() => !document.querySelector('#folder-pane .drafts-row'), null, { timeout: 5000 });
+      draftsRowGone = true;
+    } catch {}
+    assert(draftsRowGone, '送信するとメインの窓の「下書き」表示も受信ボタンを押さずに消える');
 
     // メールの移動: ダイアログでフォルダを選んで移動 → IMAP上でも移動している
     await imapCheck(async (client) => {
