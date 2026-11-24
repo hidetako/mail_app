@@ -33,6 +33,58 @@ const CLAUDE_PORT = 3888;
 const POP3_PORT = 3110;
 const POP_USER = 'popuser@example.com';
 const POP_PASS = 'poppass';
+const OAUTH_USER = 'oauthuser@example.com'; // 「Google でログイン」で使うアカウント(モックの XOAUTH2)
+const OAUTH_TOKEN = 'tok-1';
+const OAUTH_PORT = 3147;
+// 本体の Google の入口をモックに向ける(すべての本体インスタンスに効く)
+process.env.GOOGLE_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/auth`;
+process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
+const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null };
+function startOauthMock() {
+  const crypto = require('crypto');
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const json = (o, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(o));
+    };
+    if (u.pathname === '/auth') {
+      // Google の許可画面の代わり: すぐに許可したことにしてアプリへ戻す
+      oauthMock.lastAuth = Object.fromEntries(u.searchParams);
+      const code = `code-${Date.now()}-${Math.random()}`;
+      oauthMock.codes.set(code, { challenge: u.searchParams.get('code_challenge') });
+      res.writeHead(302, { Location: `${u.searchParams.get('redirect_uri')}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(u.searchParams.get('state'))}` });
+      res.end();
+      return;
+    }
+    if (u.pathname === '/token' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        const p = new URLSearchParams(body);
+        if (p.get('client_id') !== 'test-client' || p.get('client_secret') !== 'test-secret') return json({ error: 'invalid_client' }, 401);
+        if (p.get('grant_type') === 'authorization_code') {
+          const c = oauthMock.codes.get(p.get('code'));
+          if (!c) return json({ error: 'invalid_grant' }, 400);
+          const expect = crypto.createHash('sha256').update(p.get('code_verifier') || '').digest('base64url');
+          if (expect !== c.challenge) return json({ error: 'invalid_grant', error_description: 'PKCE mismatch' }, 400);
+          const idToken = 'h.' + Buffer.from(JSON.stringify({ email: oauthMock.email })).toString('base64url') + '.s';
+          return json({ access_token: OAUTH_TOKEN, refresh_token: 'rt-1', expires_in: oauthMock.expiresIn, id_token: idToken, token_type: 'Bearer' }); // 期限を短くして毎回の更新(refresh)を通す
+        }
+        if (p.get('grant_type') === 'refresh_token') {
+          oauthMock.refreshCount++;
+          if (oauthMock.revoked || p.get('refresh_token') !== 'rt-1') return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400);
+          return json({ access_token: OAUTH_TOKEN, expires_in: oauthMock.expiresIn, token_type: 'Bearer' });
+        }
+        json({ error: 'unsupported_grant_type' }, 400);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  return new Promise((resolve) => server.listen(OAUTH_PORT, '127.0.0.1', () => resolve(server)));
+}
 const AI_DRAFT =
   'いつもお世話になっております。\n\nご連絡いただいた件、承知いたしました。詳細を確認のうえ、改めてご連絡いたします。\n\nよろしくお願いいたします。';
 const USER = 'testuser@example.com';
@@ -127,7 +179,7 @@ async function makeThunderbirdProfile(homeDir) {
 
 function startImap() {
   const server = hoodiecrow({
-    plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE'],
+    plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE', 'XOAUTH2'],
     storage: {
       INBOX: {
         messages: [
@@ -167,7 +219,11 @@ function startImap() {
         },
       },
     },
-    users: { [USER]: { password: PASS } },
+    users: {
+      [USER]: { password: PASS },
+      // 「Google でログイン」用: パスワードでは入れず、XOAUTH2(アクセストークン)でだけ入れる
+      [OAUTH_USER]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: OAUTH_TOKEN } },
+    },
   });
   return new Promise((resolve) =>
     server.listen(IMAP_PORT, '127.0.0.1', () => resolve(server))
@@ -179,7 +235,12 @@ function startSmtp(received) {
     secure: false,
     disabledCommands: ['STARTTLS'],
     allowInsecureAuth: true,
+    authMethods: ['PLAIN', 'LOGIN', 'XOAUTH2'],
     onAuth(auth, session, cb) {
+      if (auth.method === 'XOAUTH2') {
+        if (auth.username === OAUTH_USER && auth.accessToken === OAUTH_TOKEN) return cb(null, { user: auth.username });
+        return cb(null, { data: { status: '401', schemes: 'bearer', scope: 'https://mail.google.com/' } });
+      }
       if (
         (auth.username === USER && auth.password === PASS) ||
         (auth.username === POP_USER && auth.password === POP_PASS)
@@ -415,6 +476,8 @@ async function imapCheck(fn) {
   let appProcH = null;
   let appProcI = null;
   let appProcJ = null;
+  let appProcK = null;
+  const oauthServer = await startOauthMock();
   let imapServer2 = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
@@ -6126,6 +6189,93 @@ async function imapCheck(fn) {
       else fs.rmSync(updPath, { force: true });
     }
 
+    console.log('== 93. Google でログイン(OAuth): アプリパスワード無しで受信・送信でき、既存の方式と併存する ==');
+    const dataDirK = path.join(tmp, 'dataK');
+    fs.mkdirSync(dataDirK, { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'homeK'), { recursive: true });
+    appProcK = await startApp({ PORT: '3987', DATA_DIR: dataDirK, HOME: path.join(tmp, 'homeK'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+    // 既存方式(パスワード)のアカウントも持つ(= 併存。これが共有の鍵にもなる)
+    await httpJson(3987, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'テスト 太郎', email: USER, user: USER, pass: PASS, imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }),
+    });
+    // OAuth 方式のアカウントを「ログイン待ち」で作る
+    const addO = await httpJson(3987, '/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Google 太郎', email: OAUTH_USER, user: OAUTH_USER, auth: 'oauth', pass: '', imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }),
+    });
+    assert(addO.ok === true && addO.account.auth === 'oauth' && addO.account.hasPass === false, 'OAuth 方式のアカウントをログイン待ちで作れる');
+    const oid = addO.account.id;
+    const startNoCfg = await fetch(`http://127.0.0.1:3987/api/oauth/google/start?account=${oid}`, { redirect: 'manual' });
+    assert(startNoCfg.status === 400 && /クライアント ID/.test(await startNoCfg.text()), 'クライアント設定が無いうちはログインを始められず理由が出る');
+    const cfgSave = await httpJson(3987, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const cfgGet = await httpJson(3987, '/api/oauth/google');
+    assert(cfgSave.ok === true && cfgGet.configured === true && cfgGet.clientId === 'test-client' && !('clientSecret' in cfgGet), 'クライアント ID/シークレットを保存でき、シークレットは画面に返さない');
+    // ログインの流れ: 入口 → (Google の許可画面=モック) → 戻り先 → 保存
+    const runOauth = async (port, accountId) => {
+      const start = await fetch(`http://127.0.0.1:${port}/api/oauth/google/start?account=${accountId}`, { redirect: 'manual' });
+      if (start.status !== 302) return { status: start.status, text: await start.text() };
+      const authUrl = start.headers.get('location');
+      const auth = await fetch(authUrl, { redirect: 'manual' });
+      const back = await fetch(auth.headers.get('location'), { redirect: 'manual' });
+      return { status: back.status, text: await back.text(), authUrl };
+    };
+    const flow1 = await runOauth(3987, oid);
+    const q = oauthMock.lastAuth || {};
+    assert(flow1.status === 200 && /Google でログインできました/.test(flow1.text), `ログインの戻り先で保存され、完了画面が出る (実際: ${flow1.status})`);
+    assert(q.login_hint === OAUTH_USER && q.code_challenge_method === 'S256' && /mail\.google\.com/.test(q.scope) && q.access_type === 'offline' && q.prompt === 'consent', 'Google へは正しいアカウントの指定(login_hint)・PKCE・オフライン許可付きで送る');
+    const accO = (await httpJson(3987, '/api/config')).accounts.find((a) => a.id === oid);
+    assert(accO.auth === 'oauth' && accO.hasPass === true && accO.oauthEmail === OAUTH_USER, 'ログイン後は OAuth で使える状態(更新トークン保存済み)になる');
+    const listO = await httpJson(3987, `/api/messages?account=${oid}&mailbox=INBOX`);
+    assert(Array.isArray(listO.messages || listO), 'アプリパスワード無しで受信できる(IMAP XOAUTH2)');
+    const sentBefore93 = smtpReceived.length;
+    const sendO = await httpJson(3987, '/api/send', { method: 'POST', body: JSON.stringify({ account: oid, to: 'oauth-dest@example.org', subject: 'OAuth 送信', text: 'XOAUTH2 で送る', sendId: 'send-93' }) });
+    assert(sendO.ok === true && smtpReceived.length === sentBefore93 + 1, 'アプリパスワード無しで送信できる(SMTP XOAUTH2)');
+    const diagO = await httpJson(3987, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: oid, user: OAUTH_USER, imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }) });
+    assert(diagO.verdict?.severity === 'ok' && diagO.checks.some((c) => /アクセストークン/.test(c.name) && c.ok) && diagO.checks.some((c) => /Google でログイン/.test(c.name) && c.ok), `診断も OAuth で通る (実際: ${diagO.verdict?.title})`);
+    // 別の Google アカウントでログインしてしまったら拒否される(アドレスの取り違えを構造的に防ぐ)
+    oauthMock.email = 'someone-else@example.com';
+    const flow2 = await runOauth(3987, oid);
+    oauthMock.email = OAUTH_USER;
+    const accO2 = (await httpJson(3987, '/api/config')).accounts.find((a) => a.id === oid);
+    assert(flow2.status === 400 && /別の Google アカウント/.test(flow2.text) && /someone-else@example\.com/.test(flow2.text) && accO2.hasPass === true, '別のアカウントでログインすると拒否され、元の状態を壊さない');
+    // 共有: PC-K → PC-A に、OAuth のアカウント・更新トークン・クライアント設定が届く
+    await httpJson(3987, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const accOA = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === OAUTH_USER);
+    const cfgA = await httpJson(APP_PORT, '/api/oauth/google');
+    assert(accOA?.auth === 'oauth' && accOA.hasPass === true && cfgA.configured === true, `OAuth のアカウントと許可(更新トークン)・クライアント設定が他のPCへ届く (実際: ${JSON.stringify({ auth: accOA?.auth, hasPass: accOA?.hasPass, cfg: cfgA.configured })})`);
+    const listOA = await httpJson(APP_PORT, `/api/messages?account=${accOA.id}&mailbox=INBOX`);
+    assert(Array.isArray(listOA.messages || listOA), '届いた許可で他のPCからも受信できる(各PCでログインし直す必要がない)');
+    // 画面: 設定画面に方式が出て、「Google でログインし直す」で許可画面(モック)を経て完了画面が出る
+    await page.evaluate(() => reloadConfig()); // 同期で増えたアカウントを画面側にも反映
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.waitForSelector(`#account-list .acc[data-id="${accOA.id}"]`, { timeout: 10000 });
+    await page.click(`#account-list .acc[data-id="${accOA.id}"]`);
+    await page.waitForFunction(() => document.querySelector('#cfg-auth')?.value === 'oauth', null, { timeout: 5000 }).catch(() => {});
+    const authSel = await page.$eval('#cfg-auth', (el) => el.value);
+    const oauthStatus = await page.textContent('#oauth-status');
+    assert(authSel === 'oauth' && /ログイン済み/.test(oauthStatus) && (await page.$eval('#cfg-pass-label', (el) => el.hidden)), `設定画面に「Google でログイン済み」と出てパスワード欄は隠れる (実際: ${oauthStatus.slice(0, 50)})`);
+    const popupO = await popupFor(() => page.click('#oauth-login-btn'));
+    await popupO.waitForFunction(() => /ログインできました/.test(document.body.textContent), null, { timeout: 15000 }).catch(() => {});
+    const popupText = await popupO.evaluate(() => document.body.textContent).catch(() => '');
+    assert(/ログインできました/.test(popupText), '画面の「Google でログイン」から許可画面を経て完了画面が出る');
+    await popupO.close().catch(() => {});
+    await page.click('#settings-dialog .cancel');
+    // 許可が取り消されたら、原因と「ログインし直す」が案内される
+    oauthMock.revoked = true;
+    const diagRevoked = await httpJson(3987, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: oid, user: OAUTH_USER, imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }) });
+    oauthMock.revoked = false;
+    assert(/Google のログインが使えません/.test(diagRevoked.verdict?.title || '') && diagRevoked.verdict.steps.some((t) => /ログインし直して/.test(t)), `許可が取り消されると「ログインし直す」が案内される (実際: ${diagRevoked.verdict?.title})`);
+    // パスワード方式に戻せる(戻すとパスワード未設定になる)
+    const revert = await httpJson(3987, `/api/accounts/${oid}/auth-method`, { method: 'POST', body: JSON.stringify({ auth: 'password' }) });
+    assert(revert.ok === true && revert.account.auth === 'password' && revert.account.hasPass === false, 'パスワード方式に戻せる(戻した後はパスワードの入力待ち)');
+    // 既存のパスワード方式のアカウントはそのまま使える(併存)
+    const accU = (await httpJson(3987, '/api/config')).accounts.find((a) => a.email === USER);
+    const listU = await httpJson(3987, `/api/messages?account=${accU.id}&mailbox=INBOX`);
+    assert(accU.auth === 'password' && accU.hasPass === true && Array.isArray(listU.messages || listU), '同じアプリ内でパスワード方式のアカウントは今までどおり使える');
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -6143,6 +6293,8 @@ async function imapCheck(fn) {
     if (appProcH) appProcH.kill();
     if (appProcI) appProcI.kill();
     if (appProcJ) appProcJ.kill();
+    if (appProcK) appProcK.kill();
+    oauthServer.close();
     if (imapServer2) imapServer2.close();
     imapServer.close();
     smtpServer.close();

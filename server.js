@@ -231,18 +231,133 @@ function accountSummary(a) {
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
     hasPass: Boolean(a.pass),
+    auth: a.auth === 'oauth' ? 'oauth' : 'password', // 認証方式(パスワード / Google でログイン)
+    oauthEmail: a.oauthEmail || '',
     signature: a.signature || '',
   };
 }
 
+// ---- Google OAuth(「Google でログイン」) ----
+// アプリパスワードの代わりに、ブラウザで Google にログインして許可する方式。
+// 任意の機能で、使わなければ従来のパスワード方式のまま何も変わらない。
+// 仕組み:
+//  - Google Cloud で作った「デスクトップ アプリ」のクライアント ID / シークレットを設定に入れる
+//    (全PC共通。同期で配る。Google はインストール型アプリのシークレットを秘密として扱わない)
+//  - 「Google でログイン」で OAuth(PKCE 付き)を行い、更新トークンを受け取る
+//  - 更新トークンはそのアカウントの pass 欄に入れ、auth='oauth' を付ける。
+//    こうすると既存のパスワード共有(暗号化した束で PC 間に配る)がそのまま使える
+//  - 接続時は更新トークンからアクセストークンを得て IMAP/SMTP に XOAUTH2 で入る
+//  - ログイン時の id_token のメールアドレスがアカウントのアドレスと違えば拒否する
+//    (「別の Google アカウントで作ってしまった」事故を構造的に防ぐ)
+const GOOGLE_AUTH_URL = process.env.GOOGLE_OAUTH_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = process.env.GOOGLE_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const OAUTH_SCOPES = 'https://mail.google.com/ openid email';
+const oauthPending = new Map(); // state → { accountId, verifier, createdAt }
+const oauthTokens = new Map(); // accountId → { accessToken, expiresAt, refreshToken }
+
+function isOauth(account) {
+  return account?.auth === 'oauth';
+}
+
+function oauthClient(config) {
+  const g = (config || loadConfig()).oauth?.google || {};
+  return { clientId: String(g.clientId || '').trim(), clientSecret: String(g.clientSecret || '').trim() };
+}
+
+function oauthRedirectUri() {
+  return `http://127.0.0.1:${PORT}/api/oauth/google/callback`;
+}
+
+function oauthError(message, extra = {}) {
+  const err = new Error(message);
+  err.authenticationFailed = true;
+  err.oauth = true;
+  Object.assign(err, extra);
+  return err;
+}
+
+async function oauthTokenRequest(params) {
+  const body = new URLSearchParams(params);
+  let res;
+  try {
+    res = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+      signal: AbortSignal.timeout(20 * 1000),
+    });
+  } catch (e) {
+    throw new Error(`Google のトークンサーバーに接続できません: ${e.message}`);
+  }
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.error) {
+    const code = json.error || `HTTP ${res.status}`;
+    const desc = json.error_description || '';
+    if (code === 'invalid_grant') {
+      throw oauthError(
+        'Google のログインが無効になりました(アクセスの取り消し・パスワード変更・期限切れなど)。設定画面で「Google でログイン」をやり直してください',
+        { code }
+      );
+    }
+    if (code === 'invalid_client' || code === 'unauthorized_client') {
+      throw oauthError(`Google のクライアント ID / シークレットが正しくありません(${code}${desc ? ': ' + desc : ''})。設定画面の「Google Cloud のクライアント設定」を確認してください`, { code });
+    }
+    throw oauthError(`Google のトークン取得に失敗しました: ${code}${desc ? ' ' + desc : ''}`, { code });
+  }
+  return json;
+}
+
+// id_token(JWT)の中身からメールアドレスを取り出す(署名検証は Google から直接受け取った応答なので省く)
+function emailFromIdToken(idToken) {
+  try {
+    const payload = JSON.parse(Buffer.from(String(idToken).split('.')[1], 'base64url').toString('utf8'));
+    return String(payload.email || '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+// 接続に使うアクセストークン(期限が近ければ更新トークンで取り直す)
+async function getAccessToken(account) {
+  if (!account?.pass) throw oauthError('Google でログインしていません。設定画面で「Google でログイン」を押してください');
+  const cached = oauthTokens.get(account.id);
+  if (cached && cached.refreshToken === account.pass && cached.expiresAt - 60 * 1000 > Date.now()) return cached.accessToken;
+  const { clientId, clientSecret } = oauthClient();
+  if (!clientId) throw oauthError('Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください');
+  const json = await oauthTokenRequest({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: account.pass,
+    grant_type: 'refresh_token',
+  });
+  const entry = {
+    accessToken: json.access_token,
+    expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
+    refreshToken: account.pass,
+  };
+  oauthTokens.set(account.id, entry);
+  return entry.accessToken;
+}
+
+// 接続用の認証情報(パスワード方式ならそのまま、OAuth ならアクセストークン)
+async function imapAuthFor(account) {
+  if (!isOauth(account)) return { user: account.user, pass: account.pass };
+  return { user: account.user, accessToken: await getAccessToken(account) };
+}
+
+async function smtpAuthFor(account) {
+  if (!isOauth(account)) return { user: account.user, pass: account.pass };
+  return { type: 'OAuth2', user: account.user, accessToken: await getAccessToken(account) };
+}
+
 // ---- IMAP 接続 ----
 
-function createImapClient(account) {
-  return new ImapFlow({
+async function createImapClient(account) {
+  const client = new ImapFlow({
     host: account.imap.host,
     port: account.imap.port,
     secure: account.imap.secure !== false,
-    auth: { user: account.user, pass: account.pass },
+    auth: await imapAuthFor(account),
     logger: false,
     // 応答が来なくなった接続(スリープ復帰後など)をいつまでも待たない。
     // socketTimeout は「無通信がこの時間続いたら切る」なので、
@@ -252,6 +367,9 @@ function createImapClient(account) {
     greetingTimeout: 15 * 1000, // サーバーの挨拶まで
     socketTimeout: Number(process.env.IMAP_SOCKET_TIMEOUT) || 60 * 1000, // 無通信の上限
   });
+  // 使い終わった後に届く切断・タイムアウトの通知でプロセスが落ちないように(どの用途の接続でも)
+  client.on('error', () => {});
+  return client;
 }
 
 function getAccount(accountId) {
@@ -314,7 +432,7 @@ async function pooledImapClient(account, lane = 'main') {
     imapPool.delete(poolKey);
     entry.client.logout().catch(() => {});
   }
-  const client = createImapClient(account);
+  const client = await createImapClient(account);
   client.on('error', () => {}); // 切断時の未処理例外でプロセスが落ちないように
   client.on('close', () => {
     if (imapPool.get(poolKey)?.client === client) imapPool.delete(poolKey);
@@ -587,10 +705,13 @@ function describeConnError(err, account) {
   let msg = err?.message || String(err);
   if (text && !msg.includes(text)) msg = `${msg}: ${text}`;
   msg += code;
+  if (err?.oauth) return msg; // OAuth のトークン取得の失敗は、それ自体が対処を含む文
   if (isAuthError(err)) {
     msg = `認証に失敗しました(ユーザー名かパスワードが拒否されました): ${msg}`;
     const host = `${account?.imap?.host || ''} ${account?.smtp?.host || ''}`;
-    if (/gmail\.com|google/i.test(host)) {
+    if (account?.auth === 'oauth') {
+      msg += '\nGoogle でログインした許可が無効になった可能性があります。設定画面でこのアカウントの「Google でログイン」をやり直してください';
+    } else if (/gmail\.com|google/i.test(host)) {
       msg +=
         '\nGoogle のアプリパスワードが無効になった可能性があります(Google 側でのパスワード変更・' +
         '2段階認証の設定変更・Workspace 管理者による制限など)。' +
@@ -1542,6 +1663,7 @@ function getSyncStamps(config) {
     accounts: 0,
     pop3: 0,
     passwords: 0,
+    oauth: 0,
     ...(config.syncStamps || {}),
   };
 }
@@ -1557,6 +1679,7 @@ function accountDefs(config) {
     email: a.email || a.user,
     user: a.user,
     type: a.type || 'imap',
+    auth: a.auth === 'oauth' ? 'oauth' : 'password',
     avatarColor: a.avatarColor || '',
     avatarText: a.avatarText || '',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
@@ -1845,8 +1968,8 @@ function decryptJson(entry, password) {
 function bundleItem(bundle, key, bundleTs) {
   const v = bundle?.[key];
   if (!v) return null;
-  if (typeof v === 'string') return { pass: v, ts: bundleTs || 0 };
-  return v.pass ? { pass: v.pass, ts: v.ts || bundleTs || 0 } : null;
+  if (typeof v === 'string') return { pass: v, ts: bundleTs || 0, auth: 'password' };
+  return v.pass ? { pass: v.pass, ts: v.ts || bundleTs || 0, auth: v.auth === 'oauth' ? 'oauth' : 'password' } : null;
 }
 
 function normalizeBundle(bundle, bundleTs) {
@@ -2077,6 +2200,7 @@ async function pullFromClient(client, viaAccount) {
             email: r.email || key,
             user: r.user || key,
             type: r.type === 'pop3' ? 'pop3' : 'imap',
+            auth: r.auth === 'oauth' ? 'oauth' : 'password',
             pass: '', // パスワードは同期しない(このPCで入力)
             imap: r.imap,
             smtp: r.smtp,
@@ -2089,6 +2213,7 @@ async function pullFromClient(client, viaAccount) {
         } else if (remoteNewer) {
           if (r.name) local.name = r.name;
           local.type = r.type === 'pop3' ? 'pop3' : 'imap';
+          if (r.auth) local.auth = r.auth === 'oauth' ? 'oauth' : 'password';
           local.imap = r.imap;
           local.smtp = r.smtp;
           if (r.avatarColor !== undefined) local.avatarColor = r.avatarColor;
@@ -2134,6 +2259,14 @@ async function pullFromClient(client, viaAccount) {
       if (!config.ai) config.ai = {};
       config.ai.patterns = doc.aiPatterns;
       stamps.ai = remote.ai;
+      changed = true;
+    }
+    });
+    await section('Google ログイン設定', async () => {
+    // Google Cloud のクライアント ID / シークレット(全PC共通)。新しい方を採用
+    if ((remote.oauth || 0) > stamps.oauth && doc.oauth && typeof doc.oauth === 'object') {
+      config.oauth = doc.oauth;
+      stamps.oauth = remote.oauth;
       changed = true;
     }
     });
@@ -2192,6 +2325,7 @@ async function pullFromClient(client, viaAccount) {
           if (!a.pass || item.ts > (a.passTs || 0)) {
             a.pass = item.pass;
             a.passTs = item.ts;
+            if (item.auth) a.auth = item.auth; // OAuth の更新トークンならその印も一緒に
             applied = true;
           }
         }
@@ -2292,8 +2426,11 @@ async function pushToClient(client, account) {
         signatures: remoteNewer('signatures')
           ? remoteStamps.signatures
           : localStamps.signatures || 0,
+        oauth: remoteNewer('oauth') ? remoteStamps.oauth || 0 : localStamps.oauth || 0,
       },
       accounts: [...localDefs, ...remoteOnlyDefs],
+      // Google ログイン(OAuth)のクライアント設定(全PC共通)
+      oauth: remoteNewer('oauth') && remoteDoc?.oauth ? remoteDoc.oauth : config.oauth || remoteDoc?.oauth || {},
       // 連絡先は丸ごと置き換えず、サーバー上の一覧と1件ごとに突き合わせる
       contacts: mergeContactLists(loadContacts(), remoteDoc?.contacts, {
         ...(remoteDoc?.contactsDeleted || {}),
@@ -2327,10 +2464,10 @@ async function pushToClient(client, account) {
         // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts}}。
         // (以前の {key: 'pass'} 形式も読めるようにしてある)
         const bundle = Object.fromEntries(
-          withPass.map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || localTs }])
+          withPass.map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || localTs, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
         );
         const canon = (o) =>
-          JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k].pass, o[k].ts]));
+          JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k].pass, o[k].ts, o[k].auth || 'password']));
         for (const t of getSyncAccounts()) {
           const key = accountSyncKey(t);
           const remoteEntry = out[key];
@@ -2573,10 +2710,30 @@ app.post('/api/accounts/diagnose', async (req, res) => {
   const user = String(b.user || b.email || existing?.user || '').trim();
   const pass = String(b.pass || '') || existing?.pass || '';
   if (!user || !b.imap?.host) return res.status(400).json({ error: 'メールアドレスと受信サーバーを入力してください' });
-  if (!pass) return res.status(400).json({ error: 'パスワードを入力してください' });
+  const useOauth = !String(b.pass || '') && isOauth(existing);
+  if (!pass) {
+    return res.status(400).json({
+      error: existing?.auth === 'oauth' || b.auth === 'oauth' ? 'まだ Google でログインしていません。「Google でログイン」を押してください' : 'パスワードを入力してください',
+    });
+  }
+  let accessToken = '';
+  let oauthCheck = null;
+  if (useOauth) {
+    try {
+      accessToken = await getAccessToken(existing);
+      oauthCheck = { name: `Google のアクセストークン取得(${existing.oauthEmail || user})`, ok: true, detail: '' };
+    } catch (e) {
+      return res.json({
+        checks: [{ name: 'Google のアクセストークン取得', ok: false, detail: e.message }],
+        verdict: { title: 'Google のログインが使えません', severity: 'error', kind: 'account', steps: [e.message, 'この画面の「Google でログイン」を押して、' + user + ' でログインし直してください'] },
+      });
+    }
+  }
   const acc = {
     user,
     pass,
+    auth: useOauth ? 'oauth' : 'password',
+    accessToken,
     type: b.type === 'pop3' ? 'pop3' : 'imap',
     imap: {
       host: String(b.imap.host).trim(),
@@ -2593,10 +2750,142 @@ app.post('/api/accounts/diagnose', async (req, res) => {
   };
   try {
     const result = await diagnoseAccount(acc);
+    if (oauthCheck) result.checks.unshift(oauthCheck);
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: `診断に失敗しました: ${err.message}` });
   }
+});
+
+// ---- Google でログイン(OAuth) の入口 ----
+app.get('/api/oauth/google', (req, res) => {
+  const { clientId } = oauthClient();
+  res.json({ configured: Boolean(clientId), clientId, redirectUri: oauthRedirectUri(), authUrl: GOOGLE_AUTH_URL });
+});
+
+app.post('/api/oauth/google', (req, res) => {
+  const clientId = String(req.body?.clientId || '').trim();
+  const clientSecret = String(req.body?.clientSecret || '').trim();
+  if (!clientId) return res.status(400).json({ error: 'クライアント ID を入力してください' });
+  const config = loadConfig();
+  config.oauth = { ...(config.oauth || {}), google: { clientId, clientSecret, updatedAt: Date.now() } };
+  saveConfig(config);
+  oauthTokens.clear();
+  markSync('oauth');
+  res.json({ ok: true, configured: true, clientId });
+});
+
+// ログイン開始: ブラウザを Google の許可画面へ送る(このPCのブラウザからだけ)
+app.get('/api/oauth/google/start', (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).send('このPCのブラウザから開いてください');
+  const config = loadConfig();
+  const account = config.accounts.find((a) => a.id === String(req.query.account || ''));
+  if (!account) return res.status(404).send('アカウントが見つかりません');
+  const { clientId } = oauthClient(config);
+  if (!clientId) return res.status(400).send('Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください');
+  for (const [k, v] of oauthPending) if (Date.now() - v.createdAt > 15 * 60 * 1000) oauthPending.delete(k);
+  const state = crypto.randomBytes(16).toString('base64url');
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  oauthPending.set(state, { accountId: account.id, verifier, createdAt: Date.now() });
+  const url = new URL(GOOGLE_AUTH_URL);
+  url.search = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: oauthRedirectUri(),
+    response_type: 'code',
+    scope: OAUTH_SCOPES,
+    access_type: 'offline',
+    prompt: 'consent',
+    include_granted_scopes: 'true',
+    login_hint: account.email || account.user, // 正しいアカウントを選んだ状態で開く
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+  }).toString();
+  res.redirect(url.toString());
+});
+
+function oauthResultPage(ok, title, detail) {
+  const color = ok ? '#1a7f37' : '#b42318';
+  return `<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>シンプル同期メール</title>
+<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:60px auto;padding:0 20px;line-height:1.7}h1{font-size:20px;color:${color}}p{white-space:pre-wrap}button{font-size:14px;padding:6px 14px}</style></head>
+<body><h1>${ok ? '✅' : '⚠️'} ${title}</h1><p>${detail}</p>
+<p>${ok ? 'この窓は閉じてください(自動で閉じます)。' : 'この窓を閉じて、アプリの設定画面からやり直してください。'}</p>
+<button onclick="window.close()">閉じる</button>
+${ok ? '<script>setTimeout(function(){window.close()},1500)</script>' : ''}</body></html>`;
+}
+
+app.get('/api/oauth/google/callback', async (req, res) => {
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  const pending = oauthPending.get(String(req.query.state || ''));
+  oauthPending.delete(String(req.query.state || ''));
+  if (req.query.error) return res.status(400).send(oauthResultPage(false, 'Google でログインできませんでした', esc(`Google からの応答: ${req.query.error}`)));
+  if (!pending || !req.query.code) return res.status(400).send(oauthResultPage(false, 'ログインの手続きが見つかりません', '時間切れか、別の窓で始めた手続きです。設定画面から「Google でログイン」をやり直してください'));
+  const config = loadConfig();
+  const account = config.accounts.find((a) => a.id === pending.accountId);
+  if (!account) return res.status(404).send(oauthResultPage(false, 'アカウントが見つかりません', ''));
+  const { clientId, clientSecret } = oauthClient(config);
+  let json;
+  try {
+    json = await oauthTokenRequest({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code: String(req.query.code),
+      code_verifier: pending.verifier,
+      grant_type: 'authorization_code',
+      redirect_uri: oauthRedirectUri(),
+    });
+  } catch (e) {
+    return res.status(400).send(oauthResultPage(false, 'Google からトークンを受け取れませんでした', esc(e.message)));
+  }
+  const email = emailFromIdToken(json.id_token);
+  const want = String(account.email || account.user || '').toLowerCase();
+  if (email && want && email !== want) {
+    console.log(`Google ログイン: 別のアカウント(${email})でログインされたため拒否しました(必要: ${want})`);
+    return res.status(400).send(
+      oauthResultPage(
+        false,
+        '別の Google アカウントでログインされました',
+        esc(`ログインしたのは「${email}」ですが、このアカウントは「${want}」です。\nもう一度「Google でログイン」を押し、Google の画面で ${want} を選んでください(違うアカウントが出たら「別のアカウントを使用」を選びます)。`)
+      )
+    );
+  }
+  if (!json.refresh_token) {
+    return res.status(400).send(oauthResultPage(false, 'Google から更新トークンが届きませんでした', '許可画面で「許可」を押したか確認し、もう一度お試しください。それでも出ない場合は myaccount.google.com/permissions でこのアプリのアクセスを削除してからやり直してください'));
+  }
+  account.auth = 'oauth';
+  account.pass = json.refresh_token;
+  account.passTs = Date.now();
+  account.oauthEmail = email || want;
+  oauthTokens.set(account.id, {
+    accessToken: json.access_token,
+    expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
+    refreshToken: json.refresh_token,
+  });
+  saveConfig(config);
+  pop3AuthFailedAt.delete(account.id);
+  noteAccountOk(account);
+  markSync('passwords');
+  markSync('accounts');
+  console.log(`Google ログイン: ${account.email || account.user} を OAuth に切り替えました`);
+  if (!process.env.SYNC_DISABLED) setTimeout(() => syncPull().catch(() => {}), 300);
+  res.send(oauthResultPage(true, 'Google でログインできました', esc(`${account.email || account.user} をこの方式で使います。他の PC にも同期で届きます。`)));
+});
+
+// 認証方式を戻す(パスワード方式へ)。パスワードは未設定になるので入れ直してもらう
+app.post('/api/accounts/:id/auth-method', (req, res) => {
+  const config = loadConfig();
+  const account = config.accounts.find((a) => a.id === req.params.id);
+  if (!account) return res.status(404).json({ error: 'アカウントが見つかりません' });
+  const auth = req.body?.auth === 'oauth' ? 'oauth' : 'password';
+  if ((account.auth === 'oauth') === (auth === 'oauth')) return res.json({ ok: true, account: accountSummary(account) });
+  account.auth = auth;
+  account.pass = ''; // 方式が変わるので秘密も入れ直し(OAuth はログイン、パスワードは入力)
+  account.passTs = Date.now();
+  oauthTokens.delete(account.id);
+  saveConfig(config);
+  markSync('accounts');
+  res.json({ ok: true, account: accountSummary(account) });
 });
 
 app.get('/api/open-with', (req, res) => {
@@ -2702,13 +2991,19 @@ app.post('/api/accounts', async (req, res) => {
   const recvType = type === 'pop3' ? 'pop3' : 'imap';
   const config = loadConfig();
   const existing = id ? config.accounts.find((a) => a.id === id) : null;
+  // 認証方式: パスワードを新しく入れたらパスワード方式。入れなければ既存(OAuth 含む)を維持。
+  // 新規で auth='oauth' を指定されたら、ログイン待ち(pass 空)のアカウントとして作る
+  const keepOauth = !pass && isOauth(existing);
+  const wantOauth = keepOauth || (!pass && req.body?.auth === 'oauth' && recvType !== 'pop3');
   const account = {
     id: existing?.id || crypto.randomUUID(),
     name: name || email || user,
     email: email || user,
     user,
     type: recvType,
-    pass: pass || existing?.pass || '',
+    auth: wantOauth ? 'oauth' : 'password',
+    oauthEmail: keepOauth ? existing.oauthEmail || '' : '',
+    pass: pass || (keepOauth ? existing.pass : '') || (!wantOauth ? existing?.pass || '' : ''),
     signature: signature !== undefined ? String(signature) : existing?.signature || '',
     avatarColor:
       avatarColor !== undefined ? String(avatarColor) : existing?.avatarColor || '',
@@ -2735,7 +3030,7 @@ app.post('/api/accounts', async (req, res) => {
       if (isPop3(account)) {
         await withPop3(account, async () => {});
       } else {
-        const client = createImapClient(account);
+        const client = await createImapClient(account);
         await client.connect();
         await client.logout().catch(() => {});
       }
@@ -2791,7 +3086,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
     if (isPop3(account)) {
       await withPop3({ ...account, pass }, async () => {});
     } else {
-      const client = createImapClient({ ...account, pass });
+      const client = await createImapClient({ ...account, pass, auth: 'password' });
       await client.connect();
       await client.logout().catch(() => {});
     }
@@ -4251,7 +4546,7 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
     host: account.smtp.host,
     port: account.smtp.port,
     secure: account.smtp.secure,
-    auth: { user: account.user, pass: account.pass },
+    auth: await smtpAuthFor(account),
   });
   const from = account.name
     ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
@@ -4925,7 +5220,7 @@ process.on('unhandledRejection', (err) => {
   console.error('処理されなかったエラー(動作は継続します):', err?.stack || err);
 });
 process.on('uncaughtException', (err) => {
-  console.error('致命的なエラーのため終了します:', err?.stack || err);
+  console.error(`致命的なエラーのため終了します(ポート ${PORT}):`, err?.stack || err);
   process.exit(1);
 });
 

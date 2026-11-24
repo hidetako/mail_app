@@ -1489,3 +1489,11 @@ body.dark #health-banner .health-item strong { color: #f5b041; }
 #health-banner button { padding: 2px 10px; font-size: 12px; }
 #health-banner .health-steps { flex-basis: 100%; margin: 2px 0 4px 20px; padding: 0 0 0 16px; line-height: 1.6; }
 #health-banner .health-steps li { margin: 2px 0; }
+
+/* Google でログイン(OAuth) */
+#oauth-block { border: 1px dashed var(--border, #c9d3df); border-radius: 8px; padding: 8px 12px; margin: 0 0 10px; }
+#oauth-block details { margin-top: 6px; }
+#oauth-block summary { cursor: pointer; font-size: 12px; color: var(--accent-text, #1a5fb4); }
+#oauth-status.ok { color: #1a7f37; }
+body.dark #oauth-status.ok { color: #6fcf97; }
+#oauth-login-btn.oauth-primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }

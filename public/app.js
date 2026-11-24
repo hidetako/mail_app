@@ -3983,6 +3983,7 @@ function openSettings(editId = null) {
     .catch(() => {});
   $('#settings-error').textContent = '';
   $('#notify-toggle').checked = Boolean(state.ui.notify);
+  reloadOauthCfg();
   const dlg = $('#settings-dialog');
   if (!dlg.open) dlg.showModal();
   api('/api/sync/status')
@@ -4159,6 +4160,7 @@ function renderAccountList(editId) {
   state.accounts.forEach((acc, i) => {
     const div = document.createElement('div');
     div.className = 'acc' + (acc.id === editId ? ' editing' : '');
+    div.dataset.id = acc.id;
     div.innerHTML = `
       <span class="acc-order">
         <button type="button" class="order-up" title="表示順を上へ" ${i === 0 ? 'disabled' : ''}>▲</button>
@@ -4168,7 +4170,7 @@ function renderAccountList(editId) {
       </span>
       <span>👤 ${escapeHtml(acc.name || acc.email)}</span>
       <span class="mail">${escapeHtml(acc.email)}</span>
-      ${acc.hasPass ? '' : '<span class="nopass">🔑 パスワード未設定</span>'}`;
+      ${acc.auth === 'oauth' ? '<span class="nopass" title="Google でログイン(OAuth)">🔐 Google</span>' : ''}${acc.hasPass ? '' : acc.auth === 'oauth' ? '<span class="nopass">⚠️ Google でログインが必要</span>' : '<span class="nopass">🔑 パスワード未設定</span>'}`;
     div.onclick = () => openSettings(acc.id);
     div.querySelector('.order-up').onclick = (e) => {
       e.stopPropagation();
@@ -4208,6 +4210,8 @@ function fillSettingsForm(acc) {
   $('#cfg-name').value = acc?.name || '';
   $('#cfg-user').value = acc?.user || '';
   $('#cfg-pass').value = '';
+  $('#cfg-auth').value = acc?.auth === 'oauth' ? 'oauth' : 'password';
+  updateAuthUi(acc);
   $('#cfg-recv-type').value = acc?.type || 'imap';
   $('#pop3-hint').hidden = (acc?.type || 'imap') !== 'pop3';
   $('#cfg-imap-host').value = acc?.imap.host || '';
@@ -4235,6 +4239,151 @@ function updateAvatarPreview(acc) {
 $('#cfg-avatar-color').oninput = () => updateAvatarPreview();
 $('#cfg-avatar-text').oninput = () => updateAvatarPreview();
 
+// ---- Google でログイン(OAuth) ----
+// 認証方式の切り替えに合わせて、パスワード欄と「Google でログイン」の表示を切り替える
+function updateAuthUi(acc) {
+  const oauth = $('#cfg-auth').value === 'oauth';
+  $('#cfg-pass-label').hidden = oauth;
+  $('#oauth-block').hidden = !oauth;
+  const st = $('#oauth-status');
+  const loggedIn = acc?.auth === 'oauth' && acc?.hasPass;
+  st.textContent = loggedIn
+    ? `✅ Google でログイン済み(${acc.oauthEmail || acc.email})。アプリパスワードは不要です`
+    : acc?.auth === 'oauth'
+      ? '⚠️ まだログインしていません。「Google でログイン」を押してください'
+      : 'アプリパスワードの代わりに、ブラウザで Google にログインして許可する方式です。「Google でログイン」を押すと手続きが始まります';
+  st.classList.toggle('ok', Boolean(loggedIn));
+  $('#oauth-login-btn').textContent = loggedIn ? '🔐 Google でログインし直す' : '🔐 Google でログイン';
+  $('#oauth-login-btn').classList.toggle('oauth-primary', !loggedIn); // ※ 'primary' は使わない(フォームの送信ボタンと紛れる)
+  $('#oauth-revert-btn').hidden = acc?.auth !== 'oauth';
+  renderOauthClient();
+}
+$('#cfg-auth').onchange = () => updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
+
+function renderOauthClient() {
+  const c = state.oauthCfg || {};
+  $('#oauth-client-status').textContent = c.configured
+    ? `✅ 設定済み(クライアント ID: ${c.clientId.slice(0, 12)}…)。全PCに同期されます`
+    : '⚠️ 未設定です。最初の 1 回だけ、下の手順で作ったクライアント ID とシークレットを入れてください';
+  $('#oauth-client-details').open = !c.configured && $('#cfg-auth').value === 'oauth';
+  $('#oauth-redirect-uri').textContent = c.redirectUri || '';
+  if (c.configured && !$('#oauth-client-id').value) $('#oauth-client-id').value = c.clientId || '';
+}
+
+async function reloadOauthCfg() {
+  try {
+    state.oauthCfg = await api('/api/oauth/google');
+  } catch {
+    state.oauthCfg = null;
+  }
+  renderOauthClient();
+}
+
+$('#oauth-client-save').onclick = async () => {
+  try {
+    await api('/api/oauth/google', {
+      method: 'POST',
+      body: JSON.stringify({ clientId: $('#oauth-client-id').value.trim(), clientSecret: $('#oauth-client-secret').value.trim() }),
+    });
+    $('#oauth-client-secret').value = '';
+    toast('Google のクライアント設定を保存しました(他のPCにも同期されます)');
+    await reloadOauthCfg();
+  } catch (err) {
+    toast(`⚠️ ${err.message}`, { ms: 5000 });
+  }
+};
+
+// 「Google でログイン」: 必要ならアカウントを先に保存し、ブラウザの別窓で Google の許可画面を開く。
+// 許可が済むと本体が更新トークンを保存するので、それを待って画面を更新する
+let oauthLoginRunning = false;
+async function startOauthLogin(accId, { fromSettings = true } = {}) {
+  if (oauthLoginRunning) return;
+  if (!state.oauthCfg) await reloadOauthCfg();
+  if (!state.oauthCfg?.configured) {
+    if (fromSettings) {
+      $('#cfg-auth').value = 'oauth';
+      updateAuthUi(state.accounts.find((a) => a.id === accId));
+      $('#oauth-client-details').open = true;
+      $('#oauth-client-id').focus();
+    }
+    toast('先に「Google Cloud のクライアント設定」(クライアント ID とシークレット)を入れてください', { ms: 6000 });
+    return;
+  }
+  let id = accId;
+  if (!id) {
+    // 新規アカウント: ログイン待ちの状態で先に保存する(メールアドレスとサーバーが必要)
+    const payload = { ...settingsFormPayload(), auth: 'oauth', pass: '' };
+    if (!payload.user || !payload.imap.host || !payload.smtp.host) {
+      $('#settings-error').textContent = 'メールアドレスと受信/送信サーバーを入力してから「Google でログイン」を押してください';
+      return;
+    }
+    try {
+      const r = await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
+      id = r.account.id;
+      await reloadConfig();
+      renderAccountList(id);
+      $('#cfg-id').value = id;
+    } catch (err) {
+      $('#settings-error').textContent = err.message;
+      return;
+    }
+  }
+  const acc = state.accounts.find((a) => a.id === id);
+  const w = window.open(`/api/oauth/google/start?account=${encodeURIComponent(id)}`, 'mailapp-oauth', 'width=560,height=720');
+  if (!w) {
+    toast('⚠️ ポップアップがブロックされました。許可してからもう一度押してください', { ms: 6000 });
+    return;
+  }
+  oauthLoginRunning = true;
+  toast(`Google の画面で ${acc?.email || ''} を選んで許可してください。終わるとここに戻ります`, { ms: 8000 });
+  const started = Date.now();
+  const before = acc ? `${acc.auth}:${acc.hasPass}:${acc.oauthEmail || ''}` : '';
+  const poll = setInterval(async () => {
+    try {
+      const cfg = await api('/api/config');
+      const now = (cfg.accounts || []).find((a) => a.id === id);
+      const sig = now ? `${now.auth}:${now.hasPass}:${now.oauthEmail || ''}` : '';
+      if (now && now.auth === 'oauth' && now.hasPass && sig !== before) {
+        clearInterval(poll);
+        oauthLoginRunning = false;
+        state.accounts = cfg.accounts;
+        toast(`✅ ${now.email} で Google にログインしました`);
+        if ($('#settings-dialog').open) {
+          renderAccountList(id);
+          fillSettingsForm(now);
+          $('#settings-error').textContent = '';
+        }
+        if ($('#password-dialog').open) $('#password-dialog').close();
+        renderFolderPane();
+        if (!state.accountId) selectAccount(id);
+        pullSharedSettings();
+        return;
+      }
+    } catch {}
+    if (Date.now() - started > 5 * 60 * 1000 || (w.closed && Date.now() - started > 15 * 1000)) {
+      clearInterval(poll);
+      oauthLoginRunning = false;
+    }
+  }, 2000);
+}
+$('#oauth-login-btn').onclick = () => startOauthLogin($('#cfg-id').value || null);
+$('#oauth-revert-btn').onclick = async () => {
+  const id = $('#cfg-id').value;
+  if (!id || !confirm('パスワード(アプリパスワード)方式に戻しますか? 戻した後はパスワードの入力が必要です')) return;
+  try {
+    await api(`/api/accounts/${id}/auth-method`, { method: 'POST', body: JSON.stringify({ auth: 'password' }) });
+    await reloadConfig();
+    renderAccountList(id);
+    fillSettingsForm(state.accounts.find((a) => a.id === id));
+    toast('パスワード方式に戻しました。パスワードを入れて保存してください');
+  } catch (err) {
+    toast(`⚠️ ${err.message}`, { ms: 5000 });
+  }
+};
+$('#password-oauth-btn').onclick = () => {
+  if (passwordDialogAccount) startOauthLogin(passwordDialogAccount.id, { fromSettings: false });
+};
+
 // 設定画面の入力内容(アカウント1件分)。保存と診断で共通
 function settingsFormPayload() {
   const user = $('#cfg-user').value.trim();
@@ -4244,7 +4393,8 @@ function settingsFormPayload() {
     email: user,
     user,
     type: $('#cfg-recv-type').value,
-    pass: $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
+    auth: $('#cfg-auth').value === 'oauth' ? 'oauth' : 'password',
+    pass: $('#cfg-auth').value === 'oauth' ? '' : $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
     signature: $('#cfg-signature').value.trim(),
     avatarColor: $('#cfg-avatar-color').value,
     avatarText: $('#cfg-avatar-text').value.trim(),
@@ -4375,6 +4525,8 @@ function openPasswordDialog(acc) {
   $('#password-account-label').textContent = acc.email;
   $('#password-input').value = '';
   $('#password-error').textContent = '';
+  const google = acc.auth === 'oauth' || /gmail\.com|googlemail\.com|google\.com$/i.test(acc.imap?.host || '');
+  $('#password-oauth-row').hidden = !google;
   $('#password-dialog').showModal();
 }
 

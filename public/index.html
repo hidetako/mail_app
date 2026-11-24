@@ -191,9 +191,44 @@
           <input type="email" id="cfg-user" required placeholder="you@gmail.com">
         </label>
       </div>
-      <label>パスワード(アプリパスワード)
-        <input type="password" id="cfg-pass" placeholder="編集時は空欄で現在の値を維持">
-      </label>
+      <div class="row">
+        <label class="narrow">認証方式
+          <select id="cfg-auth" title="Google は「Google でログイン」も選べます(アプリパスワード不要)">
+            <option value="password">パスワード(アプリパスワード)</option>
+            <option value="oauth">Google でログイン(OAuth)</option>
+          </select>
+        </label>
+        <label id="cfg-pass-label">パスワード(アプリパスワード)
+          <input type="password" id="cfg-pass" placeholder="編集時は空欄で現在の値を維持">
+        </label>
+      </div>
+      <div id="oauth-block" hidden>
+        <p class="hint" id="oauth-status"></p>
+        <div class="row">
+          <button type="button" id="oauth-login-btn" title="ブラウザで Google にログインして許可します。アプリパスワードは不要です">🔐 Google でログイン</button>
+          <button type="button" id="oauth-revert-btn" title="パスワード(アプリパスワード)方式に戻します" hidden>パスワード方式に戻す</button>
+        </div>
+        <details id="oauth-client-details">
+          <summary>Google Cloud のクライアント設定(全PC共通・1回だけ)</summary>
+          <p class="hint" id="oauth-client-status"></p>
+          <div class="row">
+            <label>クライアント ID
+              <input type="text" id="oauth-client-id" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off">
+            </label>
+            <label>クライアント シークレット
+              <input type="password" id="oauth-client-secret" placeholder="GOCSPX-..." autocomplete="off">
+            </label>
+            <button type="button" id="oauth-client-save">💾 保存</button>
+          </div>
+          <p class="hint">
+            作り方: <a href="https://console.cloud.google.com/apis/credentials" target="_blank">console.cloud.google.com</a> でプロジェクトを作り、
+            「OAuth 同意画面」をユーザーの種類「外部」で作成(スコープに https://mail.google.com/ を追加)→
+            「認証情報」で OAuth クライアント ID を種類「デスクトップ アプリ」で作成 → ID とシークレットをここに貼る →
+            同意画面の公開ステータスを「本番」にする(「テスト」のままだと 7 日でログインが切れます)。
+            リダイレクト先は <code id="oauth-redirect-uri"></code> です(デスクトップ アプリでは登録不要)。
+          </p>
+        </details>
+      </div>
       <div class="row">
         <label class="narrow">受信方式
           <select id="cfg-recv-type">
@@ -293,6 +328,9 @@
     <form id="password-form">
       <h2>🔑 パスワードの入力</h2>
       <p>アカウント <strong id="password-account-label"></strong> のパスワードを入力してください。</p>
+      <p class="row" id="password-oauth-row" hidden>
+        <button type="button" id="password-oauth-btn" title="アプリパスワードの代わりに、ブラウザで Google にログインして許可します">🔐 Google でログイン(アプリパスワード不要)</button>
+      </p>
       <p class="hint">
         Gmail の場合、<strong>通常の Google パスワードでは接続できません</strong>。
         <a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>(16文字)を
