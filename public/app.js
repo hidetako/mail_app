@@ -4135,6 +4135,7 @@ function renderSyncStatus(st) {
 // 「今すぐ更新」: 監視役に頼み、版が変わったら画面を読み込み直す
 let updatingNow = false;
 async function updateNow(btn) {
+  const label = btn.textContent; // 元の表示(終わったら戻す)。書き換える前に控える
   btn.disabled = true;
   btn.textContent = '⬇ 更新しています…';
   let before = '';
@@ -4144,11 +4145,10 @@ async function updateNow(btn) {
   } catch (err) {
     toast(`⚠️ ${err.message}`);
     btn.disabled = false;
-    btn.textContent = '⬇ 今すぐ更新して立ち上げ直す';
+    btn.textContent = label;
     return;
   }
   updatingNow = true;
-  const label = btn.textContent;
   toast('更新を確認しています…(新しい版があれば取り込んで立ち上げ直し、画面を読み込み直します)');
   const started = Date.now();
   const restore = () => {

@@ -6209,7 +6209,12 @@ async function imapCheck(fn) {
       await page.waitForFunction(() => /起動スクリプト/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
       const toast91b = await page.textContent('#toast');
       assert(/起動スクリプト/.test(toast91b), '右下の版数をクリックしても更新確認が走る');
-      await page.waitForFunction(() => /^v\d/.test(document.querySelector('#app-version')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+      let versionRestored = false;
+      try {
+        await page.waitForFunction(() => /^v\d/.test(document.querySelector('#app-version')?.textContent || ''), null, { timeout: 5000 });
+        versionRestored = true;
+      } catch {}
+      assert(versionRestored, `確認が終わると右下の表示は「更新しています…」のままにならず版数に戻る (実際: ${await page.textContent('#app-version')})`);
     } finally {
       if (updBackup) fs.writeFileSync(updPath, updBackup);
       else fs.rmSync(updPath, { force: true });
