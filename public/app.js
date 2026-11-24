@@ -5304,6 +5304,8 @@ async function init() {
   state.accounts = config.accounts;
   if (config.version) $('#app-version').textContent = `v${config.version}`;
   state.loadedVersion = config.version || '';
+  // 右下の版数をクリック → その場で更新確認(設定画面を開かなくても更新できる入口)
+  $('#app-version').onclick = (e) => updateNow(e.currentTarget);
 
   // 別ウィンドウ(メール表示)モード
   if (state.standalone === 'msg') {

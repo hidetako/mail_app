@@ -719,7 +719,9 @@ body.dark .mail-body a { color: #6ea8ff; }
   display: flex;
   gap: 8px;
 }
-#app-version { margin-left: auto; }
+#app-version { margin-left: auto; background: none; border: none; padding: 0 2px; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; }
+#app-version:hover { color: var(--accent-text, #1a5fb4); }
+#app-version:disabled { cursor: progress; text-decoration: none; }
 #compose-open {
   color: var(--accent);
   cursor: pointer;

@@ -6115,6 +6115,12 @@ async function imapCheck(fn) {
       const toast91 = await page.textContent('#toast');
       assert(/起動スクリプト/.test(toast91), `監視役なしで押すと理由が出る (実際: ${toast91.slice(0, 60)})`);
       await page.click('#settings-dialog .cancel');
+      // 右下の版数をクリックしても同じ更新確認ができる(設定を開かなくてよい)
+      await page.click('#app-version');
+      await page.waitForFunction(() => /起動スクリプト/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      const toast91b = await page.textContent('#toast');
+      assert(/起動スクリプト/.test(toast91b), '右下の版数をクリックしても更新確認が走る');
+      await page.waitForFunction(() => /^v\d/.test(document.querySelector('#app-version')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
     } finally {
       if (updBackup) fs.writeFileSync(updPath, updBackup);
       else fs.rmSync(updPath, { force: true });
