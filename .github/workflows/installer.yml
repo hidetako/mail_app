@@ -1,5 +1,7 @@
-# Windows 用インストーラー(MailApp-Setup-<version>.exe)を作る。
-# 版を上げた push と手動実行で動き、できたファイルは Actions の実行結果(Artifacts)から取れる
+# Windows 用インストーラー(MailApp-Setup-<version>.exe)が組み立てられることを確かめる。
+# 版を上げた push で動く。配布物そのものは release ワークフローが Releases に添付するので、
+# ここでは手動実行のときだけ Actions の実行結果(Artifacts)に置く
+# (push のたびに 60 MB を置くと Actions の保存容量の上限に当たり、失敗扱いになるため)
 name: installer
 on:
   push:
@@ -25,7 +27,9 @@ jobs:
           if ($cfg -match 'AUTHORIZATION|extraheader|token') { Write-Error '認証情報が残っています'; exit 1 }
           Get-ChildItem dist/*.exe
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: MailApp-Setup
           path: dist/MailApp-Setup-*.exe
           if-no-files-found: error
+          retention-days: 3
