@@ -1495,6 +1495,7 @@ body.dark #health-banner .health-item strong { color: #f5b041; }
 #health-banner .health-steps li { margin: 2px 0; }
 
 /* Google でログイン(OAuth) */
+#cfg-auth { min-width: 210px; }
 #oauth-block { border: 1px dashed var(--border, #c9d3df); border-radius: 8px; padding: 8px 12px; margin: 0 0 10px; }
 #oauth-block details { margin-top: 6px; }
 #oauth-block summary { cursor: pointer; font-size: 12px; color: var(--accent-text, #1a5fb4); }

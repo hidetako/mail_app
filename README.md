@@ -284,6 +284,8 @@ Gmail の迷惑メールに以前の版の同期データ(件名 `simple-sync-ma
 
 ### Google でログイン(OAuth)を使う場合(アプリパスワード不要)
 
+画面つきの手順書: [docs/oauth-setup.html](docs/oauth-setup.html)(ブラウザで開いてください)
+
 **Google 側の準備(どれか 1 台で 1 回だけ。Workspace の管理者アカウントで行うと警告設定も一緒にできます)**
 
 1. <https://console.cloud.google.com/> にログインし、プロジェクトを 1 つ作る(名前は任意。例: シンプル同期メール)
