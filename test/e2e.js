@@ -1852,6 +1852,11 @@ async function imapCheck(fn) {
       headers: { cookie: setCookie.split(';')[0] },
     });
     assert(withCookie.status === 200, 'Cookieがあれば以後のアクセスが通る');
+    // Google でログインの戻り先(127.0.0.1 宛、Cookie なし)は PIN に阻まれない(state が無ければ 400 の案内になる)
+    const cbNoCookie = await fetch('http://127.0.0.1:3996/api/oauth/google/callback?state=none&code=x');
+    assert(cbNoCookie.status === 400 && /手続きが見つかりません/.test(await cbNoCookie.text()), 'LANモードでも Google ログインの戻り先は PIN なしで本体に届く(Cookie が付かない 127.0.0.1 宛)');
+    const otherNoCookie = await fetch('http://127.0.0.1:3996/api/config');
+    assert(otherNoCookie.status === 401, '戻り先以外は従来どおり PIN が要る');
 
     console.log('== 19. 同期の堅牢化(後から作ったPCにも全アカウントが降りる) ==');
     // 新しいPC-D: 自分でアカウントを登録した「後」に同期しても、

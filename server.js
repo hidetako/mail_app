@@ -140,6 +140,9 @@ if (process.env.LAN_PIN) {
   app.use((req, res, next) => {
     // セッションCookie
     if (loadAuthSessions().has(parseCookies(req).sid)) return next();
+    // Google でログインの戻り先は、Google から 127.0.0.1 宛に戻ってくるため、画面(localhost)の
+    // Cookie が付かない。このPC自身からの呼び出しに限り PIN なしで通す(state は使い捨ての乱数)
+    if (req.path === '/api/oauth/google/callback' && isLoopbackRequest(req)) return next();
     // Basic認証(curl等の互換用)
     const [scheme, encoded] = (req.headers.authorization || '').split(' ');
     const pass =
