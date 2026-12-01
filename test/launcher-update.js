@@ -176,6 +176,15 @@ async function version() {
     st = readStatus();
     assert(st?.startup?.result === 'updated' && st.startup.version === idleVersion && !st.startup.manual, `放置中の更新も記録される (実際: ${JSON.stringify(st?.startup)})`);
 
+    // 画面が開いているときは、アイコンを押し直しても新しい窓を開かない(その画面に前面へ出るよう頼む)
+    await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'win-test', since: 0 }) });
+    const owOpen = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
+    const ping = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'win-test', since: 0 }) }).then((r) => r.json());
+    assert(/すでに画面が開いています/.test(owOpen) && !/画面を開きました/.test(owOpen) && ping.focus > 0, `画面が開いていれば新しい窓を開かず、その画面に前面へ出るよう頼む (出力: ${owOpen.trim().split('\n').pop()})`);
+    await fetch(`http://127.0.0.1:${PORT}/api/presence/win-test/close`, { method: 'POST' });
+    const owClosed = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
+    assert(/すでに起動しています/.test(owClosed) && !/すでに画面が開いています/.test(owClosed), '画面を閉じた後は従来どおり画面を開く');
+
     // 監視役がいない(pid ファイルが無い)ときは待たずに画面を開く
     const pidBackup = fs.readFileSync(path.join(app, 'mailapp-supervisor.pid'), 'utf8');
     fs.rmSync(path.join(app, 'mailapp-supervisor.pid'));

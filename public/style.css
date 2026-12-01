@@ -299,15 +299,29 @@ main[hidden] { display: none; }
 .col-sel { width: 34px; }
 #contacts-table td.sel { text-align: center; }
 #message-table td.sel { text-align: center; width: 34px; }
+/* 選択中のリボンは一覧の見出し行の上に重ねる(行を下に押しやらない) */
+#list-pane { position: relative; }
 #mail-bulkbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  height: 30px;
+  padding: 0 12px;
+  box-sizing: border-box;
   background: var(--accent-light);
   border-bottom: 1px solid var(--border);
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
 }
+#mail-bulkbar button { padding: 2px 10px; font-size: 12px; }
+#mail-bulkbar .spacer { flex: 1; }
+body[data-layout="threecol"] #mail-bulkbar { top: 5px; left: 8px; right: 8px; }
 #mail-bulkbar button { border: 1px solid var(--border); background: #fff; }
 #mail-bulkbar button.danger { color: #c22; }
 #mail-bulkbar[hidden], #abook-bulkbar[hidden] { display: none; }

@@ -4,7 +4,7 @@
 // 「立ち上げ直したのに更新されない」ように見える。そこで先に監視役へ
 // 「いま更新して」と頼み、新しい版で立ち上がってから画面を開く(数秒〜数十秒)。
 const { openBrowser } = require('../lib/open-browser');
-const { updateRunningApp } = require('../lib/request-update');
+const { updateRunningApp, windowAlreadyOpen } = require('../lib/request-update');
 
 const port = Number(process.env.PORT) || 3000;
 const url = `http://localhost:${port}`;
@@ -14,6 +14,10 @@ const url = `http://localhost:${port}`;
   if (r === 'updated') console.log('新しい版に更新しました。');
   else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
   else if (r === 'unsupported') console.log('監視役が古いため更新できません。「シンプル同期メール を停止」してから起動し直してください。');
+  if (await windowAlreadyOpen(port)) {
+    console.log('すでに画面が開いています(その画面を使ってください。新しい窓は開きません)');
+    return;
+  }
   const how = openBrowser(url);
   console.log(
     how === 'skipped'

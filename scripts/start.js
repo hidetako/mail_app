@@ -14,7 +14,7 @@ const path = require('path');
 const readline = require('readline');
 const { execFileSync, spawnSync } = require('child_process');
 const { openBrowser } = require('../lib/open-browser');
-const { updateRunningApp } = require('../lib/request-update');
+const { updateRunningApp, windowAlreadyOpen } = require('../lib/request-update');
 
 const root = path.join(__dirname, '..');
 const lan = process.argv.includes('--lan');
@@ -252,6 +252,11 @@ function ask(question) {
     if (r === 'updated') console.log('新しい版に更新しました。');
     else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
     else if (r === 'unsupported') console.log('監視役が古いため更新できません。MailApp-Stop.bat で止めてから起動し直してください。');
+    if (await windowAlreadyOpen(port)) {
+      console.log('すでに画面が開いています(その画面を使ってください。新しい窓は開きません)');
+      setTimeout(() => process.exit(0), 200);
+      return;
+    }
     console.log(`すでに起動しています → ${url} を開きます`);
     openBrowser(url);
     setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了

@@ -1857,6 +1857,11 @@ async function imapCheck(fn) {
     assert(cbNoCookie.status === 400 && /手続きが見つかりません/.test(await cbNoCookie.text()), 'LANモードでも Google ログインの戻り先は PIN なしで本体に届く(Cookie が付かない 127.0.0.1 宛)');
     const otherNoCookie = await fetch('http://127.0.0.1:3996/api/config');
     assert(otherNoCookie.status === 401, '戻り先以外は従来どおり PIN が要る');
+    // 起動スクリプトからの問い合わせ(版・放置時間・画面の有無)も PIN なしで通る(LAN モードで更新や二重起動防止が働くため)
+    const verNoCookie = await fetch('http://127.0.0.1:3996/api/version');
+    const idleNoCookie = await fetch('http://127.0.0.1:3996/api/idle');
+    const focusNoCookie = await fetch('http://127.0.0.1:3996/api/presence/focus', { method: 'POST' });
+    assert(verNoCookie.status === 200 && idleNoCookie.status === 200 && focusNoCookie.status === 200, 'LANモードでも起動スクリプトからの版・放置時間・画面の有無の問い合わせは通る');
 
     console.log('== 19. 同期の堅牢化(後から作ったPCにも全アカウントが降りる) ==');
     // 新しいPC-D: 自分でアカウントを登録した「後」に同期しても、
@@ -2139,10 +2144,18 @@ async function imapCheck(fn) {
     // 一括操作: 全選択 → 一括既読 → 個別選択 → 一括削除
     await page.click('#refresh-btn');
     await page.waitForSelector('#list-items tr:has-text("Breaking news")', { timeout: 10000 });
+    const firstRowTopBefore = await page.$eval('#list-items tr[data-uid]', (el) => el.getBoundingClientRect().top);
     await page.check('#mail-sel-all');
     await page.waitForSelector('#mail-bulkbar:not([hidden])', { timeout: 5000 });
+    const firstRowTopAfter = await page.$eval('#list-items tr[data-uid]', (el) => el.getBoundingClientRect().top);
+    assert(Math.abs(firstRowTopAfter - firstRowTopBefore) < 1, `選択のリボンが出てもメールの行は下にずれない (${firstRowTopBefore} → ${firstRowTopAfter})`);
     const mailBulkCount = await page.textContent('#mail-bulk-count');
     const mailRowCount = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    await page.click('#mail-bulk-clear');
+    await page.waitForFunction(() => document.querySelector('#mail-bulkbar').hidden, { timeout: 5000 });
+    assert(true, 'リボンの「✕ 解除」で選択を解除して閉じられる');
+    await page.check('#mail-sel-all');
+    await page.waitForSelector('#mail-bulkbar:not([hidden])', { timeout: 5000 });
     assert(
       mailBulkCount.startsWith(`${mailRowCount} 件`),
       `全選択で一括操作バーに件数が出る (実際: ${mailBulkCount} / 行数: ${mailRowCount})`
@@ -4256,7 +4269,7 @@ async function imapCheck(fn) {
       }, 20000);
     });
     assert(
-      startCode === 0 && startOut.includes('すでに起動しています'),
+      startCode === 0 && /すでに起動しています|すでに画面が開いています/.test(startOut),
       `起動口も二度目は画面を開くだけで終わる (終了コード: ${startCode})`
     );
 
@@ -6169,6 +6182,13 @@ async function imapCheck(fn) {
     assert(statuses92.join(',') === '200,409' && smtpReceived.length === before92 + 3, `同時に 2 回押しても 1 通だけ送られる (応答: ${statuses92.join(',')})`);
     const log92 = await httpJson(APP_PORT, '/api/sent-log');
     assert(log92.length >= 3 && log92[0].to === 'dup2@example.org' && !('text' in log92[0]), '送信記録(本文なし)が残り、切り分けに使える');
+
+    console.log('== 90b. 開いている画面を本体が把握し、アイコンの押し直しで二重に開かない ==');
+    const pres90 = await httpJson(APP_PORT, '/api/presence');
+    assert(pres90.windows >= 1, `開いているメイン画面が数えられている (実際: ${pres90.windows})`);
+    await httpJson(APP_PORT, '/api/presence/focus', { method: 'POST' });
+    await page.waitForFunction(() => /この画面をそのまま使ってください/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 25000 }).catch(() => {});
+    assert(/この画面をそのまま使ってください/.test(await page.textContent('#toast')), 'アイコンの押し直しを、開いている画面に知らせる');
 
     console.log('== 91. 新しい版があると画面上部に版数つきで案内が出て、「あとで」で閉じられる ==');
     // 監視役(scripts/start.js)が書く mailapp-update.json を本体のフォルダに置いて見せる

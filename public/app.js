@@ -2082,6 +2082,16 @@ function updateMailBulkbar() {
   $('#mail-sel-all').checked = n > 0 && n === (state.loadedMessages || []).length;
 }
 
+// リボンは見出し行(全選択のチェックボックス)の上に重なるので、同じ操作をリボンにも置く
+$('#mail-bulk-all').onclick = () => {
+  $('#mail-sel-all').checked = true;
+  $('#mail-sel-all').onchange();
+};
+$('#mail-bulk-clear').onclick = () => {
+  $('#mail-sel-all').checked = false;
+  $('#mail-sel-all').onchange();
+};
+
 $('#mail-sel-all').onchange = () => {
   state.selectedMsgs.clear();
   if ($('#mail-sel-all').checked) {
@@ -5542,6 +5552,35 @@ async function init() {
 }
 
 init();
+
+// ---- この画面が開いていることを本体に知らせる ----
+// アイコンを押し直したとき、本体は画面が開いていれば新しい窓を開かず、この画面に前面へ出るよう頼む
+const windowId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+let presenceSince = 0;
+async function presencePing() {
+  if (state.standalone) return; // 別ウィンドウ(作成・メッセージ)は数えない
+  try {
+    const r = await api('/api/presence', { method: 'POST', body: JSON.stringify({ id: windowId, since: presenceSince }) });
+    if (r.focus) {
+      presenceSince = r.focus;
+      try {
+        window.focus();
+      } catch {}
+      toast('アイコンが押されました。この画面をそのまま使ってください(新しい窓は開きません)', { ms: 5000 });
+    }
+  } catch {}
+}
+presencePing();
+setInterval(presencePing, 20 * 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) presencePing();
+});
+window.addEventListener('pagehide', () => {
+  if (state.standalone) return;
+  try {
+    navigator.sendBeacon(`/api/presence/${encodeURIComponent(windowId)}/close`);
+  } catch {}
+});
 
 // 3分ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
 setInterval(() => {

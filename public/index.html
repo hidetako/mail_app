@@ -77,11 +77,14 @@
     <div id="resizer-folder" class="resizer" title="ドラッグで幅を調整"></div>
     <div id="mail-right">
       <section id="list-pane">
-        <div id="mail-bulkbar" hidden>
+        <div id="mail-bulkbar" hidden title="選択中の操作(一覧の見出しの上に重ねて表示。行はずれません)">
           <span id="mail-bulk-count"></span>
           <button id="mail-bulk-read">既読にする</button>
           <button id="mail-bulk-unread">未読にする</button>
           <button id="mail-bulk-delete" class="danger">🗑️ 削除</button>
+          <span class="spacer"></span>
+          <button type="button" id="mail-bulk-all" title="表示中をすべて選択">すべて選択</button>
+          <button type="button" id="mail-bulk-clear" title="選択を解除してリボンを閉じる">✕ 解除</button>
         </div>
         <div id="list-scroll">
         <table id="message-table">

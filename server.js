@@ -70,10 +70,42 @@ app.use(express.json({ limit: '30mb' }));
 let lastUiRequestAt = Date.now();
 app.use((req, res, next) => {
   // /api/idle は監視役の問い合わせ、/api/config は更新待ちの版確認にも使うので操作に数えない
-  if (req.path.startsWith('/api/') && req.path !== '/api/idle' && req.path !== '/api/config') lastUiRequestAt = Date.now();
+  if (req.path.startsWith('/api/') && req.path !== '/api/idle' && req.path !== '/api/config' && req.path !== '/api/version' && !req.path.startsWith('/api/presence')) lastUiRequestAt = Date.now();
   next();
 });
 app.get('/api/idle', (req, res) => res.json({ idleMs: Date.now() - lastUiRequestAt, lastUiRequestAt }));
+app.get('/api/version', (req, res) => res.json({ version: require('./package.json').version }));
+
+// ---- 開いている画面(メインの窓)の把握 ----
+// アイコンを押し直したとき、すでに画面が開いていれば新しい窓を開かない(二重起動に見えるため)。
+// 画面は 20 秒ごとに合図を送り、閉じるときに知らせる。起動側は「前面に出して」と頼める
+const presence = new Map(); // windowId → 最後の合図の時刻
+let focusRequestAt = 0;
+const presencePurge = () => {
+  for (const [k, t] of presence) if (Date.now() - t > 60 * 1000) presence.delete(k);
+};
+app.post('/api/presence', (req, res) => {
+  const id = String(req.body?.id || '').slice(0, 80);
+  if (!id) return res.status(400).json({ error: 'id が必要です' });
+  presence.set(id, Date.now());
+  presencePurge();
+  const since = Number(req.body?.since) || 0;
+  res.json({ ok: true, windows: presence.size, focus: focusRequestAt > since ? focusRequestAt : 0 });
+});
+app.post('/api/presence/:id/close', (req, res) => {
+  presence.delete(String(req.params.id));
+  res.json({ ok: true, windows: presence.size });
+});
+app.get('/api/presence', (req, res) => {
+  presencePurge();
+  res.json({ windows: presence.size });
+});
+// 起動側(アイコンの押し直し)から: 開いている画面に前面へ出るよう頼み、画面があるかどうかを返す
+app.post('/api/presence/focus', (req, res) => {
+  presencePurge();
+  if (presence.size) focusRequestAt = Date.now();
+  res.json({ ok: true, windows: presence.size });
+});
 
 // LAN公開時(HOST=0.0.0.0)の認証。LAN_PIN 設定時のみ有効。
 // ログイン画面+セッションCookie方式(curl等向けにBasic認証も併用可)
@@ -143,6 +175,8 @@ if (process.env.LAN_PIN) {
     // Google でログインの戻り先は、Google から 127.0.0.1 宛に戻ってくるため、画面(localhost)の
     // Cookie が付かない。このPC自身からの呼び出しに限り PIN なしで通す(state は使い捨ての乱数)
     if (req.path === '/api/oauth/google/callback' && isLoopbackRequest(req)) return next();
+    // 起動スクリプト(同じPC)からの問い合わせ: 版・放置時間・画面の有無。秘密は含まない
+    if (['/api/version', '/api/idle', '/api/presence/focus'].includes(req.path) && isLoopbackRequest(req)) return next();
     // Basic認証(curl等の互換用)
     const [scheme, encoded] = (req.headers.authorization || '').split(' ');
     const pass =
