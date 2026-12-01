@@ -6292,7 +6292,8 @@ async function imapCheck(fn) {
     await page.waitForFunction(() => document.querySelector('#cfg-auth')?.value === 'oauth', null, { timeout: 5000 }).catch(() => {});
     const authSel = await page.$eval('#cfg-auth', (el) => el.value);
     const oauthStatus = await page.textContent('#oauth-status');
-    assert(authSel === 'oauth' && /ログイン済み/.test(oauthStatus) && (await page.$eval('#cfg-pass-label', (el) => el.hidden)), `設定画面に「Google でログイン済み」と出てパスワード欄は隠れる (実際: ${oauthStatus.slice(0, 50)})`);
+    const passGone = await page.$eval('#cfg-pass-label', (el) => el.hidden && getComputedStyle(el).display === 'none');
+    assert(authSel === 'oauth' && /ログイン済み/.test(oauthStatus) && passGone, `設定画面に「Google でログイン済み」と出てパスワード欄は見えなくなる (実際: ${oauthStatus.slice(0, 50)} / 欄が消えた=${passGone})`);
     const popupO = await popupFor(() => page.click('#oauth-login-btn'));
     await popupO.waitForFunction(() => /ログインできました/.test(document.body.textContent), null, { timeout: 15000 }).catch(() => {});
     const popupText = await popupO.evaluate(() => document.body.textContent).catch(() => '');
