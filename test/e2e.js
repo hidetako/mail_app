@@ -39,7 +39,11 @@ const OAUTH_PORT = 3147;
 // 本体の Google の入口をモックに向ける(すべての本体インスタンスに効く)
 process.env.GOOGLE_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/auth`;
 process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
-const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null, issued: new Set(), n: 0 };
+process.env.GOOGLE_OAUTH_TOKENINFO_URL = `http://127.0.0.1:${OAUTH_PORT}/tokeninfo`;
+const OAUTH3 = 'oauth3@example.net'; // §94 用の Google アカウント(アクセストークンも別)
+const OAUTH3_TOKEN = 'tok-3';
+const accessTokenFor = (email) => (email === OAUTH3 ? OAUTH3_TOKEN : OAUTH_TOKEN);
+const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null, issued: new Set(), n: 0, rtEmail: new Map(), tokeninfoFail: false };
 function startOauthMock() {
   const crypto = require('crypto');
   const server = http.createServer((req, res) => {
@@ -57,6 +61,13 @@ function startOauthMock() {
       res.end();
       return;
     }
+    if (u.pathname === '/tokeninfo') {
+      // Google のトークン照合の代わり: 発行先(aud)とアカウントを返す
+      const t = u.searchParams.get('access_token');
+      const email = t === OAUTH3_TOKEN ? OAUTH3 : t === OAUTH_TOKEN ? OAUTH_USER : '';
+      if (!email || oauthMock.revoked || oauthMock.tokeninfoFail) return json({ error: 'invalid_token' }, 400);
+      return json({ aud: 'test-client', azp: 'test-client', email, email_verified: 'true', expires_in: '3500' });
+    }
     if (u.pathname === '/token' && req.method === 'POST') {
       let body = '';
       req.on('data', (d) => (body += d));
@@ -72,12 +83,13 @@ function startOauthMock() {
           // 本物の Google と同じく、ログインのたびに別の更新トークンを発行する(PC ごとに違う)
           const rt = `rt-${++oauthMock.n}`;
           oauthMock.issued.add(rt);
-          return json({ access_token: OAUTH_TOKEN, refresh_token: rt, expires_in: oauthMock.expiresIn, id_token: idToken, token_type: 'Bearer' }); // 期限を短くして毎回の更新(refresh)を通す
+          oauthMock.rtEmail.set(rt, oauthMock.email);
+          return json({ access_token: accessTokenFor(oauthMock.email), refresh_token: rt, expires_in: oauthMock.expiresIn, id_token: idToken, token_type: 'Bearer' }); // 期限を短くして毎回の更新(refresh)を通す
         }
         if (p.get('grant_type') === 'refresh_token') {
           oauthMock.refreshCount++;
           if (oauthMock.revoked || !oauthMock.issued.has(p.get('refresh_token'))) return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400);
-          return json({ access_token: OAUTH_TOKEN, expires_in: oauthMock.expiresIn, token_type: 'Bearer' });
+          return json({ access_token: accessTokenFor(oauthMock.rtEmail.get(p.get('refresh_token'))), expires_in: oauthMock.expiresIn, token_type: 'Bearer' });
         }
         json({ error: 'unsupported_grant_type' }, 400);
       });
@@ -6347,17 +6359,16 @@ async function imapCheck(fn) {
     const listU = await httpJson(3987, `/api/messages?account=${accU.id}&mailbox=INBOX`);
     assert(accU.auth === 'password' && accU.hasPass === true && Array.isArray(listU.messages || listU), '同じアプリ内でパスワード方式のアカウントは今までどおり使える');
 
-    console.log('== 94. Google でログインした PC が 2 台: 束を壊し合わず、許可 1 回で残りのパスワードが届く ==');
+    console.log('== 94. Google でログインした PC が 2 台: 束を壊し合わず、もとの PC を操作しなくても残りのパスワードが自動で届く ==');
     // 別の IMAP サーバー(同期データの置き場を他の節と分ける)。Google ログインのアカウントと、
     // パスワードの Gmail を想定したアカウント
-    const OAUTH3 = 'oauth3@example.net';
     const U3B = 'u3b@example.net';
     const IMAP3_PORT = 3149;
     imapServer3 = hoodiecrow({
       plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE', 'XOAUTH2'],
       storage: { INBOX: { messages: [] }, '': { separator: '/', folders: { Sent: { 'special-use': '\\Sent' } } } },
       users: {
-        [OAUTH3]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: OAUTH_TOKEN } },
+        [OAUTH3]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: OAUTH3_TOKEN } },
         [U3B]: { password: 'u3b-pass' },
       },
     });
@@ -6430,25 +6441,20 @@ async function imapCheck(fn) {
     };
     const pc1Bundle = v94.map((v) => { try { return decrypt94(v, rtL); } catch { return null; } }).find(Boolean);
     assert(pc1Bundle && pc1Bundle[U3B] && pc1Bundle[POP_USER], 'PC1 の束(全パスワード入り)は壊されずに残っている');
-    // PC2 は受け渡しを依頼して待ち、PC1 に「許可」が出る。確認コードが一致する
+    // PC2 は依頼(Google ログインの証明付き)を置き、PC1 は次の同期で証明を Google に照合して自動で渡す。人の操作は不要
     const hM = await httpJson(3984, '/api/health');
+    assert(hM.join?.waiting?.code && hM.join.waiting.missing.includes(U3B) && hM.join.waiting.missing.includes(POP_USER), `PC2 は届いていないパスワードの受け渡しを依頼して待つ (足りない: ${(hM.join?.waiting?.missing || []).join(', ')})`);
+    const docReq = await readDoc94();
+    const myReq94 = Object.values(docReq.joinRequests || {})[0];
+    assert(myReq94 && Object.keys(myReq94.proofs || {}).length === 1 && !JSON.stringify(myReq94).includes(OAUTH3_TOKEN), '依頼にはログインの証明が付き、証明は PC1 あてに暗号化されている(同期データからは読めない)');
+    await httpJson(3985, '/api/sync/now', { method: 'POST' }); // PC1 の定期同期に相当(画面の操作なし)
     const hL = await httpJson(3985, '/api/health');
-    const reqL = (hL.join?.requests || [])[0];
-    assert(hM.join?.waiting?.code && reqL && reqL.code === hM.join.waiting.code && reqL.missing.includes(U3B) && reqL.missing.includes(POP_USER),
-      `PC2 は確認コードを出して待ち、PC1 には同じコードで「許可」が出る (PC2: ${hM.join?.waiting?.code} / PC1: ${reqL?.code})`);
-    // 画面: PC1 の画面に「許可」が出て、押すと渡せる
+    assert((hL.join?.requests || []).length === 0, 'PC1 には「許可」を出さずに自動で渡す(証明を Google に照合して本物と確認)');
     const page94 = await browser.newPage();
     page94.on('pageerror', (e) => errors.push(e.message));
-    await page94.goto('http://localhost:3985/');
-    await page94.waitForFunction(() => document.querySelector('#join-banner .join-approve'), null, { timeout: 15000 });
-    const bannerL = await page94.textContent('#join-banner');
-    assert(bannerL.includes(reqL.code.slice(0, 3)) && /パスワードの受け取りを求めています/.test(bannerL), `PC1 の画面に依頼と確認コードが出る (実際: ${bannerL.replace(/\s+/g, ' ').slice(0, 80)})`);
-    await page94.click('#join-banner .join-approve');
-    await page94.waitForFunction(() => /渡しました/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 15000 }).catch(() => {});
-    assert(/渡しました/.test(await page94.textContent('#toast')), '「許可」を押すと渡したことが表示される');
     // PC2: 次の同期で受け取り、残りの全部が使えるようになる
     await httpJson(3984, '/api/sync/now', { method: 'POST' });
-    assert((await hasPass94(3984, U3B)) && (await hasPass94(3984, POP_USER)), 'PC2 は許可 1 回で残りのパスワード(Gmail・POP3)を受け取る');
+    assert((await hasPass94(3984, U3B)) && (await hasPass94(3984, POP_USER)), 'PC2 は人の操作なしで残りのパスワード(Gmail・POP3)を受け取る');
     const listM = await httpJson(3984, `/api/messages?account=${(await httpJson(3984, '/api/config')).accounts.find((a) => a.email === U3B).id}&mailbox=INBOX`);
     assert(Array.isArray(listM.messages || listM), '受け取ったパスワードで PC2 から実際に受信できる');
     const rtM2 = JSON.parse(fs.readFileSync(path.join(tmp, 'pcM', 'config.json'), 'utf8')).accounts.find((a) => a.email === OAUTH3).pass;
@@ -6463,18 +6469,27 @@ async function imapCheck(fn) {
     assert(Object.keys(doc94b.joinRequests || {}).length === 0 && Object.keys(doc94b.joinGrants || {}).length === 0, '受け渡しが済むと依頼と受け渡しのデータは同期データから消える');
     const hL2 = await httpJson(3985, '/api/health');
     assert((hL2.join?.requests || []).length === 0 && (await hasPass94(3985, U3B)) && (await hasPass94(3985, OAUTH3)), 'PC1 の「許可」は消え、PC1 はそのまま全部使える');
-    // 拒否: 心当たりのない依頼は拒否でき、渡されない
+    // 証明が確かめられない依頼(Google が本物と認めない等)は自動では渡さず、画面の「許可/拒否」に回る
     const appProcN = await mkPc('pcN', 3983);
     await httpJson(3983, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
     const n1 = await httpJson(3983, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
     await login94(3983, n1.account.id);
     await httpJson(3983, '/api/sync/now', { method: 'POST' });
     await new Promise((r) => setTimeout(r, 2500));
+    oauthMock.tokeninfoFail = true;
     await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    oauthMock.tokeninfoFail = false;
     const reqN = ((await httpJson(3985, '/api/health')).join?.requests || [])[0];
-    await httpJson(3985, `/api/join/${reqN.id}/deny`, { method: 'POST' });
     await httpJson(3983, '/api/sync/now', { method: 'POST' });
-    assert(reqN && !(await hasPass94(3983, U3B)) && ((await httpJson(3985, '/api/health')).join?.requests || []).length === 0, '「拒否」した依頼には渡されず、その PC の「許可」表示も消える');
+    assert(reqN && !(await hasPass94(3983, U3B)), '証明が確かめられない依頼には自動で渡さない');
+    await page94.goto('http://localhost:3985/');
+    await page94.waitForFunction(() => document.querySelector('#join-banner .join-deny'), null, { timeout: 15000 });
+    const bannerN = await page94.textContent('#join-banner');
+    assert(/パスワードの受け取りを求めています/.test(bannerN) && bannerN.includes(reqN.code.slice(0, 3)), `その場合だけ PC1 の画面に「許可/拒否」と確認コードが出る (実際: ${bannerN.replace(/\s+/g, ' ').slice(0, 70)})`);
+    await page94.click('#join-banner .join-deny');
+    await page94.waitForFunction(() => document.querySelector('#join-banner').hidden, null, { timeout: 10000 }).catch(() => {});
+    await httpJson(3983, '/api/sync/now', { method: 'POST' });
+    assert(!(await hasPass94(3983, U3B)) && ((await httpJson(3985, '/api/health')).join?.requests || []).length === 0, '「拒否」した依頼には渡されず、その PC の「許可」表示も消える');
     appProcN.kill();
     // 古い(間違った)パスワードを持っている PC も、依頼して正しいものを受け取れる
     const appProcO = await mkPc('pcO', 3982);
@@ -6491,9 +6506,10 @@ async function imapCheck(fn) {
     await httpJson(3982, '/api/sync/now', { method: 'POST' });
     await new Promise((r) => setTimeout(r, 2500));
     await httpJson(3985, '/api/sync/now', { method: 'POST' });
-    const reqO = ((await httpJson(3985, '/api/health')).join?.requests || []).find((r) => (r.missing || []).includes(U3B));
+    const docO = await readDoc94();
+    const reqO = Object.values(docO.joinRequests || {}).find((r) => r.host && (r.missing || []).includes(U3B) && Object.keys(r.proofs || {}).length);
     assert(Boolean(reqO), '間違ったパスワードで失敗しているアカウントも、受け渡しを頼む対象になる');
-    if (reqO) await httpJson(3985, `/api/join/${reqO.id}/approve`, { method: 'POST' });
+    await httpJson(3985, '/api/sync/now', { method: 'POST' }); // PC1 が自動で渡す
     await httpJson(3982, '/api/sync/now', { method: 'POST' });
     const u3bO2 = JSON.parse(fs.readFileSync(path.join(tmp, 'pcO', 'config.json'), 'utf8')).accounts.find((a) => a.email === U3B);
     assert(u3bO2.pass === 'u3b-pass', '受け取った正しいパスワードで、間違ったものが置き換わる');

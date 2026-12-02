@@ -288,6 +288,7 @@ function accountSummary(a) {
 //    (「別の Google アカウントで作ってしまった」事故を構造的に防ぐ)
 const GOOGLE_AUTH_URL = process.env.GOOGLE_OAUTH_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const GOOGLE_TOKENINFO_URL = process.env.GOOGLE_OAUTH_TOKENINFO_URL || 'https://oauth2.googleapis.com/tokeninfo';
 const OAUTH_SCOPES = 'https://mail.google.com/ openid email';
 const oauthPending = new Map(); // state → { accountId, verifier, createdAt }
 const oauthTokens = new Map(); // accountId → { accessToken, expiresAt, refreshToken }
@@ -2114,7 +2115,72 @@ function openJoinGrant(grant, privB64) {
   return decryptJson(grant, shared.toString('hex'));
 }
 
-const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(画面に出す分)
+const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(自動で確かめられなかった分。画面に出す)
+const joinProofFailed = new Set(); // 証明を確かめられなかった依頼
+
+// ---- 自動の受け渡し ----
+// 人が「許可」を押さなくても渡せるよう、受け取る側は「そのアカウントに本当にログインできる」証明を付ける。
+//  - Google でログインしたアカウント: このアプリの Google ログインで得た(1 時間有効の)アクセストークン。
+//    渡す側が Google に照合し、発行先がこのアプリ(クライアント ID)で、アカウントが一致すれば本物
+//  - パスワードのアカウント: そのパスワード。渡す側が実際にサーバーへログインして確かめる
+// 証明は渡す側の PC の公開鍵(デバイス鍵)あてに暗号化するので、同期データを見られても盗めない。
+// 結果として、パスワードを受け取れるのは「そのアカウントにこのアプリでログインできる人」だけ
+function deviceKeyOf(config) {
+  if (!config.deviceId) config.deviceId = crypto.randomUUID();
+  if (!config.deviceKey?.priv) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+    config.deviceKey = {
+      pub: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      priv: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+    };
+  }
+  return config.deviceKey;
+}
+
+// このPCが持つ、そのアカウントにログインできる証明(依頼に付ける)
+async function loginProofFor(account) {
+  if (isOauth(account)) return { account: accountSyncKey(account), type: 'oauth', accessToken: await getAccessToken(account) };
+  return { account: accountSyncKey(account), type: 'password', pass: account.pass };
+}
+
+// 受け取った証明を確かめる(本物なら true)
+async function verifyLoginProof(proof, config) {
+  const acc = config.accounts.find((a) => accountSyncKey(a) === proof?.account && !isPop3(a));
+  if (!acc) return false;
+  if (proof.type === 'oauth') {
+    const { clientId } = oauthClient(config);
+    if (!clientId || !proof.accessToken) return false;
+    try {
+      const r = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(proof.accessToken)}`, {
+        signal: AbortSignal.timeout(15 * 1000),
+      });
+      if (!r.ok) return false;
+      const info = await r.json();
+      return (
+        (info.aud === clientId || info.azp === clientId) &&
+        String(info.email || '').toLowerCase() === proof.account &&
+        Number(info.expires_in || 0) > 0
+      );
+    } catch {
+      return false;
+    }
+  }
+  if (proof.type === 'password' && proof.pass) {
+    try {
+      const client = await createImapClient({ ...acc, pass: proof.pass, auth: 'password' });
+      await client.connect();
+      await client.logout().catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function sealTo(obj, pubB64) {
+  return sealJoinGrant(obj, pubB64); // 同じ仕組み(使い捨て鍵 + 相手の公開鍵)
+}
 
 function normalizeBundle(bundle, bundleTs) {
   const out = {};
@@ -2499,6 +2565,11 @@ async function pullFromClient(client, viaAccount) {
         errorsInDoc.push(`パスワードの受け渡し: 開けませんでした(${e.message})`);
       }
     }
+    if (!config.deviceId || !config.deviceKey?.priv) {
+      deviceKeyOf(config); // このPCの公開鍵(自動の受け渡しで、証明を受け取るため)
+      changed = true;
+      scheduleSyncPush();
+    }
     // まだ届いていないパスワードを、ほかの PC が持っていそうなら受け渡しを頼む
     // (束に入っているアカウントの一覧は暗号化していないので、誰が持っているかは分かる)
     const lacking = config.accounts.filter((a) => !a.pass || authFailing(a)).map(accountSyncKey).filter(Boolean);
@@ -2522,6 +2593,59 @@ async function pullFromClient(client, viaAccount) {
         scheduleSyncPush();
       }
     }
+    // 依頼には、渡せる PC ごとに「このアカウントにログインできる」証明を付ける(30 分ごとに作り直す)
+    const req = config.joinRequest;
+    if (req && !doc.joinGrants?.[req.id]) {
+      const proofAcc =
+        config.accounts.find((a) => a.pass && !isPop3(a) && isOauth(a) && !authFailing(a)) ||
+        config.accounts.find((a) => a.pass && !isPop3(a) && !authFailing(a));
+      const givers = Object.entries(doc.devices || {}).filter(
+        ([id, d]) => id !== config.deviceId && d?.pub && (d.gives || []).some((k) => req.missing.includes(k))
+      );
+      const have = Object.keys(req.proofs || {});
+      const stale = !req.proofsAt || Date.now() - req.proofsAt > 30 * 60 * 1000;
+      if (proofAcc && givers.length && (stale || givers.some(([id]) => !have.includes(id)))) {
+        try {
+          const proof = await loginProofFor(proofAcc);
+          req.proofs = Object.fromEntries(givers.map(([id, d]) => [id, sealTo({ ...proof, req: req.id }, d.pub)]));
+          req.proofsAt = Date.now();
+          changed = true;
+          scheduleSyncPush();
+        } catch (e) {
+          console.log(`設定同期: 受け渡しの依頼に付ける証明を作れませんでした(${e.message})`);
+        }
+      }
+    }
+    // ほかの PC からの依頼: 証明を確かめられたら自動で渡す
+    for (const [id, r] of Object.entries(doc.joinRequests || {})) {
+      if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
+      if (joinCode(r.pub) !== r.code) continue;
+      const sealed = r.proofs?.[config.deviceId];
+      if (!sealed) continue;
+      let proof = null;
+      try {
+        proof = openJoinGrant(sealed, config.deviceKey.priv);
+      } catch {}
+      if (!proof || proof.req !== id) continue;
+      const canGive = (r.missing || []).filter((k) => config.accounts.find((a) => accountSyncKey(a) === k)?.pass);
+      if (!canGive.length) continue;
+      if (!(await verifyLoginProof(proof, config))) {
+        console.log(`設定同期: ${r.host || '別のPC'} の依頼の証明を確かめられませんでした(${proof.account})`);
+        joinProofFailed.add(id);
+        continue; // 画面の「許可」に回る
+      }
+      const items = Object.fromEntries(
+        config.accounts
+          .filter((a) => a.pass)
+          .map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || 0, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
+      );
+      config.joinGrantsOut = { ...(config.joinGrantsOut || {}), [id]: { by: os.hostname(), at: Date.now(), auto: true, ...sealJoinGrant(items, r.pub) } };
+      config.joinHandled = { ...(config.joinHandled || {}), [id]: Date.now() };
+      joinSeen.delete(id);
+      changed = true;
+      console.log(`設定同期: ${r.host || '別のPC'} に自動でパスワードを渡しました(${proof.account} へのログインを確認)`);
+      scheduleSyncPush();
+    }
     // 自分が許可した受け渡しのうち、相手が受け取った(依頼が消えた)ものは片付ける
     for (const id of Object.keys(config.joinGrantsOut || {})) {
       if (!doc.joinRequests?.[id]) {
@@ -2541,7 +2665,9 @@ async function pullFromClient(client, viaAccount) {
     for (const [id, r] of Object.entries(doc.joinRequests || {})) {
       if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
       const canGive = (r.missing || []).filter((k) => config.accounts.find((a) => accountSyncKey(a) === k)?.pass);
-      if (canGive.length && joinCode(r.pub) === r.code) joinSeen.set(id, { ...r, id, canGive, seenAt: Date.now() });
+      // 画面の「許可」は、自動で渡せなかったときだけ(証明が確かめられなかった/10 分たっても証明が無い)
+      const manual = joinProofFailed.has(id) || (!r.proofs?.[config.deviceId] && Date.now() - (r.at || 0) > 10 * 60 * 1000);
+      if (canGive.length && manual && joinCode(r.pub) === r.code) joinSeen.set(id, { ...r, id, canGive, seenAt: Date.now() });
     }
     if (applied) {
       // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
@@ -2732,7 +2858,21 @@ async function pushToClient(client, account) {
         }
         const mine = config.joinRequest;
         if (mine && !config.joinConsumed?.[mine.id]) {
-          out[mine.id] = { host: os.hostname(), pub: mine.pub, at: mine.at, code: mine.code, missing: mine.missing };
+          out[mine.id] = { host: os.hostname(), pub: mine.pub, at: mine.at, code: mine.code, missing: mine.missing, proofs: mine.proofs || {} };
+        }
+        return out;
+      })(),
+      // パスワードを渡せる PC の一覧(自動の受け渡しで、証明をその PC あてに暗号化するための公開鍵)
+      devices: (() => {
+        const out = {};
+        for (const [id, d] of Object.entries(remoteDoc?.devices || {})) {
+          if (Date.now() - (d?.at || 0) < VARIANT_KEEP_MS) out[id] = d;
+        }
+        const gives = config.accounts.filter((a) => a.pass).map(accountSyncKey).filter(Boolean).sort();
+        if (config.deviceId && config.deviceKey?.pub && gives.length) {
+          const prev = out[config.deviceId];
+          const same = prev && prev.pub === config.deviceKey.pub && JSON.stringify(prev.gives) === JSON.stringify(gives) && Date.now() - (prev.at || 0) < VARIANT_REFRESH_MS;
+          if (!same) out[config.deviceId] = { host: os.hostname(), pub: config.deviceKey.pub, gives, at: Date.now() };
         }
         return out;
       })(),

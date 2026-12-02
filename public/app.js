@@ -2719,7 +2719,8 @@ function renderJoinBanner() {
     parts.push(`<div class="join-item" data-kind="waiting">
       <span>🔑</span><strong>このPCにまだ届いていないパスワードがあります</strong>
       <span class="join-muted">(${escapeHtml(joinNames(j.waiting.missing))})</span>
-      <span>すでに使えている PC の画面に出る「許可」を押すと届きます。確認コード</span>
+      <span>起動しているほかの PC から自動で届きます(数分)。ほかの PC がすべて止まっているときは、どれか 1 台を起動してください。</span>
+      <span class="join-muted">確認コード</span>
       <span class="join-code">${escapeHtml(fmtJoinCode(j.waiting.code))}</span>
       <button type="button" class="join-check">今すぐ確認</button>
       <button type="button" class="join-settings" title="パスワードを手で入力する場合">パスワードを入力する</button>
