@@ -39,7 +39,7 @@ const OAUTH_PORT = 3147;
 // 本体の Google の入口をモックに向ける(すべての本体インスタンスに効く)
 process.env.GOOGLE_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/auth`;
 process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
-const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null };
+const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null, issued: new Set(), n: 0 };
 function startOauthMock() {
   const crypto = require('crypto');
   const server = http.createServer((req, res) => {
@@ -69,11 +69,14 @@ function startOauthMock() {
           const expect = crypto.createHash('sha256').update(p.get('code_verifier') || '').digest('base64url');
           if (expect !== c.challenge) return json({ error: 'invalid_grant', error_description: 'PKCE mismatch' }, 400);
           const idToken = 'h.' + Buffer.from(JSON.stringify({ email: oauthMock.email })).toString('base64url') + '.s';
-          return json({ access_token: OAUTH_TOKEN, refresh_token: 'rt-1', expires_in: oauthMock.expiresIn, id_token: idToken, token_type: 'Bearer' }); // 期限を短くして毎回の更新(refresh)を通す
+          // 本物の Google と同じく、ログインのたびに別の更新トークンを発行する(PC ごとに違う)
+          const rt = `rt-${++oauthMock.n}`;
+          oauthMock.issued.add(rt);
+          return json({ access_token: OAUTH_TOKEN, refresh_token: rt, expires_in: oauthMock.expiresIn, id_token: idToken, token_type: 'Bearer' }); // 期限を短くして毎回の更新(refresh)を通す
         }
         if (p.get('grant_type') === 'refresh_token') {
           oauthMock.refreshCount++;
-          if (oauthMock.revoked || p.get('refresh_token') !== 'rt-1') return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400);
+          if (oauthMock.revoked || !oauthMock.issued.has(p.get('refresh_token'))) return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400);
           return json({ access_token: OAUTH_TOKEN, expires_in: oauthMock.expiresIn, token_type: 'Bearer' });
         }
         json({ error: 'unsupported_grant_type' }, 400);
@@ -479,6 +482,9 @@ async function imapCheck(fn) {
   let appProcK = null;
   const oauthServer = await startOauthMock();
   let imapServer2 = null;
+  let imapServer3 = null;
+  let appProcL = null;
+  let appProcM = null;
   const browser = await chromium.launch({
     executablePath: chromiumExecutable(),
   });
@@ -5962,7 +5968,8 @@ async function imapCheck(fn) {
         const last = msgs[msgs.length - 1];
         const parsed = await simpleParser(last.source);
         const att = (parsed.attachments || []).find((a) => a.filename === 'settings.json');
-        return JSON.parse(att.content.toString('utf8')).passwords;
+        const d87 = JSON.parse(att.content.toString('utf8'));
+        return { primary: d87.passwords || {}, variants: d87.passwordVariants || {} };
       } finally {
         lock.release();
       }
@@ -5976,7 +5983,14 @@ async function imapCheck(fn) {
     };
     let u2BundleOk = false;
     try {
-      u2BundleOk = Boolean(decrypt87b(bundle87b['user2@example.org'], 'pass2-new'));
+      const list87 = [...(bundle87b.variants['user2@example.org'] || []), bundle87b.primary['user2@example.org']].filter(Boolean);
+      u2BundleOk = list87.some((v) => {
+        try {
+          return Boolean(decrypt87b(v, 'pass2-new'));
+        } catch {
+          return false;
+        }
+      });
     } catch {}
     assert(u2BundleOk, '旧パスワードしか知らないPCが保存しても、新しいパスワードで暗号化された束は上書きされない');
     // PC-I: USER2 は旧パスワードで失敗するが、USER 経由で新しいパスワードが届く
@@ -6333,6 +6347,159 @@ async function imapCheck(fn) {
     const listU = await httpJson(3987, `/api/messages?account=${accU.id}&mailbox=INBOX`);
     assert(accU.auth === 'password' && accU.hasPass === true && Array.isArray(listU.messages || listU), '同じアプリ内でパスワード方式のアカウントは今までどおり使える');
 
+    console.log('== 94. Google でログインした PC が 2 台: 束を壊し合わず、許可 1 回で残りのパスワードが届く ==');
+    // 別の IMAP サーバー(同期データの置き場を他の節と分ける)。Google ログインのアカウントと、
+    // パスワードの Gmail を想定したアカウント
+    const OAUTH3 = 'oauth3@example.net';
+    const U3B = 'u3b@example.net';
+    const IMAP3_PORT = 3149;
+    imapServer3 = hoodiecrow({
+      plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE', 'XOAUTH2'],
+      storage: { INBOX: { messages: [] }, '': { separator: '/', folders: { Sent: { 'special-use': '\\Sent' } } } },
+      users: {
+        [OAUTH3]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: OAUTH_TOKEN } },
+        [U3B]: { password: 'u3b-pass' },
+      },
+    });
+    await new Promise((r) => imapServer3.listen(IMAP3_PORT, '127.0.0.1', () => r()));
+    const srv3 = { imap: { host: '127.0.0.1', port: IMAP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } };
+    const mkPc = async (name, port) => {
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(path.join(dir, 'home'), { recursive: true });
+      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+    };
+    const login94 = async (port, accountId) => {
+      oauthMock.email = OAUTH3;
+      const start = await fetch(`http://127.0.0.1:${port}/api/oauth/google/start?account=${accountId}`, { redirect: 'manual' });
+      const auth = await fetch(start.headers.get('location'), { redirect: 'manual' });
+      const back = await fetch(auth.headers.get('location'), { redirect: 'manual' });
+      oauthMock.email = OAUTH_USER;
+      return back.status;
+    };
+    const readDoc94 = async () => {
+      const c = new ImapFlow({ host: '127.0.0.1', port: IMAP3_PORT, secure: false, auth: { user: U3B, pass: 'u3b-pass' }, logger: false });
+      await c.connect();
+      try {
+        const lock = await c.getMailboxLock('SimpleSyncMail');
+        try {
+          const { simpleParser } = require('mailparser');
+          const msgs = [];
+          for await (const m of c.fetch('1:*', { uid: true, source: true })) msgs.push(m);
+          const parsed = await simpleParser(msgs[msgs.length - 1].source);
+          return JSON.parse(parsed.attachments.find((a) => a.filename === 'settings.json').content.toString('utf8'));
+        } finally {
+          lock.release();
+        }
+      } finally {
+        await c.logout().catch(() => {});
+      }
+    };
+    const hasPass94 = async (port, email) => ((await httpJson(port, '/api/config')).accounts.find((a) => a.email === email) || {}).hasPass === true;
+    // PC1: Google でログイン(OAUTH3)+ パスワードの Gmail(U3B)+ GMO 相当の POP3。全部使える
+    appProcL = await mkPc('pcL', 3985);
+    await httpJson(3985, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const l1 = await httpJson(3985, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+    const loginL = await login94(3985, l1.account.id);
+    await httpJson(3985, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Gmail B', email: U3B, user: U3B, pass: 'u3b-pass', ...srv3 }) });
+    await httpJson(3985, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: '病院', email: POP_USER, user: POP_USER, pass: pop3Auth.pass || POP_PASS, type: 'pop3', imap: { host: '127.0.0.1', port: POP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }) });
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    assert(loginL === 200 && (await hasPass94(3985, OAUTH3)) && (await hasPass94(3985, U3B)) && (await hasPass94(3985, POP_USER)), 'PC1 は Google でログインしたアカウントを含め全部使える');
+    // PC2: Google でログインだけする(更新トークンは PC1 と別のもの)
+    appProcM = await mkPc('pcM', 3984);
+    await httpJson(3984, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const m1 = await httpJson(3984, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+    const loginM = await login94(3984, m1.account.id);
+    const rtL = JSON.parse(fs.readFileSync(path.join(tmp, 'pcL', 'config.json'), 'utf8')).accounts.find((a) => a.email === OAUTH3).pass;
+    const rtM = JSON.parse(fs.readFileSync(path.join(tmp, 'pcM', 'config.json'), 'utf8')).accounts.find((a) => a.email === OAUTH3).pass;
+    assert(loginM === 200 && rtL && rtM && rtL !== rtM, `2 台目の Google ログインは別の更新トークンになる(実際の Google と同じ) (${rtL} / ${rtM})`);
+    await httpJson(3984, '/api/sync/now', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 2500)); // 依頼の送信(予約)を待つ
+    assert(!(await hasPass94(3984, U3B)) && !(await hasPass94(3984, POP_USER)), 'PC2 はまだ残りのパスワードを開けない(PC1 の鍵を持たないため)');
+    // PC1 がもう一度同期しても、PC2 の束で PC1 の束が壊れていない(以前は上書きし合っていた)
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    await httpJson(3984, '/api/sync/now', { method: 'POST' });
+    const doc94 = await readDoc94();
+    const v94 = doc94.passwordVariants?.[OAUTH3] || [];
+    assert(v94.length >= 2 && v94.every((v) => v.kid && v.keys), `Google ログインのアカウントの束が PC ごとに別々に残る (束 ${v94.length} 個)`);
+    const decrypt94 = (entry, password) => {
+      const crypto = require('crypto');
+      const key = crypto.scryptSync(String(password), Buffer.from(entry.salt, 'base64'), 32);
+      const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(entry.iv, 'base64'));
+      d.setAuthTag(Buffer.from(entry.tag, 'base64'));
+      return JSON.parse(Buffer.concat([d.update(Buffer.from(entry.data, 'base64')), d.final()]).toString('utf8'));
+    };
+    const pc1Bundle = v94.map((v) => { try { return decrypt94(v, rtL); } catch { return null; } }).find(Boolean);
+    assert(pc1Bundle && pc1Bundle[U3B] && pc1Bundle[POP_USER], 'PC1 の束(全パスワード入り)は壊されずに残っている');
+    // PC2 は受け渡しを依頼して待ち、PC1 に「許可」が出る。確認コードが一致する
+    const hM = await httpJson(3984, '/api/health');
+    const hL = await httpJson(3985, '/api/health');
+    const reqL = (hL.join?.requests || [])[0];
+    assert(hM.join?.waiting?.code && reqL && reqL.code === hM.join.waiting.code && reqL.missing.includes(U3B) && reqL.missing.includes(POP_USER),
+      `PC2 は確認コードを出して待ち、PC1 には同じコードで「許可」が出る (PC2: ${hM.join?.waiting?.code} / PC1: ${reqL?.code})`);
+    // 画面: PC1 の画面に「許可」が出て、押すと渡せる
+    const page94 = await browser.newPage();
+    page94.on('pageerror', (e) => errors.push(e.message));
+    await page94.goto('http://localhost:3985/');
+    await page94.waitForFunction(() => document.querySelector('#join-banner .join-approve'), null, { timeout: 15000 });
+    const bannerL = await page94.textContent('#join-banner');
+    assert(bannerL.includes(reqL.code.slice(0, 3)) && /パスワードの受け取りを求めています/.test(bannerL), `PC1 の画面に依頼と確認コードが出る (実際: ${bannerL.replace(/\s+/g, ' ').slice(0, 80)})`);
+    await page94.click('#join-banner .join-approve');
+    await page94.waitForFunction(() => /渡しました/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 15000 }).catch(() => {});
+    assert(/渡しました/.test(await page94.textContent('#toast')), '「許可」を押すと渡したことが表示される');
+    // PC2: 次の同期で受け取り、残りの全部が使えるようになる
+    await httpJson(3984, '/api/sync/now', { method: 'POST' });
+    assert((await hasPass94(3984, U3B)) && (await hasPass94(3984, POP_USER)), 'PC2 は許可 1 回で残りのパスワード(Gmail・POP3)を受け取る');
+    const listM = await httpJson(3984, `/api/messages?account=${(await httpJson(3984, '/api/config')).accounts.find((a) => a.email === U3B).id}&mailbox=INBOX`);
+    assert(Array.isArray(listM.messages || listM), '受け取ったパスワードで PC2 から実際に受信できる');
+    const rtM2 = JSON.parse(fs.readFileSync(path.join(tmp, 'pcM', 'config.json'), 'utf8')).accounts.find((a) => a.email === OAUTH3).pass;
+    assert(rtM2 === rtM, 'PC2 は自分の Google ログイン(更新トークン)をそのまま使い続ける');
+    const hM2 = await httpJson(3984, '/api/health');
+    assert(!hM2.join?.waiting, 'PC2 の「待っています」は消える');
+    // 片付け: 依頼と受け渡しが同期データから消える。PC1 のパスワードは変わらない
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3984, '/api/sync/now', { method: 'POST' });
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    const doc94b = await readDoc94();
+    assert(Object.keys(doc94b.joinRequests || {}).length === 0 && Object.keys(doc94b.joinGrants || {}).length === 0, '受け渡しが済むと依頼と受け渡しのデータは同期データから消える');
+    const hL2 = await httpJson(3985, '/api/health');
+    assert((hL2.join?.requests || []).length === 0 && (await hasPass94(3985, U3B)) && (await hasPass94(3985, OAUTH3)), 'PC1 の「許可」は消え、PC1 はそのまま全部使える');
+    // 拒否: 心当たりのない依頼は拒否でき、渡されない
+    const appProcN = await mkPc('pcN', 3983);
+    await httpJson(3983, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const n1 = await httpJson(3983, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+    await login94(3983, n1.account.id);
+    await httpJson(3983, '/api/sync/now', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    const reqN = ((await httpJson(3985, '/api/health')).join?.requests || [])[0];
+    await httpJson(3985, `/api/join/${reqN.id}/deny`, { method: 'POST' });
+    await httpJson(3983, '/api/sync/now', { method: 'POST' });
+    assert(reqN && !(await hasPass94(3983, U3B)) && ((await httpJson(3985, '/api/health')).join?.requests || []).length === 0, '「拒否」した依頼には渡されず、その PC の「許可」表示も消える');
+    appProcN.kill();
+    // 古い(間違った)パスワードを持っている PC も、依頼して正しいものを受け取れる
+    const appProcO = await mkPc('pcO', 3982);
+    await httpJson(3982, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const o1 = await httpJson(3982, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+    await login94(3982, o1.account.id);
+    await httpJson(3982, '/api/sync/now', { method: 'POST' }); // アカウント定義が届く
+    const cfgO = JSON.parse(fs.readFileSync(path.join(tmp, 'pcO', 'config.json'), 'utf8'));
+    const u3bO = cfgO.accounts.find((a) => a.email === U3B);
+    u3bO.pass = 'old-wrong-pass';
+    u3bO.passTs = Date.now() + 60 * 1000; // 手元の方が「新しい」ことにしても
+    fs.writeFileSync(path.join(tmp, 'pcO', 'config.json'), JSON.stringify(cfgO));
+    await httpJson(3982, `/api/messages?account=${u3bO.id}&mailbox=INBOX`).catch(() => {}); // 認証に失敗する
+    await httpJson(3982, '/api/sync/now', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    const reqO = ((await httpJson(3985, '/api/health')).join?.requests || []).find((r) => (r.missing || []).includes(U3B));
+    assert(Boolean(reqO), '間違ったパスワードで失敗しているアカウントも、受け渡しを頼む対象になる');
+    if (reqO) await httpJson(3985, `/api/join/${reqO.id}/approve`, { method: 'POST' });
+    await httpJson(3982, '/api/sync/now', { method: 'POST' });
+    const u3bO2 = JSON.parse(fs.readFileSync(path.join(tmp, 'pcO', 'config.json'), 'utf8')).accounts.find((a) => a.email === U3B);
+    assert(u3bO2.pass === 'u3b-pass', '受け取った正しいパスワードで、間違ったものが置き換わる');
+    appProcO.kill();
+    await page94.close();
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;
@@ -6353,6 +6520,9 @@ async function imapCheck(fn) {
     if (appProcK) appProcK.kill();
     oauthServer.close();
     if (imapServer2) imapServer2.close();
+    if (imapServer3) imapServer3.close();
+    if (appProcL) appProcL.kill();
+    if (appProcM) appProcM.kill();
     imapServer.close();
     smtpServer.close();
     claudeMock.close();

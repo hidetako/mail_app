@@ -602,10 +602,19 @@ app.get('/api/health', (req, res) => {
       const h = accountHealth.get(a.id);
       return h.network || h.diagnosis?.verdict?.kind === 'network';
     });
+  for (const [id, r] of joinSeen) {
+    if (config.joinHandled?.[id] || Date.now() - r.seenAt > 30 * 60 * 1000) joinSeen.delete(id);
+  }
+  const mine = config.joinRequest;
   res.json({
     version: APP_VERSION,
     update: readUpdateStatus(), // 新しい版の案内と、本体が入れ替わったときの画面の読み込み直しに使う
     networkDown,
+    // パスワードの受け渡し: このPCが待っているもの / ほかの PC から頼まれているもの
+    join: {
+      waiting: mine ? { code: mine.code, missing: mine.missing, at: mine.at } : null,
+      requests: [...joinSeen.values()].map((r) => ({ id: r.id, host: r.host, code: r.code, missing: r.missing, canGive: r.canGive, at: r.at })),
+    },
     accounts: config.accounts
       .filter((a) => a.pass)
       .map((a) => {
@@ -2011,6 +2020,102 @@ function bundleItem(bundle, key, bundleTs) {
   return v.pass ? { pass: v.pass, ts: v.ts || bundleTs || 0, auth: v.auth === 'oauth' ? 'oauth' : 'password' } : null;
 }
 
+// ---- 束を鍵ごとに別々に置く(上書きし合わない) ----
+// 同じアカウントでも、PC ごとに鍵(パスワード)が違うことがある。
+//  - Google でログイン(OAuth)の更新トークンは、ログインするたびに PC ごとに別のものが発行される
+//  - Google のアプリパスワードは、作り直しても古い方がしばらく有効なまま残る
+// 以前は 1 アカウントに束 1 つで、鍵の違う PC 同士が互いの束を上書きして壊し合っていた。
+// いまは鍵ごとに別の束(variant)として並べて置き、自分の鍵の束だけを書き換える。
+// どの鍵の束かは「鍵の印」(kid: 鍵から作った短いハッシュ)で見分ける
+const VARIANT_KEEP_MS = 60 * 24 * 3600 * 1000; // 60 日書き直されない束は片付ける
+const VARIANT_REFRESH_MS = 7 * 24 * 3600 * 1000; // 自分の束は内容が同じでも週 1 回は書き直す(片付け対象にならないように)
+const VARIANT_MAX = 10;
+const PREV_SECRET_KEEP_MS = 30 * 24 * 3600 * 1000; // 変える前の鍵は 30 日覚えておく(古い鍵の PC にも新しい鍵を届けるため)
+const kidOf = (secret) => crypto.createHash('sha256').update('mailapp-kid:' + String(secret)).digest('hex').slice(0, 16);
+
+function passwordVariants(doc, key) {
+  const list = Array.isArray(doc?.passwordVariants?.[key]) ? doc.passwordVariants[key].filter((v) => v && v.data) : [];
+  const legacy = doc?.passwords?.[key];
+  if (legacy?.data && !list.some((v) => v.data === legacy.data)) list.push(legacy); // 以前の版が置いた束
+  return list;
+}
+
+// このPCが持つ、そのアカウントの鍵(いまの鍵と、最近まで使っていた鍵)
+function secretsOf(a) {
+  const out = [];
+  if (a?.pass) out.push(a.pass);
+  for (const p of a?.prevSecrets || []) {
+    if (p?.secret && Date.now() - (p.at || 0) < PREV_SECRET_KEEP_MS && !out.includes(p.secret)) out.push(p.secret);
+  }
+  return out;
+}
+
+function decryptVariant(v, secrets) {
+  if (v.kid) {
+    const s = secrets.find((x) => kidOf(x) === v.kid);
+    if (!s) return null;
+    try {
+      return decryptJson(v, s);
+    } catch {
+      return null;
+    }
+  }
+  for (const s of secrets.slice(0, 2)) {
+    try {
+      return decryptJson(v, s); // 鍵の印の無い以前の形式
+    } catch {}
+  }
+  return null;
+}
+
+// 鍵(パスワード・更新トークン)を変える前に、いまの鍵を覚えておく
+function rememberPrevSecret(a) {
+  if (!a?.pass) return;
+  a.prevSecrets = [{ secret: a.pass, at: Date.now() }, ...(a.prevSecrets || []).filter((p) => p.secret !== a.pass)].slice(0, 3);
+}
+
+// ---- 新しい PC へのパスワードの受け渡し(許可制) ----
+// Google でログインした PC は、他の PC と同じ鍵を持たない(更新トークンが PC ごとに違う)ため、
+// 既存の束を開けない。そこで新しい PC は使い捨ての鍵ペアを作って「受け渡しの依頼」を同期データに置き、
+// すでに使えている PC の画面で人が「許可」を押すと、その PC が依頼の公開鍵あてに暗号化して渡す。
+// 依頼には確認コード(公開鍵から作る 6 桁)を付け、両方の画面で同じかを見比べてもらう
+// (同期データを書き換えられる第三者が偽の依頼を置いても、コードが合わないので見分けられる)
+const JOIN_TTL_MS = 7 * 24 * 3600 * 1000;
+const joinCode = (pub) =>
+  String(parseInt(crypto.createHash('sha256').update(String(pub)).digest('hex').slice(0, 8), 16) % 1000000).padStart(6, '0');
+
+function newJoinRequest(missing) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+  const pub = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  return {
+    id: crypto.randomUUID(),
+    pub,
+    priv: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+    at: Date.now(),
+    code: joinCode(pub),
+    missing,
+  };
+}
+
+function sealJoinGrant(items, pubB64) {
+  const eph = crypto.generateKeyPairSync('x25519');
+  const shared = crypto.diffieHellman({
+    privateKey: eph.privateKey,
+    publicKey: crypto.createPublicKey({ key: Buffer.from(pubB64, 'base64'), format: 'der', type: 'spki' }),
+  });
+  return { epk: eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), ...encryptJson(items, shared.toString('hex')) };
+}
+
+function openJoinGrant(grant, privB64) {
+  const shared = crypto.diffieHellman({
+    privateKey: crypto.createPrivateKey({ key: Buffer.from(privB64, 'base64'), format: 'der', type: 'pkcs8' }),
+    publicKey: crypto.createPublicKey({ key: Buffer.from(grant.epk, 'base64'), format: 'der', type: 'spki' }),
+  });
+  return decryptJson(grant, shared.toString('hex'));
+}
+
+const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(画面に出す分)
+
 function normalizeBundle(bundle, bundleTs) {
   const out = {};
   for (const k of Object.keys(bundle || {})) {
@@ -2339,42 +2444,110 @@ async function pullFromClient(client, viaAccount) {
     }
     });
     await section('パスワード', async () => {
-    // パスワード束は経由アカウントごとに置かれ、それぞれそのアカウントのパスワードが鍵。
-    // このPCが鍵を持つ束は全部開けて取り込む(経由アカウント自身の束に限らない)。
-    // 経由アカウントのどれか1つでも正しいパスワードを知っていれば、残りのアカウントの
+    // パスワード束はアカウントごと・鍵ごとに置かれている。このPCが鍵を持つ束は全部開けて取り込む。
+    // 経由アカウントのどれか1つでも正しい鍵を知っていれば、残りのアカウントの
     // パスワード(他の Google アカウント、GMO の POP3 など)は全部そこから届く
-    if (doc.passwords) {
-      let applied = false;
-      for (const keyAcc of config.accounts) {
-        if (!keyAcc.pass || isPop3(keyAcc)) continue;
-        const entry = doc.passwords[accountSyncKey(keyAcc)];
-        if (!entry) continue;
-        let bundle;
-        try {
-          bundle = decryptJson(entry, keyAcc.pass);
-        } catch {
-          continue; // 復号できない(古い形式・このPCのパスワードが古いなど)束は飛ばす
-        }
-        for (const a of config.accounts) {
-          const item = bundleItem(bundle, accountSyncKey(a), entry.ts || 0);
-          if (!item || item.pass === a.pass) continue;
-          // 未入力はいつでも埋める。入力済みの上書きは、そのパスワードの方が新しい場合のみ
-          // (束ごとの新旧ではなくパスワード1つずつの新旧で決める。束ごとだと、古い
-          //  パスワードしか知らないPCの保存が新しいパスワードを押し戻してしまう)
-          if (!a.pass || item.ts > (a.passTs || 0)) {
-            a.pass = item.pass;
-            a.passTs = item.ts;
-            if (item.auth) a.auth = item.auth; // OAuth の更新トークンならその印も一緒に
-            applied = true;
-          }
+    let applied = false;
+    // このPCで認証に失敗しているアカウント(古いアプリパスワード等)。届いたものが違えば時刻に関係なく試す
+    const authFailing = (a) => {
+      const h = accountHealth.get(a.id);
+      return Boolean(a.pass && h?.failing && !h.network);
+    };
+    const applyItems = (bundle, bundleTs) => {
+      let any = false;
+      for (const a of config.accounts) {
+        const item = bundleItem(bundle, accountSyncKey(a), bundleTs);
+        if (!item || item.pass === a.pass) continue;
+        // 未入力はいつでも埋める。入力済みの上書きは、そのパスワードの方が新しい場合のみ
+        // (束ごとの新旧ではなくパスワード1つずつの新旧で決める。束ごとだと、古い
+        //  パスワードしか知らないPCの保存が新しいパスワードを押し戻してしまう)
+        if (!a.pass || item.ts > (a.passTs || 0) || authFailing(a)) {
+          rememberPrevSecret(a);
+          a.pass = item.pass;
+          a.passTs = item.ts;
+          if (item.auth) a.auth = item.auth; // OAuth の更新トークンならその印も一緒に
+          any = true;
         }
       }
-      if (applied) {
-        // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
-        stamps.passwords = Date.now();
+      return any;
+    };
+    const undecrypted = []; // このPCの鍵では開けなかった束(中身を持っている PC がほかにある)
+    const keys = new Set([...Object.keys(doc.passwords || {}), ...Object.keys(doc.passwordVariants || {})]);
+    for (const key of keys) {
+      const keyAcc = config.accounts.find((a) => accountSyncKey(a) === key && a.pass && !isPop3(a));
+      for (const v of passwordVariants(doc, key)) {
+        const bundle = keyAcc ? decryptVariant(v, secretsOf(keyAcc)) : null;
+        if (bundle) {
+          if (applyItems(bundle, v.ts || 0)) applied = true;
+        } else {
+          undecrypted.push(v);
+        }
+      }
+    }
+    // 他の PC で許可された受け渡しを受け取る
+    const myReq = config.joinRequest;
+    const grant = myReq && doc.joinGrants?.[myReq.id];
+    if (grant) {
+      try {
+        if (applyItems(openJoinGrant(grant, myReq.priv), 0)) applied = true;
+        config.joinConsumed = { ...(config.joinConsumed || {}), [myReq.id]: Date.now() };
+        delete config.joinRequest;
         changed = true;
-        console.log(`設定同期: 他のPCからパスワードを取り込みました(${viaAccount?.email || viaAccount?.user} 経由)`);
+        console.log(`設定同期: ${grant.by || '他のPC'} からパスワードを受け取りました`);
+        scheduleSyncPush(); // 依頼と受け渡しを同期データから片付ける
+      } catch (e) {
+        errorsInDoc.push(`パスワードの受け渡し: 開けませんでした(${e.message})`);
       }
+    }
+    // まだ届いていないパスワードを、ほかの PC が持っていそうなら受け渡しを頼む
+    // (束に入っているアカウントの一覧は暗号化していないので、誰が持っているかは分かる)
+    const lacking = config.accounts.filter((a) => !a.pass || authFailing(a)).map(accountSyncKey).filter(Boolean);
+    const helpable = lacking.filter((k) => undecrypted.some((v) => Array.isArray(v.keys) && v.keys.includes(k)));
+    if (!config.joinRequest || !doc.joinGrants?.[config.joinRequest.id]) {
+      const cur = config.joinRequest;
+      if (helpable.length) {
+        if (!cur || Date.now() - (cur.at || 0) > JOIN_TTL_MS) {
+          config.joinRequest = newJoinRequest(helpable);
+          changed = true;
+          console.log(`設定同期: 他のPCにパスワードの受け渡しを頼みます(${helpable.join(', ')})。確認コード ${config.joinRequest.code}`);
+          scheduleSyncPush();
+        } else if (JSON.stringify([...cur.missing].sort()) !== JSON.stringify([...helpable].sort())) {
+          cur.missing = helpable;
+          changed = true;
+          scheduleSyncPush();
+        }
+      } else if (cur && !grant) {
+        delete config.joinRequest; // 足りないものが無くなった(手で入力した等)
+        changed = true;
+        scheduleSyncPush();
+      }
+    }
+    // 自分が許可した受け渡しのうち、相手が受け取った(依頼が消えた)ものは片付ける
+    for (const id of Object.keys(config.joinGrantsOut || {})) {
+      if (!doc.joinRequests?.[id]) {
+        delete config.joinGrantsOut[id];
+        changed = true;
+      }
+    }
+    for (const field of ['joinHandled', 'joinDenied', 'joinConsumed']) {
+      for (const [id, at] of Object.entries(config[field] || {})) {
+        if (Date.now() - at > JOIN_TTL_MS + 24 * 3600 * 1000) {
+          delete config[field][id];
+          changed = true;
+        }
+      }
+    }
+    // ほかの PC からの依頼のうち、このPCが渡せるもの(画面に「許可」を出す)
+    for (const [id, r] of Object.entries(doc.joinRequests || {})) {
+      if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
+      const canGive = (r.missing || []).filter((k) => config.accounts.find((a) => accountSyncKey(a) === k)?.pass);
+      if (canGive.length && joinCode(r.pub) === r.code) joinSeen.set(id, { ...r, id, canGive, seenAt: Date.now() });
+    }
+    if (applied) {
+      // このPCが知るパスワードの集合が変わったので、次の送信で束を作り直す
+      stamps.passwords = Date.now();
+      changed = true;
+      console.log(`設定同期: 他のPCからパスワードを取り込みました(${viaAccount?.email || viaAccount?.user} 経由)`);
     }
     });
     if (changed) {
@@ -2494,46 +2667,85 @@ async function pushToClient(client, account) {
       // POP3 アカウントの下書き(1通ずつ新しい方を残す)
       drafts: mergeDraftSets(draftsForSync(config), remoteDoc?.drafts, draftTombs),
       draftsDeleted: draftTombs,
-      // パスワード束(経由アカウントのパスワードで暗号化。復号できるPCにだけ届く)
-      passwords: (() => {
-        const out = { ...(remoteDoc?.passwords || {}) };
+      // パスワード束(アカウントごと・鍵ごと。鍵を持つPCにだけ開ける)。
+      // passwords には各アカウントの最新の束を 1 つ(以前の版の PC 向け)、passwordVariants に鍵ごとの全部を置く
+      ...(() => {
+        const variantsOut = {};
+        const keySet = new Set([...Object.keys(remoteDoc?.passwords || {}), ...Object.keys(remoteDoc?.passwordVariants || {})]);
+        for (const key of keySet) variantsOut[key] = passwordVariants(remoteDoc, key);
         const withPass = config.accounts.filter((a) => a.pass);
-        if (!withPass.length) return out;
         const localTs = localStamps.passwords || 0;
-        // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts}}。
-        // (以前の {key: 'pass'} 形式も読めるようにしてある)
+        // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts, auth}}
         const bundle = Object.fromEntries(
           withPass.map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || localTs, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
         );
         const canon = (o) =>
           JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k].pass, o[k].ts, o[k].auth || 'password']));
-        for (const t of getSyncAccounts()) {
-          const key = accountSyncKey(t);
-          const remoteEntry = out[key];
-          const remoteTs = remoteEntry?.ts || 0;
-          // サーバー上の束(このPCが復号できるもの)と1つずつ突き合わせ、新しい方を残す。
-          // 丸ごと置き換えると、他のPCだけが知っているパスワードが消えたり、
-          // 古いパスワードが新しいパスワードを押し戻したりするため
-          let remoteBundle = null;
-          if (remoteEntry) {
-            try {
-              remoteBundle = normalizeBundle(decryptJson(remoteEntry, t.pass), remoteTs);
-            } catch {
-              remoteBundle = null; // 復号できない(経由アカウントのパスワード変更後など)
+        if (withPass.length) {
+          for (const t of getSyncAccounts()) {
+            const key = accountSyncKey(t);
+            // 認証に失敗している鍵(古いパスワード等)では新しく束を作らない
+            const h = accountHealth.get(t.id);
+            const authFailing = h?.failing && !h.network;
+            const list = variantsOut[key] || [];
+            // いまの鍵の束は作る/更新する。変える前の鍵の束は、残っていれば中身だけ新しくする
+            // (古い鍵しか知らない PC にも、新しい鍵を届けるため)
+            for (const secret of secretsOf(t)) {
+              const kid = kidOf(secret);
+              const isCurrent = secret === t.pass;
+              let idx = list.findIndex((v) => v.kid === kid);
+              if (idx < 0) idx = list.findIndex((v) => !v.kid && decryptVariant(v, [secret])); // 以前の版の束
+              if (idx < 0 && (!isCurrent || authFailing)) continue;
+              const old = idx >= 0 ? list[idx] : null;
+              const oldBundle = old ? normalizeBundle(decryptVariant(old, [secret]) || {}, old.ts || 0) : null;
+              const merged = { ...(oldBundle || {}) };
+              for (const [k, v] of Object.entries(bundle)) {
+                if (!merged[k] || v.ts >= merged[k].ts) merged[k] = v;
+              }
+              const fresh = old && old.kid === kid && Date.now() - (old.at || 0) < VARIANT_REFRESH_MS;
+              if (oldBundle && canon(merged) === canon(oldBundle) && fresh) continue; // 変化なし
+              const ts = Math.max(0, ...Object.values(merged).map((v) => v.ts || 0));
+              const variant = { ts, kid, at: Date.now(), by: os.hostname(), keys: Object.keys(merged).sort(), ...encryptJson(merged, secret) };
+              if (idx >= 0) list[idx] = variant;
+              else list.push(variant);
             }
-            // 復号できない束を作り直してよいのは、その経由アカウント自身で今まさに接続できた
-            // (=このPCの持つパスワードが正しいと分かった)ときだけ。古いパスワードしか
-            // 知らないPCが、新しいパスワードで暗号化された束を古い鍵で上書きしないため
-            // ただし、このPCでそのパスワードを入れ直したばかり(サーバー上の束より新しい)なら作り直す
-            if (!remoteBundle && accountSyncKey(account) !== key && (t.passTs || 0) <= remoteTs) continue;
+            variantsOut[key] = list;
           }
-          const merged = { ...(remoteBundle || {}) };
-          for (const [k, v] of Object.entries(bundle)) {
-            if (!merged[k] || v.ts >= merged[k].ts) merged[k] = v;
-          }
-          if (remoteBundle && canon(merged) === canon(remoteBundle)) continue; // 変化なし
-          const ts = Math.max(0, ...Object.values(merged).map((v) => v.ts || 0));
-          out[key] = { ts, ...encryptJson(merged, t.pass) };
+        }
+        const passwords = {};
+        for (const [key, list0] of Object.entries(variantsOut)) {
+          const list = list0
+            .filter((v) => Date.now() - (v.at || v.ts || 0) < VARIANT_KEEP_MS || list0.length === 1)
+            .sort((a, b) => (b.at || b.ts || 0) - (a.at || a.ts || 0))
+            .slice(0, VARIANT_MAX);
+          variantsOut[key] = list;
+          if (list.length) passwords[key] = list[0];
+        }
+        return { passwords, passwordVariants: variantsOut };
+      })(),
+      // 新しい PC へのパスワードの受け渡し(依頼と、許可された分)
+      joinRequests: (() => {
+        const out = {};
+        for (const [id, r] of Object.entries(remoteDoc?.joinRequests || {})) {
+          if (Date.now() - (r?.at || 0) > JOIN_TTL_MS || config.joinDenied?.[id] || config.joinConsumed?.[id]) continue;
+          out[id] = r;
+        }
+        const mine = config.joinRequest;
+        if (mine && !config.joinConsumed?.[mine.id]) {
+          out[mine.id] = { host: os.hostname(), pub: mine.pub, at: mine.at, code: mine.code, missing: mine.missing };
+        }
+        return out;
+      })(),
+      joinGrants: (() => {
+        const out = {};
+        for (const [id, g] of Object.entries(remoteDoc?.joinGrants || {})) {
+          if (Date.now() - (g?.at || 0) > JOIN_TTL_MS || config.joinConsumed?.[id]) continue;
+          out[id] = g;
+        }
+        // 自分が許可した分は、依頼がまだ残っている(相手がまだ受け取っていない)間だけ置き続ける
+        for (const [id, g] of Object.entries(config.joinGrantsOut || {})) {
+          if (!remoteDoc?.joinRequests?.[id] && remoteDoc) continue;
+          if (!out[id]) out[id] = g;
         }
         return out;
       })(),
@@ -2892,6 +3104,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   if (!json.refresh_token) {
     return res.status(400).send(oauthResultPage(false, 'Google から更新トークンが届きませんでした', '許可画面で「許可」を押したか確認し、もう一度お試しください。それでも出ない場合は myaccount.google.com/permissions でこのアプリのアクセスを削除してからやり直してください'));
   }
+  if (account.pass && account.pass !== json.refresh_token) rememberPrevSecret(account);
   account.auth = 'oauth';
   account.pass = json.refresh_token;
   account.passTs = Date.now();
@@ -2911,6 +3124,41 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   res.send(oauthResultPage(true, 'Google でログインできました', esc(`${account.email || account.user} をこの方式で使います。他の PC にも同期で届きます。`)));
 });
 
+// ---- パスワードの受け渡し: 許可・拒否(このPCの画面からだけ) ----
+app.post('/api/join/:id/approve', async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ error: 'このPCの画面から操作してください' });
+  const r = joinSeen.get(String(req.params.id));
+  if (!r) return res.status(404).json({ error: '依頼が見つかりません(すでに受け取り済みか、期限切れです)' });
+  if (joinCode(r.pub) !== r.code) return res.status(400).json({ error: '依頼の確認コードが合いません。拒否してください' });
+  const config = loadConfig();
+  const items = Object.fromEntries(
+    config.accounts
+      .filter((a) => a.pass)
+      .map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || 0, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
+  );
+  config.joinGrantsOut = { ...(config.joinGrantsOut || {}), [r.id]: { by: os.hostname(), at: Date.now(), ...sealJoinGrant(items, r.pub) } };
+  config.joinHandled = { ...(config.joinHandled || {}), [r.id]: Date.now() };
+  saveConfig(config);
+  joinSeen.delete(r.id);
+  console.log(`パスワードの受け渡しを許可しました: ${r.host}(確認コード ${r.code})`);
+  await syncPush().catch(() => {});
+  res.json({ ok: true, host: r.host });
+});
+
+app.post('/api/join/:id/deny', async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ error: 'このPCの画面から操作してください' });
+  const id = String(req.params.id);
+  const r = joinSeen.get(id);
+  const config = loadConfig();
+  config.joinHandled = { ...(config.joinHandled || {}), [id]: Date.now() };
+  config.joinDenied = { ...(config.joinDenied || {}), [id]: Date.now() };
+  saveConfig(config);
+  joinSeen.delete(id);
+  console.log(`パスワードの受け渡しを拒否しました: ${r?.host || id}`);
+  await syncPush().catch(() => {});
+  res.json({ ok: true });
+});
+
 // 認証方式を戻す(パスワード方式へ)。パスワードは未設定になるので入れ直してもらう
 app.post('/api/accounts/:id/auth-method', (req, res) => {
   const config = loadConfig();
@@ -2918,6 +3166,7 @@ app.post('/api/accounts/:id/auth-method', (req, res) => {
   if (!account) return res.status(404).json({ error: 'アカウントが見つかりません' });
   const auth = req.body?.auth === 'oauth' ? 'oauth' : 'password';
   if ((account.auth === 'oauth') === (auth === 'oauth')) return res.json({ ok: true, account: accountSummary(account) });
+  rememberPrevSecret(account);
   account.auth = auth;
   account.pass = ''; // 方式が変わるので秘密も入れ直し(OAuth はログイン、パスワードは入力)
   account.passTs = Date.now();
@@ -3092,6 +3341,11 @@ app.post('/api/accounts', async (req, res) => {
   // 上書き(Object.assign)の前に判定する。後で比べると常に同じになり、
   // 設定画面で入れ直したパスワードが他のPCへ送られなかった
   const passChanged = Boolean(pass) && pass !== (existing?.pass || '');
+  account.prevSecrets = existing?.prevSecrets || [];
+  if (passChanged && existing?.pass) {
+    rememberPrevSecret(existing); // 変える前の鍵の束にも新しい鍵を書き込めるように
+    account.prevSecrets = existing.prevSecrets;
+  }
   if (passChanged) account.passTs = Date.now(); // このパスワードの更新時刻(1つずつ新旧を比べる)
   else if (existing?.passTs) account.passTs = existing.passTs;
   if (existing) {
@@ -3134,6 +3388,7 @@ app.post('/api/accounts/:id/password', async (req, res) => {
       .status(400)
       .json({ error: `接続できませんでした: ${describeConnError(err, account)}` });
   }
+  if (account.pass !== pass) rememberPrevSecret(account);
   account.pass = pass;
   account.passTs = Date.now();
   saveConfig(config);

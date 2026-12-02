@@ -1518,3 +1518,12 @@ body.dark #health-banner .health-item strong { color: #f5b041; }
 #oauth-status.ok { color: #1a7f37; }
 body.dark #oauth-status.ok { color: #6fcf97; }
 #oauth-login-btn.oauth-primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+
+/* パスワードの受け渡し(新しい PC ⇔ すでに使えている PC) */
+#join-banner { background: #eef6ee; border-bottom: 1px solid #9ccc9c; padding: 6px 14px; font-size: 12px; }
+body.dark #join-banner { background: #1c2e20; border-bottom-color: #3f6b48; }
+#join-banner .join-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 3px 0; }
+#join-banner .join-code { font-family: ui-monospace, Consolas, monospace; font-size: 15px; font-weight: 700; letter-spacing: .12em; padding: 1px 8px; border-radius: 4px; background: var(--bg-pane, #fff); border: 1px solid var(--border, #ccd); }
+#join-banner button { padding: 2px 10px; font-size: 12px; }
+#join-banner button.join-approve { background: #1a7f37; border-color: #1a7f37; color: #fff; }
+#join-banner .join-muted { color: var(--text-dim, #667); }

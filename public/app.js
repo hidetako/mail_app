@@ -2686,11 +2686,103 @@ async function refreshHealth() {
   }
   state.update = h.update || null;
   renderUpdateBanner();
+  state.join = h.join || null;
+  renderJoinBanner();
   // 本体が新しい版に入れ替わっていたら(深夜の更新・アイコンの押し直し・他の窓からの「今すぐ更新」)、
   // 古い画面のまま使い続けないよう読み込み直す。書きかけ(ダイアログ)があるときは待つ
   if (h.version && state.loadedVersion && h.version !== state.loadedVersion && !document.querySelector('dialog[open]')) {
     toast(`v${h.version} に更新されました。画面を読み込み直します`);
     setTimeout(() => location.reload(), 1500);
+  }
+}
+
+// ---- パスワードの受け渡し ----
+// 新しい PC(Google でログインしただけ等)は、他の PC のパスワードを開ける鍵を持たない。
+// そのPCの画面には確認コードを出して待ち、すでに使えている PC の画面に「許可」を出す
+const joinDismissed = new Set();
+let joinPollTimer = null;
+const fmtJoinCode = (c) => String(c || '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
+const joinNames = (keys) =>
+  (keys || [])
+    .map((k) => {
+      const a = state.accounts.find((x) => (x.email || '').toLowerCase() === k);
+      return a ? a.name || a.email : k;
+    })
+    .join('、');
+
+function renderJoinBanner() {
+  const el = $('#join-banner');
+  if (!el) return;
+  const j = state.join || {};
+  const parts = [];
+  if (j.waiting) {
+    parts.push(`<div class="join-item" data-kind="waiting">
+      <span>🔑</span><strong>このPCにまだ届いていないパスワードがあります</strong>
+      <span class="join-muted">(${escapeHtml(joinNames(j.waiting.missing))})</span>
+      <span>すでに使えている PC の画面に出る「許可」を押すと届きます。確認コード</span>
+      <span class="join-code">${escapeHtml(fmtJoinCode(j.waiting.code))}</span>
+      <button type="button" class="join-check">今すぐ確認</button>
+      <button type="button" class="join-settings" title="パスワードを手で入力する場合">パスワードを入力する</button>
+    </div>`);
+  }
+  for (const r of j.requests || []) {
+    if (joinDismissed.has(r.id)) continue;
+    parts.push(`<div class="join-item" data-id="${escapeHtml(r.id)}">
+      <span>🔑</span><strong>「${escapeHtml(r.host || '別のPC')}」がパスワードの受け取りを求めています</strong>
+      <span class="join-muted">(${escapeHtml(joinNames(r.canGive || r.missing))})</span>
+      <span>${escapeHtml(r.host || 'そのPC')} の画面の確認コードが</span>
+      <span class="join-code">${escapeHtml(fmtJoinCode(r.code))}</span>
+      <span>と同じなら許可してください。</span>
+      <button type="button" class="join-approve">許可</button>
+      <button type="button" class="join-deny" title="心当たりがない・コードが違う">拒否</button>
+    </div>`);
+  }
+  el.hidden = parts.length === 0;
+  el.innerHTML = parts.join('');
+  el.querySelector('.join-check')?.addEventListener('click', async (e) => {
+    e.currentTarget.disabled = true;
+    await api('/api/sync/now', { method: 'POST' }).catch(() => {});
+    await reloadConfig().catch(() => {});
+    await refreshHealth().catch(() => {});
+  });
+  el.querySelector('.join-settings')?.addEventListener('click', () => {
+    const first = state.accounts.find((a) => (j.waiting?.missing || []).includes((a.email || '').toLowerCase()));
+    openSettings(first?.id || null);
+  });
+  for (const row of el.querySelectorAll('.join-item[data-id]')) {
+    const id = row.dataset.id;
+    row.querySelector('.join-approve').onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api(`/api/join/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+        toast(`「${r.host}」にパスワードを渡しました。数分以内に向こうの PC で使えるようになります`, { ms: 6000 });
+      } catch (err) {
+        toast(`⚠️ ${err.message}`, { ms: 6000 });
+      }
+      joinDismissed.add(id);
+      refreshHealth().catch(() => {});
+    };
+    row.querySelector('.join-deny').onclick = async () => {
+      await api(`/api/join/${encodeURIComponent(id)}/deny`, { method: 'POST' }).catch(() => {});
+      joinDismissed.add(id);
+      toast('受け渡しを拒否しました');
+      refreshHealth().catch(() => {});
+    };
+  }
+  // 待っている間は 1 分ごとに同期して、許可されたらすぐ受け取る
+  clearInterval(joinPollTimer);
+  if (j.waiting) {
+    joinPollTimer = setInterval(async () => {
+      const r = await api('/api/sync/now', { method: 'POST' }).catch(() => null);
+      if (r) {
+        await reloadConfig().catch(() => {});
+        await refreshHealth().catch(() => {});
+        if (!state.join?.waiting) {
+          toast('パスワードを受け取りました。すべてのアカウントが使えます');
+          renderFolderPane();
+        }
+      }
+    }, 60 * 1000);
   }
 }
 
