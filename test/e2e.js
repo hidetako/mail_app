@@ -40,6 +40,7 @@ const OAUTH_PORT = 3147;
 process.env.GOOGLE_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/auth`;
 process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
 process.env.GOOGLE_OAUTH_TOKENINFO_URL = `http://127.0.0.1:${OAUTH_PORT}/tokeninfo`;
+process.env.GITHUB_API_URL = `http://127.0.0.1:${OAUTH_PORT}/gh`; // 更新用トークンの確認先(モック)
 const OAUTH3 = 'oauth3@example.net'; // §94 用の Google アカウント(アクセストークンも別)
 const OAUTH3_TOKEN = 'tok-3';
 const accessTokenFor = (email) => (email === OAUTH3 ? OAUTH3_TOKEN : OAUTH_TOKEN);
@@ -60,6 +61,10 @@ function startOauthMock() {
       res.writeHead(302, { Location: `${u.searchParams.get('redirect_uri')}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(u.searchParams.get('state'))}` });
       res.end();
       return;
+    }
+    if (u.pathname === '/gh/repos/hidetako/mail_app') {
+      // GitHub の代わり: 読み取り用トークンが正しければ 200
+      return req.headers.authorization === 'Bearer github_pat_good' ? json({ private: true }) : json({ message: 'Bad credentials' }, 401);
     }
     if (u.pathname === '/tokeninfo') {
       // Google のトークン照合の代わり: 発行先(aud)とアカウントを返す
@@ -6515,6 +6520,36 @@ async function imapCheck(fn) {
     assert(u3bO2.pass === 'u3b-pass', '受け取った正しいパスワードで、間違ったものが置き換わる');
     appProcO.kill();
     await page94.close();
+
+    console.log('== 95. アプリの更新用トークン(全PC共通)と、更新できない理由の案内 ==');
+    const badTok = await fetch('http://localhost:3985/api/update-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'github_pat_bad' }) });
+    assert(badTok.status === 400 && /読めません/.test((await badTok.json()).error), '読めないトークンは保存しない(理由を出す)');
+    const goodTok = await httpJson(3985, '/api/update-token', { method: 'POST', body: JSON.stringify({ token: 'github_pat_good' }) });
+    assert(goodTok.ok && goodTok.configured, '読めるトークンは保存できる');
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3985, '/api/sync/now', { method: 'POST' });
+    await httpJson(3984, '/api/sync/now', { method: 'POST' });
+    const tokM = JSON.parse(fs.readFileSync(path.join(tmp, 'pcM', 'config.json'), 'utf8')).updateToken;
+    assert(tokM === 'github_pat_good' && (await httpJson(3984, '/api/update-token')).configured, '1 台で保存したトークンは他の PC にも届く(パスワードと同じく暗号化して)');
+    const doc95 = await readDoc94();
+    assert(!JSON.stringify(doc95).includes('github_pat_good'), '同期データにトークンがそのまま載らない');
+    // 更新できない理由: インストーラーの古い版(.git なし)と、非公開で読めない場合を、何をすればよいかの形で出す
+    const updPath95 = path.join(__dirname, '..', 'mailapp-update.json');
+    const updBackup95 = fs.existsSync(updPath95) ? fs.readFileSync(updPath95) : null;
+    try {
+      fs.writeFileSync(updPath95, JSON.stringify({ startup: { at: Date.now(), result: 'disabled', version: '1.14.54' }, available: null, error: 'fatal: could not read Username for \'https://github.com\': terminal prompts disabled', checkedAt: Date.now() }));
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings-dialog[open]');
+      await page.waitForFunction(() => /インストーラー/.test(document.querySelector('#sync-status')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      const st95 = await page.textContent('#sync-status');
+      assert(/インストーラーを 1 回だけ入れ直して/.test(st95) && /GitHub から更新を取る権限がありません/.test(st95) && !/NO_UPDATE/.test(st95), `更新できない理由が対処の形で出る (実際: ${st95.replace(/\s+/g, ' ').slice(0, 120)})`);
+      const tokRow = await page.$('#update-token-row');
+      assert(Boolean(tokRow), '設定画面に「アプリの更新」(トークンの入力欄)がある');
+      await page.click('#settings-dialog .cancel');
+    } finally {
+      if (updBackup95) fs.writeFileSync(updPath95, updBackup95);
+      else fs.rmSync(updPath95, { force: true });
+    }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {

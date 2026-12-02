@@ -2705,6 +2705,7 @@ const fmtJoinCode = (c) => String(c || '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
 const joinNames = (keys) =>
   (keys || [])
     .map((k) => {
+      if (k === '__update__') return 'アプリの更新用トークン';
       const a = state.accounts.find((x) => (x.email || '').toLowerCase() === k);
       return a ? a.name || a.email : k;
     })
@@ -4125,6 +4126,13 @@ function openSettings(editId = null) {
   $('#settings-error').textContent = '';
   $('#notify-toggle').checked = Boolean(state.ui.notify);
   reloadOauthCfg();
+  api('/api/update-token')
+    .then((r) => {
+      $('#update-token-status').textContent = r.configured
+        ? '✅ 設定済み(全PCに同期されます)。変える場合だけ入力してください'
+        : '未設定です。自動更新ができない PC(インストーラーで入れた PC など)がある場合に入れてください';
+    })
+    .catch(() => {});
   const dlg = $('#settings-dialog');
   if (!dlg.open) dlg.showModal();
   api('/api/sync/status')
@@ -4141,6 +4149,18 @@ function fmtSyncTime(ts) {
   const sameDay = d.toDateString() === today.toDateString();
   const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+// 更新できない理由を、何をすればよいかの形で言い直す
+const UPDATE_TOKEN_HINT = '「⚙️ アカウント設定」の「アプリの更新」に GitHub の読み取り用トークンを入れてください(全PC共通・1回だけ)';
+function explainUpdateProblem(result, error) {
+  if (result === 'disabled' || result === 'no-git') {
+    return 'このPCはインストーラーの古い版で入れたため、自動更新の仕組みが入っていません。GitHub のリリースから最新のインストーラーを 1 回だけ入れ直してください(設定やメールはそのまま残ります)';
+  }
+  if (/could not read Username|Authentication failed|terminal prompts disabled|Repository not found|returned error: 40[13]|Invalid username or password/i.test(String(error || ''))) {
+    return `このPCには GitHub から更新を取る権限がありません(アプリの置き場所が非公開のため)。${UPDATE_TOKEN_HINT}`;
+  }
+  return error || result;
 }
 
 function renderSyncStatus(st) {
@@ -4193,16 +4213,16 @@ function renderSyncStatus(st) {
         : su.result === 'uptodate'
           ? `🚀 起動時の更新確認(${when}): 最新版でした(v${su.version})`
           : su.result === 'failed'
-            ? `⚠️ 起動時の更新確認(${when})に失敗: ${su.error}`
+            ? `⚠️ 起動時の更新確認(${when})に失敗: ${explainUpdateProblem(su.result, su.error)}`
             : su.result === 'disabled'
-              ? `🚀 起動時の更新確認(${when}): 無効(NO_UPDATE)`
-              : `🚀 起動時の更新確認(${when}): git が無いため行いません`
+              ? `⚠️ 起動時の更新確認(${when}): ${explainUpdateProblem('disabled')}`
+              : `⚠️ 起動時の更新確認(${when}): ${explainUpdateProblem('no-git')}`
     );
   }
   if (st.update) {
     if (st.update.error) {
       lines.push(
-        `⚠️ 更新の確認に失敗しました(${fmtSyncTime(st.update.checkedAt)}): ${st.update.error}` +
+        `⚠️ 更新の確認に失敗しました(${fmtSyncTime(st.update.checkedAt)}): ${explainUpdateProblem('failed', st.update.error)}` +
           ' — このPCから GitHub に接続できていません。ネットワークか Git の認証(非公開リポジトリのため必要)を確認してください。' +
           '確認できるまで自動更新は行われません'
       );
@@ -4279,7 +4299,7 @@ async function updateNow(btn) {
             clearInterval(poll);
             restore();
             if (st.update) renderSyncStatus(st);
-            toast(su.result === 'uptodate' ? `✅ すでに最新版です(v${su.version})` : `⚠️ 更新できませんでした: ${su.error || su.result}`, { ms: 5000 });
+            toast(su.result === 'uptodate' ? `✅ すでに最新版です(v${su.version})` : `⚠️ 更新できませんでした: ${explainUpdateProblem(su.result, su.error)}`, { ms: 12000 });
             return;
           }
         }
@@ -4379,6 +4399,22 @@ function updateAvatarPreview(acc) {
 }
 $('#cfg-avatar-color').oninput = () => updateAvatarPreview();
 $('#cfg-avatar-text').oninput = () => updateAvatarPreview();
+
+// ---- アプリの更新用トークン ----
+$('#update-token-save').onclick = async () => {
+  const btn = $('#update-token-save');
+  btn.disabled = true;
+  try {
+    await api('/api/update-token', { method: 'POST', body: JSON.stringify({ token: $('#update-token').value.trim() }) });
+    $('#update-token').value = '';
+    $('#update-token-status').textContent = '✅ 設定済み(全PCに同期されます)。変える場合だけ入力してください';
+    toast('更新用トークンを保存しました。全PCに届き、自動更新ができるようになります');
+  } catch (err) {
+    toast(`⚠️ ${err.message}`, { ms: 8000 });
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 // ---- Google でログイン(OAuth) ----
 // 認証方式の切り替えに合わせて、パスワード欄と「Google でログイン」の表示を切り替える

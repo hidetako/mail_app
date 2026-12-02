@@ -54,6 +54,8 @@ async function version() {
   }
   const dataDir = path.join(tmp, 'data');
   fs.mkdirSync(dataDir);
+  // 更新用トークンが保存されていても、取得は今までどおり動く(github.com あての取得にだけ付く)
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ accounts: [], updateToken: 'github_pat_test' }));
   const statusPath = path.join(app, 'mailapp-update.json');
   const readStatus = () => {
     try {

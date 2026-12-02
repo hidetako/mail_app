@@ -2118,6 +2118,22 @@ function openJoinGrant(grant, privB64) {
 const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(自動で確かめられなかった分。画面に出す)
 const joinProofFailed = new Set(); // 証明を確かめられなかった依頼
 
+// パスワードと一緒に届ける「アプリの更新用トークン」(GitHub の読み取り専用)。束の中ではこの名前で扱う
+const UPDATE_TOKEN_KEY = '__update__';
+function hasSecretFor(config, key) {
+  if (key === UPDATE_TOKEN_KEY) return Boolean(config.updateToken);
+  return Boolean(config.accounts.find((a) => accountSyncKey(a) === key)?.pass);
+}
+function secretItems(config) {
+  const items = Object.fromEntries(
+    config.accounts
+      .filter((a) => a.pass)
+      .map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || 0, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
+  );
+  if (config.updateToken) items[UPDATE_TOKEN_KEY] = { pass: config.updateToken, ts: config.updateTokenTs || 0, auth: 'token' };
+  return items;
+}
+
 // ---- 自動の受け渡し ----
 // 人が「許可」を押さなくても渡せるよう、受け取る側は「そのアカウントに本当にログインできる」証明を付ける。
 //  - Google でログインしたアカウント: このアプリの Google ログインで得た(1 時間有効の)アクセストークン。
@@ -2535,6 +2551,12 @@ async function pullFromClient(client, viaAccount) {
           any = true;
         }
       }
+      const tok = bundleItem(bundle, UPDATE_TOKEN_KEY, bundleTs);
+      if (tok && tok.pass !== config.updateToken && (!config.updateToken || tok.ts > (config.updateTokenTs || 0))) {
+        config.updateToken = tok.pass;
+        config.updateTokenTs = tok.ts;
+        any = true;
+      }
       return any;
     };
     const undecrypted = []; // このPCの鍵では開けなかった束(中身を持っている PC がほかにある)
@@ -2573,6 +2595,7 @@ async function pullFromClient(client, viaAccount) {
     // まだ届いていないパスワードを、ほかの PC が持っていそうなら受け渡しを頼む
     // (束に入っているアカウントの一覧は暗号化していないので、誰が持っているかは分かる)
     const lacking = config.accounts.filter((a) => !a.pass || authFailing(a)).map(accountSyncKey).filter(Boolean);
+    if (!config.updateToken) lacking.push(UPDATE_TOKEN_KEY);
     const helpable = lacking.filter((k) => undecrypted.some((v) => Array.isArray(v.keys) && v.keys.includes(k)));
     if (!config.joinRequest || !doc.joinGrants?.[config.joinRequest.id]) {
       const cur = config.joinRequest;
@@ -2627,18 +2650,14 @@ async function pullFromClient(client, viaAccount) {
         proof = openJoinGrant(sealed, config.deviceKey.priv);
       } catch {}
       if (!proof || proof.req !== id) continue;
-      const canGive = (r.missing || []).filter((k) => config.accounts.find((a) => accountSyncKey(a) === k)?.pass);
+      const canGive = (r.missing || []).filter((k) => hasSecretFor(config, k));
       if (!canGive.length) continue;
       if (!(await verifyLoginProof(proof, config))) {
         console.log(`設定同期: ${r.host || '別のPC'} の依頼の証明を確かめられませんでした(${proof.account})`);
         joinProofFailed.add(id);
         continue; // 画面の「許可」に回る
       }
-      const items = Object.fromEntries(
-        config.accounts
-          .filter((a) => a.pass)
-          .map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || 0, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
-      );
+      const items = secretItems(config);
       config.joinGrantsOut = { ...(config.joinGrantsOut || {}), [id]: { by: os.hostname(), at: Date.now(), auto: true, ...sealJoinGrant(items, r.pub) } };
       config.joinHandled = { ...(config.joinHandled || {}), [id]: Date.now() };
       joinSeen.delete(id);
@@ -2664,7 +2683,7 @@ async function pullFromClient(client, viaAccount) {
     // ほかの PC からの依頼のうち、このPCが渡せるもの(画面に「許可」を出す)
     for (const [id, r] of Object.entries(doc.joinRequests || {})) {
       if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
-      const canGive = (r.missing || []).filter((k) => config.accounts.find((a) => accountSyncKey(a) === k)?.pass);
+      const canGive = (r.missing || []).filter((k) => hasSecretFor(config, k));
       // 画面の「許可」は、自動で渡せなかったときだけ(証明が確かめられなかった/10 分たっても証明が無い)
       const manual = joinProofFailed.has(id) || (!r.proofs?.[config.deviceId] && Date.now() - (r.at || 0) > 10 * 60 * 1000);
       if (canGive.length && manual && joinCode(r.pub) === r.code) joinSeen.set(id, { ...r, id, canGive, seenAt: Date.now() });
@@ -2801,10 +2820,11 @@ async function pushToClient(client, account) {
         for (const key of keySet) variantsOut[key] = passwordVariants(remoteDoc, key);
         const withPass = config.accounts.filter((a) => a.pass);
         const localTs = localStamps.passwords || 0;
-        // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts, auth}}
+        // 束の中身は「パスワード1つずつに更新時刻を付けた形」{key: {pass, ts, auth}}(アプリの更新用トークンも)
         const bundle = Object.fromEntries(
           withPass.map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || localTs, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
         );
+        if (config.updateToken) bundle[UPDATE_TOKEN_KEY] = { pass: config.updateToken, ts: config.updateTokenTs || 0, auth: 'token' };
         const canon = (o) =>
           JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k].pass, o[k].ts, o[k].auth || 'password']));
         if (withPass.length) {
@@ -2868,7 +2888,7 @@ async function pushToClient(client, account) {
         for (const [id, d] of Object.entries(remoteDoc?.devices || {})) {
           if (Date.now() - (d?.at || 0) < VARIANT_KEEP_MS) out[id] = d;
         }
-        const gives = config.accounts.filter((a) => a.pass).map(accountSyncKey).filter(Boolean).sort();
+        const gives = Object.keys(secretItems(config)).filter(Boolean).sort();
         if (config.deviceId && config.deviceKey?.pub && gives.length) {
           const prev = out[config.deviceId];
           const same = prev && prev.pub === config.deviceKey.pub && JSON.stringify(prev.gives) === JSON.stringify(gives) && Date.now() - (prev.at || 0) < VARIANT_REFRESH_MS;
@@ -3264,6 +3284,39 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   res.send(oauthResultPage(true, 'Google でログインできました', esc(`${account.email || account.user} をこの方式で使います。他の PC にも同期で届きます。`)));
 });
 
+// ---- アプリの更新用トークン(GitHub の読み取り専用。全PC共通) ----
+app.get('/api/update-token', (req, res) => {
+  const config = loadConfig();
+  res.json({ configured: Boolean(config.updateToken), at: config.updateTokenTs || 0 });
+});
+app.post('/api/update-token', async (req, res) => {
+  const token = String(req.body?.token || '').trim();
+  const config = loadConfig();
+  if (!token) {
+    delete config.updateToken;
+    config.updateTokenTs = Date.now();
+    saveConfig(config);
+    return res.json({ ok: true, configured: false });
+  }
+  // 実際にアプリの置き場所を読めるか確かめる
+  try {
+    const r = await fetch(`${process.env.GITHUB_API_URL || 'https://api.github.com'}/repos/hidetako/mail_app`, {
+      headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'simple-sync-mail', Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(15 * 1000),
+    });
+    if (!r.ok) {
+      return res.status(400).json({ error: `このトークンではアプリの置き場所を読めません(GitHub の応答 ${r.status})。対象のリポジトリ(mail_app)と「Contents: 読み取り」の権限を確認してください` });
+    }
+  } catch (e) {
+    return res.status(400).json({ error: `GitHub に接続できませんでした(${e.message})` });
+  }
+  config.updateToken = token;
+  config.updateTokenTs = Date.now();
+  saveConfig(config);
+  markSync('passwords'); // 全 PC に(暗号化して)届ける
+  res.json({ ok: true, configured: true });
+});
+
 // ---- パスワードの受け渡し: 許可・拒否(このPCの画面からだけ) ----
 app.post('/api/join/:id/approve', async (req, res) => {
   if (!isLoopbackRequest(req)) return res.status(403).json({ error: 'このPCの画面から操作してください' });
@@ -3271,11 +3324,7 @@ app.post('/api/join/:id/approve', async (req, res) => {
   if (!r) return res.status(404).json({ error: '依頼が見つかりません(すでに受け取り済みか、期限切れです)' });
   if (joinCode(r.pub) !== r.code) return res.status(400).json({ error: '依頼の確認コードが合いません。拒否してください' });
   const config = loadConfig();
-  const items = Object.fromEntries(
-    config.accounts
-      .filter((a) => a.pass)
-      .map((a) => [accountSyncKey(a), { pass: a.pass, ts: a.passTs || 0, auth: a.auth === 'oauth' ? 'oauth' : 'password' }])
-  );
+  const items = secretItems(config);
   config.joinGrantsOut = { ...(config.joinGrantsOut || {}), [r.id]: { by: os.hostname(), at: Date.now(), ...sealJoinGrant(items, r.pub) } };
   config.joinHandled = { ...(config.joinHandled || {}), [r.id]: Date.now() };
   saveConfig(config);

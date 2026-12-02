@@ -39,6 +39,19 @@ jobs:
         run: |
           $cfg = Get-Content dist/stage/app/.git/config -Raw
           if ($cfg -match 'AUTHORIZATION|extraheader|token') { Write-Error '認証情報が残っています'; exit 1 }
+      - name: インストールして自動更新の準備ができていることを確認
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'mailapp-install-test'
+          Start-Process -Wait -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir",'/TASKS='
+          if (-not (Test-Path (Join-Path $dir '.git/HEAD'))) { Write-Error 'インストール先に .git がありません(自動更新できない)'; exit 1 }
+          $git = Join-Path $dir 'tools/git/cmd/git.exe'
+          & $git -C $dir status --porcelain --untracked-files=no
+          if ($LASTEXITCODE -ne 0) { Write-Error '同梱の git で更新元を読めません'; exit 1 }
+          $changed = & $git -C $dir status --porcelain --untracked-files=no
+          if ($changed) { Write-Error "インストール直後に変更扱いのファイルがあります(更新を取り込めない): $changed"; exit 1 }
+          & $git -C $dir remote get-url origin
       - name: タグとリリースを作成
         shell: pwsh
         env:

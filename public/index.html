@@ -293,6 +293,20 @@
         Gmail は<a href="https://myaccount.google.com/apppasswords" target="_blank">アプリパスワード</a>を使用してください。
       </p>
       <p class="hint" id="sync-status" title="他のPCとの設定同期(アドレス帳・既読状態など)の状況"></p>
+      <details id="update-token-row">
+        <summary>アプリの更新(GitHub の読み取り用トークン・全PC共通)</summary>
+        <p class="hint" id="update-token-status"></p>
+        <div class="row">
+          <label>トークン
+            <input type="password" id="update-token" placeholder="github_pat_…" autocomplete="off">
+          </label>
+          <button type="button" id="update-token-save">💾 保存</button>
+        </div>
+        <p class="hint">アプリの置き場所(GitHub)は非公開のため、インストーラーで入れた PC が更新を取るには読み取り用のトークンが要ります。
+          作り方: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub のトークン作成</a> →
+          Repository access で「Only select repositories」→ mail_app を選ぶ → Permissions の「Contents」を Read-only → 作成してここに貼る。
+          1 台で保存すれば全 PC に暗号化して届きます。</p>
+      </details>
       <div class="row" id="pwa-row">
         <label>タスクバーのアイコン(Windows)
           <button type="button" id="pwa-install-btn" title="Chrome にアプリとしてインストールすると、タスクバーに Chrome ではなくこのアプリ専用のアイコンで表示されます">📌 Chrome にアプリとしてインストール(専用アイコンで表示)</button>

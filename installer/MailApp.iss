@@ -39,6 +39,8 @@ Name: "startup"; Description: "Windows の起動時にメールアプリを自�
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+; 自動更新に使う .git(Windows では隠しフォルダなのでワイルドカードから漏れる。明示して入れる)
+Source: "{#StageDir}\.git\*"; DestDir: "{app}\.git"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
 Name: "{autoprograms}\シンプル同期メール"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\MailApp.ico"; Comment: "メールアプリを開く"

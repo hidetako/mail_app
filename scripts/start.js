@@ -44,6 +44,20 @@ function isRunning() {
   });
 }
 
+// 非公開の置き場所(GitHub)から更新を取るための読み取り専用トークン。設定画面で 1 回入れると
+// 全 PC に(パスワードと同じく暗号化して)同期され、ここで git の取得にだけ付ける(.git/config には書かない)
+const dataDir = process.env.DATA_DIR || root;
+function updateAuthArgs() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+    const t = String(cfg.updateToken || '').trim();
+    if (!t) return [];
+    return ['-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${t}`).toString('base64')}`];
+  } catch {
+    return [];
+  }
+}
+
 function git(args) {
   return execFileSync('git', args, {
     cwd: root,
@@ -84,7 +98,7 @@ function update() {
     git(['checkout', '--', 'package-lock.json']);
   } catch {}
   try {
-    git(['pull', '--ff-only']);
+    git([...updateAuthArgs(), 'pull', '--ff-only']);
   } catch (err) {
     const reason = String(err.stderr || err.message).split('\n').filter(Boolean).slice(-1)[0] || String(err.message);
     console.log(`更新はスキップしました(このまま起動します): ${reason}`);
@@ -148,7 +162,7 @@ function writeUpdateStatus(patch) {
 function updateAvailable() {
   if (process.env.NO_UPDATE || !fs.existsSync(path.join(root, '.git'))) return { available: false };
   try {
-    git(['fetch', '--quiet']);
+    git([...updateAuthArgs(), 'fetch', '--quiet']);
     const available = git(['rev-parse', 'HEAD']) !== git(['rev-parse', '@{u}']);
     let availableVersion = '';
     if (available) {

@@ -60,14 +60,24 @@ function stageApp() {
       git(app, ['config', '--unset-all', key]);
     } catch {}
   }
+  // 取り出したときの改行の扱いを、配布先の git(同梱の MinGit)でも同じになるよう固定する
+  // (違うと、入れた直後から全ファイルが「変更あり」扱いになり、更新を取り込めない)
+  let autocrlf = 'false';
+  try {
+    autocrlf = git(app, ['config', '--get', 'core.autocrlf']) || 'false';
+  } catch {}
+  git(app, ['config', 'core.autocrlf', autocrlf]);
   const cfg = fs.readFileSync(path.join(app, '.git', 'config'), 'utf8');
   if (/AUTHORIZATION|extraheader|token/i.test(cfg)) {
     throw new Error('配布用フォルダの .git/config に認証情報が残っています');
   }
   log('依存パッケージを取り込み(npm ci --omit=dev)');
   run('npm', ['ci', '--omit=dev', '--no-fund', '--no-audit'], { cwd: app });
-  // 開発・テスト用のファイルは配布しない
-  for (const rel of ['test', 'dist', '.github']) fs.rmSync(path.join(app, rel), { recursive: true, force: true });
+  // 自動更新(git pull)で変更を取り込めるよう、追跡しているファイルは消さずに残す
+  // (以前は test/.github を消していたため、更新でそれらが変わると取り込みに失敗していた)
+  // Windows の git clone は .git を「隠しフォルダ」にする。Inno Setup はワイルドカードで隠しファイルを
+  // 飛ばすため、そのままだとインストール先に .git が入らず自動更新できなかった
+  if (process.platform === 'win32') run('attrib', ['-h', path.join(app, '.git')], { shell: false });
 }
 
 function bundleRuntime() {
