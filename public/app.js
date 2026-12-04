@@ -2723,6 +2723,28 @@ async function refreshHealth() {
 // そのPCの画面には確認コードを出して待ち、すでに使えている PC の画面に「許可」を出す
 const joinDismissed = new Set();
 let joinPollTimer = null;
+// 受け渡しが「いまどこで止まっているか」を、次に何をすればよいかが分かる言葉にする
+function joinWaitingReason(w) {
+  const d = w.diag;
+  const generic = '起動しているほかの PC から自動で届きます(数分)。ほかの PC がすべて止まっているときは、どれか 1 台を起動してください。';
+  if (!d) return generic;
+  if (d.oldPeer) {
+    return `⚠️ 「${d.oldPeer.host}」のアプリが古い版(v${d.oldPeer.version})です。この版は自動の受け渡しに対応しておらず、こちらの依頼も消してしまうため届きません。その PC でアプリを更新してください(右下の版の番号を押す。「更新できませんでした」と出る PC は、最新のインストーラーを 1 回だけ入れ直す)。`;
+  }
+  if (!d.givers.length) {
+    return 'このパスワードを持っている PC が、まだ見つかりません。持っている PC でアプリを起動しておくと、数分で見つかります(その PC のアプリが古いと見つかりません)。';
+  }
+  const hosts = d.givers.map((h) => `「${h}」`).join('・');
+  if (!d.canProve) {
+    return `この PC には接続できているアカウント(Gmail など)が無いため、自動では受け取れません。10 分ほどで ${hosts} の画面に「許可」が出るので、確認コードが同じなら押してください。`;
+  }
+  if (d.proofSent) {
+    const mins = Math.max(0, Math.round((Date.now() - (d.proofsAt || Date.now())) / 60000));
+    return `${hosts} に受け渡しを頼みました(${mins} 分前)。その PC でアプリが動いていれば、数分で自動的に届きます。${mins >= 10 ? '10 分以上届かないときは、その PC の画面に「許可」が出ていないか見てください。' : ''}`;
+  }
+  return `${hosts} が持っています。受け渡しを頼む準備をしています(1〜2 分)。`;
+}
+
 const fmtJoinCode = (c) => String(c || '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
 const joinNames = (keys) =>
   (keys || [])
@@ -2742,7 +2764,7 @@ function renderJoinBanner() {
     parts.push(`<div class="join-item" data-kind="waiting">
       <span>🔑</span><strong>このPCにまだ届いていないパスワードがあります</strong>
       <span class="join-muted">(${escapeHtml(joinNames(j.waiting.missing))})</span>
-      <span>起動しているほかの PC から自動で届きます(数分)。ほかの PC がすべて止まっているときは、どれか 1 台を起動してください。</span>
+      <span class="join-why">${escapeHtml(joinWaitingReason(j.waiting))}</span>
       <span class="join-muted">確認コード</span>
       <span class="join-code">${escapeHtml(fmtJoinCode(j.waiting.code))}</span>
       <button type="button" class="join-check">今すぐ確認</button>
