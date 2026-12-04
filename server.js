@@ -3090,9 +3090,38 @@ app.post('/api/sync/now', async (req, res) => {
 
 const APP_VERSION = require('./package.json').version;
 
+// ---- 組織(病院など)のメールのかんたん設定 ----
+// メールアドレスの頭の部分(@ より前)とパスワードだけで設定できるよう、ドメインごとのサーバー設定を持っておく
+// (お名前.com / GMO のメールサーバー。受信は POP3)
+const ORG_PRESETS = (() => {
+  if (process.env.ORG_PRESETS_JSON) {
+    try {
+      return JSON.parse(process.env.ORG_PRESETS_JSON);
+    } catch {}
+  }
+  return [
+    {
+      id: 'ando-hp',
+      domain: 'ando-hp.com',
+      label: '病院のメール',
+      type: 'pop3',
+      imap: { host: 'pop4.gmoserver.jp', port: 110, secure: false },
+      smtp: { host: 'smtp4.gmoserver.jp', port: 587, secure: false },
+    },
+  ];
+})();
+
+// 職員向けの説明書(PDF)
+app.get('/staff-manual.pdf', (req, res) => {
+  res.sendFile(path.join(__dirname, 'docs', 'staff-manual.pdf'), (err) => {
+    if (err && !res.headersSent) res.status(404).send('説明書が見つかりません');
+  });
+});
+
 app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({
+    orgPresets: ORG_PRESETS, // 「頭の部分とパスワードだけ」で設定できるドメイン
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
     version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)

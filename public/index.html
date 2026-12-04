@@ -171,6 +171,7 @@
   <dialog id="welcome-dialog">
     <h2>📮 ようこそ</h2>
     <p>メールアカウントを設定しましょう。</p>
+    <div id="welcome-org"></div>
     <button id="welcome-easy" class="primary welcome-btn">
       ✉️ メールアドレスとパスワードで設定(かんたん)
     </button>
@@ -180,6 +181,34 @@
       💡 2台目以降のPCなら「かんたん設定」で Gmail を1つ設定するだけ。
       他のアカウント・アドレス帳・署名は自動で同期されます。
     </p>
+  </dialog>
+
+  <!-- 組織(病院)のメールのかんたん設定: 頭の部分とパスワードだけ -->
+  <dialog id="org-dialog">
+    <form id="org-form">
+      <h2 id="org-title">🏥 病院のメールを設定</h2>
+      <p class="hint">メールアドレスの頭の部分(@ より前)とパスワードを入れるだけです。サーバーなどの設定は自動で入ります。</p>
+      <label>メールアドレス
+        <div class="org-addr">
+          <input type="text" id="org-local" required placeholder="例: yamada" autocomplete="off" spellcheck="false" autocapitalize="off">
+          <span id="org-domain"></span>
+        </div>
+      </label>
+      <label>パスワード
+        <input type="password" id="org-pass" required autocomplete="off">
+      </label>
+      <label>お名前(相手に表示されます。空欄でも設定できます)
+        <input type="text" id="org-name" placeholder="例: 山田 太郎" autocomplete="off">
+      </label>
+      <div class="dialog-actions">
+        <a id="org-manual" href="/staff-manual.pdf" target="_blank" rel="noopener">📖 説明書(PDF)</a>
+        <div class="spacer"></div>
+        <button type="button" class="cancel">キャンセル</button>
+        <button type="submit" class="primary" id="org-submit">設定する</button>
+      </div>
+      <p class="error" id="org-error"></p>
+      <details id="org-error-detail" hidden><summary>くわしい内容(担当者に伝えるとき用)</summary><pre id="org-error-raw"></pre></details>
+    </form>
   </dialog>
 
   <!-- アカウント設定ダイアログ -->

@@ -4056,14 +4056,26 @@ const PRESET_HOSTS = new Set(
   Object.values(DOMAIN_PRESETS).flatMap((p) => [p.imap[0], p.smtp[0]])
 );
 
+// 組織(病院など)のドメインも、通常の設定画面でアドレスを入れたら自動入力する
+function orgDomainPreset(domain) {
+  const o = (state.orgPresets || []).find((x) => x.domain === domain);
+  if (!o) return null;
+  return {
+    imap: [o.imap.host, o.imap.port, o.imap.secure ? 'ssl' : 'plain'],
+    smtp: [o.smtp.host, o.smtp.port, o.smtp.secure ? 'ssl' : 'plain'],
+    type: o.type || 'pop3',
+    note: `${o.label}(@${o.domain})の設定を自動入力しました`,
+  };
+}
+
 function applyDomainPreset() {
   const email = $('#cfg-user').value.trim().toLowerCase();
   const domain = email.split('@')[1];
-  const preset = DOMAIN_PRESETS[domain];
+  const preset = DOMAIN_PRESETS[domain] || orgDomainPreset(domain);
   if (!preset) return;
   const curHost = $('#cfg-imap-host').value.trim();
   // 未入力か、別プリセットの値のときだけ上書き(手入力は尊重)
-  if (curHost && !PRESET_HOSTS.has(curHost)) return;
+  if (curHost && !PRESET_HOSTS.has(curHost) && !(state.orgPresets || []).some((o) => o.imap.host === curHost)) return;
   $('#cfg-recv-type').value = preset.type;
   $('#pop3-hint').hidden = preset.type !== 'pop3';
   $('#cfg-imap-host').value = preset.imap[0];
@@ -4077,6 +4089,105 @@ function applyDomainPreset() {
 
 $('#cfg-user').addEventListener('change', applyDomainPreset);
 $('#cfg-user').addEventListener('blur', applyDomainPreset);
+
+// ---- 組織(病院)のメールのかんたん設定: 頭の部分とパスワードだけ ----
+let orgPreset = null;
+
+// 「ようこそ」に、組織のメール用のボタンを出す(いちばん上)
+function renderOrgButtons() {
+  const box = $('#welcome-org');
+  if (!box) return;
+  box.innerHTML = '';
+  for (const o of state.orgPresets || []) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'primary welcome-btn org-setup-btn';
+    btn.textContent = `🏥 ${o.label}(@${o.domain})を設定`;
+    btn.onclick = () => {
+      $('#welcome-dialog').close();
+      openOrgSetup(o);
+    };
+    box.appendChild(btn);
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = 'メールアドレスの頭の部分とパスワードを入れるだけで使えます。';
+    box.appendChild(hint);
+  }
+  // 組織のメールがあるときは、そちらを主ボタンにする
+  $('#welcome-easy').classList.toggle('primary', !(state.orgPresets || []).length);
+}
+
+function openOrgSetup(preset) {
+  orgPreset = preset;
+  $('#org-title').textContent = `🏥 ${preset.label}を設定`;
+  $('#org-domain').textContent = `@${preset.domain}`;
+  $('#org-local').value = '';
+  $('#org-pass').value = '';
+  $('#org-name').value = '';
+  $('#org-error').textContent = '';
+  $('#org-error-detail').hidden = true;
+  $('#org-dialog').showModal();
+  $('#org-local').focus();
+}
+
+// 入力された「頭の部分」を整える(全角→半角、空白除去、小文字)。アドレス全体を入れてしまった場合も受け付ける
+function orgLocalPart(input, domain) {
+  let v = String(input || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+  if (v.includes('@')) {
+    const [local, dom] = v.split('@');
+    if (dom && dom !== domain) throw new Error(`ここでは @${domain} のアドレスだけ設定できます(@ より前だけを入れてください)`);
+    v = local;
+  }
+  if (!v) throw new Error('メールアドレスの頭の部分(@ より前)を入れてください');
+  if (!/^[a-z0-9._+-]+$/.test(v)) throw new Error('メールアドレスの頭の部分は、半角の英数字と . _ - で入れてください');
+  return v;
+}
+
+$('#org-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const errEl = $('#org-error');
+  const btn = $('#org-submit');
+  $('#org-error-detail').hidden = true;
+  let local;
+  try {
+    local = orgLocalPart($('#org-local').value, orgPreset.domain);
+  } catch (err) {
+    errEl.textContent = err.message;
+    return;
+  }
+  const email = `${local}@${orgPreset.domain}`;
+  $('#org-local').value = local;
+  errEl.textContent = '接続を確かめています…';
+  btn.disabled = true;
+  try {
+    const r = await api('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('#org-name').value.trim() || email,
+        email,
+        user: email,
+        pass: normalizePassword($('#org-pass').value),
+        type: orgPreset.type || 'pop3',
+        imap: orgPreset.imap,
+        smtp: orgPreset.smtp,
+      }),
+    });
+    $('#org-dialog').close();
+    toast(`${email} を設定しました。メールを受信します`, { ms: 5000 });
+    await reloadConfig();
+    renderFolderPane();
+    selectAccount(r.account.id);
+  } catch (err) {
+    const raw = String(err.message || err);
+    errEl.textContent = /認証|拒否|auth|password|login/i.test(raw)
+      ? 'メールアドレスの頭の部分か、パスワードが違うようです。もう一度確かめて入れ直してください(大文字と小文字、全角と半角の違いに注意)'
+      : 'メールサーバーに接続できませんでした。インターネットにつながっているか確かめて、もう一度お試しください';
+    $('#org-error-raw').textContent = raw;
+    $('#org-error-detail').hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 // 初回セットアップ(ようこそ)
 $('#welcome-easy').onclick = () => {
@@ -4370,6 +4481,28 @@ function renderAccountList(editId) {
   add.textContent = '＋ 新しいアカウントを追加';
   add.onclick = () => openSettings(null);
   list.appendChild(add);
+  // 組織(病院)のメール: 頭の部分とパスワードだけで追加(まだ設定していないときだけ出す)
+  for (const o of state.orgPresets || []) {
+    if (state.accounts.some((a) => (a.email || '').toLowerCase().endsWith(`@${o.domain}`))) continue;
+    const orgAdd = document.createElement('span');
+    orgAdd.className = 'new-acc acc-org-add';
+    orgAdd.textContent = `🏥 ${o.label}をかんたん追加`;
+    orgAdd.onclick = () => {
+      $('#settings-dialog').close();
+      openOrgSetup(o);
+    };
+    list.appendChild(orgAdd);
+  }
+  // 職員向けの説明書(設定を済ませたあとでも、ここからいつでも開ける)
+  if ((state.orgPresets || []).length) {
+    const manual = document.createElement('a');
+    manual.className = 'new-acc acc-manual';
+    manual.href = '/staff-manual.pdf';
+    manual.target = '_blank';
+    manual.rel = 'noopener';
+    manual.textContent = '📖 説明書(PDF)';
+    list.appendChild(manual);
+  }
 }
 
 // アカウントの表示順を1つ上/下へ動かす(左のフォルダ一覧にも反映され、他のPCへも同期)
@@ -5655,6 +5788,7 @@ async function init() {
   state.accounts = config.accounts;
   if (config.version) $('#app-version').textContent = `v${config.version}`;
   state.loadedVersion = config.version || '';
+  state.orgPresets = config.orgPresets || [];
   // 右下の版数をクリック → その場で更新確認(設定画面を開かなくても更新できる入口)
   $('#app-version').onclick = (e) => updateNow(e.currentTarget);
 
@@ -5690,6 +5824,7 @@ async function init() {
   if (!config.configured) {
     renderFolderPane();
     // 初回: かんたん設定 or インポートを選んでもらう
+    renderOrgButtons();
     $('#welcome-dialog').showModal();
     return;
   }

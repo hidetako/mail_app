@@ -263,7 +263,7 @@ function startSmtp(received) {
       }
       if (
         (auth.username === USER && auth.password === PASS) ||
-        (auth.username === POP_USER && auth.password === POP_PASS)
+        (auth.username === POP_USER && (auth.password === POP_PASS || auth.password === pop3Auth.pass))
       ) {
         return cb(null, { user: auth.username });
       }
@@ -6560,6 +6560,64 @@ async function imapCheck(fn) {
     assert((await page.textContent('#th-size')).includes('▲'), 'もう一度押すと小さい順');
     await page.click('#th-date'); // 日付順に戻す
     await page.waitForFunction(() => (document.querySelector('#th-date')?.textContent || '').match(/[▲▼]/), null, { timeout: 10000 });
+
+    console.log('== 97. 病院のメールのかんたん設定: アドレスの頭の部分とパスワードだけで使える ==');
+    const cfg97 = await httpJson(APP_PORT, '/api/config');
+    const def97 = (cfg97.orgPresets || [])[0];
+    assert(def97?.domain === 'ando-hp.com' && def97.type === 'pop3' && def97.imap.host === 'pop4.gmoserver.jp' && def97.imap.port === 110 && def97.smtp.host === 'smtp4.gmoserver.jp' && def97.smtp.port === 587,
+      `標準の設定は病院のドメインと お名前.com(GMO)のサーバー(POP3 110 / SMTP 587) (実際: ${def97?.domain} ${def97?.imap?.host}:${def97?.imap?.port})`);
+    // 何も設定していない新しい PC。テストではドメイン example.com をモックのサーバーに向ける
+    const dir97 = path.join(tmp, 'pcStaff');
+    fs.mkdirSync(path.join(dir97, 'home'), { recursive: true });
+    const appStaff = await startApp({
+      PORT: '3981', DATA_DIR: dir97, HOME: path.join(dir97, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1',
+      ORG_PRESETS_JSON: JSON.stringify([{ id: 't', domain: 'example.com', label: '病院のメール', type: 'pop3', imap: { host: '127.0.0.1', port: POP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }]),
+    });
+    const page97 = await browser.newPage();
+    page97.on('pageerror', (e) => errors.push(e.message));
+    await page97.goto('http://localhost:3981/');
+    await page97.waitForSelector('#welcome-dialog[open] .org-setup-btn', { timeout: 15000 });
+    const btn97 = await page97.textContent('#welcome-dialog .org-setup-btn');
+    assert(/病院のメール/.test(btn97) && btn97.includes('@example.com'), `最初の画面に病院のメール用のボタンが出る (実際: ${btn97})`);
+    await page97.click('#welcome-dialog .org-setup-btn');
+    await page97.waitForSelector('#org-dialog[open]');
+    assert((await page97.textContent('#org-domain')) === '@example.com' && !(await page97.$('#org-dialog #cfg-imap-host')), '入力するのは頭の部分・パスワード(とお名前)だけで、サーバーの欄は無い');
+    // 間違ったパスワード: やさしい言葉で案内する
+    await page97.fill('#org-local', 'popuser');
+    await page97.fill('#org-pass', 'wrong-password');
+    await page97.click('#org-submit');
+    await page97.waitForFunction(() => /違うようです/.test(document.querySelector('#org-error')?.textContent || ''), null, { timeout: 30000 });
+    assert(!(await page97.$eval('#org-error-detail', (el) => el.hidden)) && (await page97.$('#org-dialog[open]')), 'パスワード違いは分かりやすい言葉で知らせ、入れ直せる(くわしい内容も見られる)');
+    // 別のドメインのアドレスを入れたら止める
+    await page97.fill('#org-local', 'someone@gmail.com');
+    await page97.click('#org-submit');
+    await page97.waitForFunction(() => /だけ設定できます/.test(document.querySelector('#org-error')?.textContent || ''), null, { timeout: 5000 });
+    assert(true, 'ほかのドメインのアドレスは受け付けない');
+    await new Promise((r) => setTimeout(r, 3500)); // 認証失敗後の休止(テストでは3秒)が明けるのを待つ
+    // 全角・大文字・空白まじり、アドレス全体を入れてしまっても通る
+    await page97.fill('#org-local', ' ＰＯＰuser@example.com ');
+    await page97.fill('#org-pass', pop3Auth.pass || POP_PASS);
+    await page97.fill('#org-name', '山田 太郎');
+    await page97.click('#org-submit');
+    await page97.waitForFunction(() => !document.querySelector('#org-dialog[open]'), null, { timeout: 30000 });
+    await page97.waitForSelector('#list-items tr[data-uid]', { timeout: 30000 });
+    const acc97 = (await httpJson(3981, '/api/config')).accounts[0];
+    assert(acc97.email === POP_USER && acc97.name === '山田 太郎' && acc97.type === 'pop3' && acc97.hasPass && acc97.imap.port === POP3_PORT && acc97.smtp.port === SMTP_PORT,
+      `頭の部分とパスワードだけでアカウントができ、サーバー設定は自動で入る (実際: ${acc97.email} ${acc97.type})`);
+    const rows97 = await page97.$$eval('#list-items tr[data-uid]', (els) => els.length);
+    assert(rows97 > 0, `設定するとそのままメールが受信されて一覧に出る (${rows97} 通)`);
+    const sent97 = smtpReceived.length;
+    const send97 = await httpJson(3981, '/api/send', { method: 'POST', body: JSON.stringify({ account: acc97.id, to: 'dest97@example.org', subject: '職員からの送信', text: '送信テスト', sendId: 'send-97' }) });
+    assert(send97.ok && smtpReceived.length === sent97 + 1 && /山田/.test(require('libmime').decodeWords(smtpReceived[smtpReceived.length - 1].raw.match(/^From: .*$/m)[0])), '自動で入った設定で送信でき、差出人にお名前が付く');
+    const manual97 = await fetch('http://localhost:3981/staff-manual.pdf');
+    const manualHead = Buffer.from(await manual97.arrayBuffer()).subarray(0, 5).toString();
+    assert(manual97.status === 200 && manualHead === '%PDF-', '説明書(PDF)をアプリから開ける');
+    await page97.click('#settings-btn');
+    await page97.waitForSelector('#settings-dialog[open] #account-list a.acc-manual');
+    const list97 = await page97.$eval('#account-list', (el) => ({ manual: el.querySelector('a.acc-manual').getAttribute('href'), orgAdd: !!el.querySelector('.acc-org-add') }));
+    assert(list97.manual === '/staff-manual.pdf' && !list97.orgAdd, '設定後も設定画面から説明書を開ける(設定済みなら「かんたん追加」は出さない)');
+    await page97.close();
+    appStaff.kill();
 
     console.log('== 95. アプリの更新用トークン(全PC共通)と、更新できない理由の案内 ==');
     const badTok = await fetch('http://localhost:3985/api/update-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'github_pat_bad' }) });
