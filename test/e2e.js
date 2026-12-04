@@ -6450,6 +6450,16 @@ async function imapCheck(fn) {
     // PC2 は依頼(Google ログインの証明付き)を置き、PC1 は次の同期で証明を Google に照合して自動で渡す。人の操作は不要
     const hM = await httpJson(3984, '/api/health');
     assert(hM.join?.waiting?.code && hM.join.waiting.missing.includes(U3B) && hM.join.waiting.missing.includes(POP_USER), `PC2 は届いていないパスワードの受け渡しを依頼して待つ (足りない: ${(hM.join?.waiting?.missing || []).join(', ')})`);
+    const diagM = hM.join.waiting.diag;
+    assert(diagM && diagM.givers.length === 1 && diagM.canProve === true && diagM.proofSent === true && !diagM.oldPeer, `待っている間、どの PC に頼んだか・どこまで進んだかが分かる (実際: ${JSON.stringify(diagM)})`);
+    const why94 = await page.evaluate((w) => ({
+      sent: joinWaitingReason(w),
+      old: joinWaitingReason({ diag: { oldPeer: { host: 'PC-OLD', version: '1.14.54' }, givers: [], canProve: true } }),
+      none: joinWaitingReason({ diag: { givers: [], canProve: true } }),
+      noProof: joinWaitingReason({ diag: { givers: ['PC-A'], canProve: false } }),
+    }), hM.join.waiting);
+    assert(/受け渡しを頼みました/.test(why94.sent) && /PC-OLD/.test(why94.old) && /v1\.14\.54/.test(why94.old) && /更新してください/.test(why94.old) && /まだ見つかりません/.test(why94.none) && /「PC-A」/.test(why94.noProof) && /許可/.test(why94.noProof),
+      `届かない理由と次にすることを画面に出す(古い版の PC がいる/持っている PC が見つからない/頼んだ) (実際: ${why94.sent})`);
     const docReq = await readDoc94();
     const myReq94 = Object.values(docReq.joinRequests || {})[0];
     assert(myReq94 && Object.keys(myReq94.proofs || {}).length === 1 && !JSON.stringify(myReq94).includes(OAUTH3_TOKEN), '依頼にはログインの証明が付き、証明は PC1 あてに暗号化されている(同期データからは読めない)');

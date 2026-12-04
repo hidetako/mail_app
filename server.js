@@ -613,7 +613,17 @@ app.get('/api/health', (req, res) => {
     networkDown,
     // パスワードの受け渡し: このPCが待っているもの / ほかの PC から頼まれているもの
     join: {
-      waiting: mine ? { code: mine.code, missing: mine.missing, at: mine.at } : null,
+      waiting: mine
+        ? {
+            code: mine.code,
+            missing: mine.missing,
+            at: mine.at,
+            // 届かない理由(分かっている範囲で)
+            diag: joinDiag && joinDiag.id === mine.id
+              ? { oldPeer: joinDiag.oldPeer, givers: joinDiag.givers, canProve: joinDiag.canProve, proofSent: joinDiag.proofSent, proofsAt: joinDiag.proofsAt, delivered: joinDiag.delivered, at: joinDiag.at }
+              : null,
+          }
+        : null,
       requests: [...joinSeen.values()].map((r) => ({ id: r.id, host: r.host, code: r.code, missing: r.missing, canGive: r.canGive, at: r.at })),
     },
     accounts: config.accounts
@@ -2117,6 +2127,10 @@ function openJoinGrant(grant, privB64) {
 
 const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(自動で確かめられなかった分。画面に出す)
 const joinProofFailed = new Set(); // 証明を確かめられなかった依頼
+// このPCが頼んだ受け渡しが、いまどこまで進んでいるか(届かない理由を画面に出すため)
+let joinDiag = null;
+// 自動の受け渡しに対応した最初の版。これより前の版は依頼を読めず、保存のたびに依頼を消してしまう
+const JOIN_MIN_VERSION = '1.14.56';
 
 // パスワードと一緒に届ける「アプリの更新用トークン」(GitHub の読み取り専用)。束の中ではこの名前で扱う
 const UPDATE_TOKEN_KEY = '__update__';
@@ -2638,6 +2652,30 @@ async function pullFromClient(client, viaAccount) {
           console.log(`設定同期: 受け渡しの依頼に付ける証明を作れませんでした(${e.message})`);
         }
       }
+      // 届かない理由を画面に出せるよう、進み具合を控える。
+      // 同期データを最後に保存したのが古い版の PC なら、その PC が受け渡しを止めている
+      const savedV = String(doc.savedVersion || '');
+      const oldPeer =
+        doc.savedBy && doc.savedBy !== os.hostname() && /^\d+\.\d+\.\d+/.test(savedV) &&
+        require('./lib/installer-update').compareVersions(savedV, JOIN_MIN_VERSION) < 0
+          ? { host: doc.savedBy, version: savedV, savedAt: doc.savedAt || 0, seenAt: Date.now() }
+          : null;
+      const prevDiag = joinDiag && joinDiag.id === req.id ? joinDiag : null;
+      const sameRound = prevDiag && prevDiag.round === syncStatus.pullStartedAt;
+      const diag = {
+        id: req.id,
+        round: syncStatus.pullStartedAt,
+        at: Date.now(),
+        // 古い版の PC を見かけたら 30 分は覚えておく(新しい版の PC が保存し直すと見えなくなるため)
+        oldPeer: oldPeer || (prevDiag?.oldPeer && Date.now() - prevDiag.oldPeer.seenAt < 30 * 60 * 1000 ? prevDiag.oldPeer : null),
+        givers: givers.map(([, d]) => d.host || '別のPC'),
+        canProve: Boolean(proofAcc),
+        proofSent: givers.length > 0 && givers.every(([id]) => req.proofs?.[id]),
+        proofsAt: req.proofsAt || 0,
+        delivered: Boolean(doc.joinRequests?.[req.id]), // 依頼が同期データに載っているか
+      };
+      // 経由アカウントが複数あるとき、渡せる PC が見えている方の結果を残す
+      joinDiag = sameRound && prevDiag.givers.length && !diag.givers.length ? { ...prevDiag, oldPeer: diag.oldPeer } : diag;
     }
     // ほかの PC からの依頼: 証明を確かめられたら自動で渡す
     for (const [id, r] of Object.entries(doc.joinRequests || {})) {
