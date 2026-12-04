@@ -14,7 +14,7 @@ const path = require('path');
 const readline = require('readline');
 const { execFileSync, spawnSync } = require('child_process');
 const { openBrowser } = require('../lib/open-browser');
-const { updateRunningApp, windowAlreadyOpen } = require('../lib/request-update');
+const { updateRunningApp, windowAlreadyOpen, hasOpenWindow } = require('../lib/request-update');
 const inst = require('../lib/installer-update');
 
 const root = path.join(__dirname, '..');
@@ -176,28 +176,6 @@ function writeUpdateStatus(patch) {
 const INSTALLER_RETRY_MS = Number(process.env.MAILAPP_INSTALLER_RETRY_MS) || 6 * 60 * 60 * 1000;
 let installerBusy = false;
 
-// 開いている画面(メインの窓)の数。分からなければ 0
-function openWindows() {
-  return new Promise((resolve) => {
-    const req = require('http').get({ host: '127.0.0.1', port, path: '/api/presence', timeout: 3000 }, (res) => {
-      let body = '';
-      res.on('data', (d) => (body += d));
-      res.on('end', () => {
-        try {
-          resolve(Number(JSON.parse(body).windows) || 0);
-        } catch {
-          resolve(0);
-        }
-      });
-    });
-    req.on('error', () => resolve(0));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(0);
-    });
-  });
-}
-
 // 戻り値の result: 'installing'(入れ直しを始めた。まもなくこの処理ごと止められ、新しい版で起動し直される)
 //                  'uptodate' / 'failed'(error に理由) / 'waiting'(同じ版を試したばかり) /
 //                  'unsupported'(インストーラーで入れた PC ではない) / 'none'(更新しない設定・処理中)
@@ -218,7 +196,7 @@ async function installerUpdate({ manual }) {
     const exe = await inst.download(c.channel, c.manifest, { log: console.log });
     // 画面が開いていれば、入れ直しのあとは画面を開かずに起動する(開いている画面がつなぎ直す)。
     // アイコンの押し直しで来た依頼で画面が無ければ、入れ直しのあとに画面を開く
-    const windows = await openWindows();
+    const windows = await hasOpenWindow(port);
     const relaunchArgs = [manual && !windows ? '' : 'quiet', lan ? 'lan' : ''].filter(Boolean).join(' ');
     record('installing');
     inst.launch(exe, root, { relaunchArgs });
@@ -342,11 +320,14 @@ function ask(question) {
   if (await isRunning()) {
     // 裏で動いている監視役に「いま更新して」と頼み、新しい版で立ち上がってから画面を開く
     // (そうしないと「立ち上げ直したのに版が変わらない」ように見える)
+    // 画面が開いているかは、更新を頼む前に確かめる(更新で本体が立ち上げ直されると、しばらく分からなくなる)
+    const hadWindow = await hasOpenWindow(port);
     const r = await updateRunningApp({ port, log: console.log });
     if (r === 'updated') console.log('新しい版に更新しました。');
     else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
     else if (r === 'unsupported') console.log('監視役が古いため更新できません。MailApp-Stop.bat で止めてから起動し直してください。');
-    if (await windowAlreadyOpen(port)) {
+    if (hadWindow) {
+      await windowAlreadyOpen(port); // 開いている画面に、前面へ出るよう頼む
       console.log('すでに画面が開いています(その画面を使ってください。新しい窓は開きません)');
       setTimeout(() => process.exit(0), 200);
       return;
