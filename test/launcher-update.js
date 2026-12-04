@@ -205,6 +205,26 @@ async function version() {
     const owClosed = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
     assert(/すでに起動しています/.test(owClosed) && !/すでに画面が開いています/.test(owClosed), '画面を閉じた後は従来どおり画面を開く');
 
+    // Windows では窓の有無を Windows 自身に聞く(ここでは答えを与えて確かめる)。最小化などで画面からの合図が
+    // 途切れていても、窓があれば二つ目を開かない。逆に窓が無ければ、合図が残っていても開く
+    const owOs1 = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: { ...baseEnv, MAILAPP_FAKE_OS_WINDOWS: '1' }, encoding: 'utf8', timeout: 60 * 1000 });
+    assert(/すでに画面が開いています/.test(owOs1) && !/すでに起動しています/.test(owOs1), '画面からの合図が無くても、窓が開いていると分かれば二つ目を開かない');
+    // (本体の立ち上げ直しのあとは、前の本体とのつなぎっぱなしの接続が切れていることがあるので、失敗したらつなぎ直す)
+    const post = async (p, body) => {
+      for (let i = 0; i < 6; i++) {
+        try {
+          return await fetch(`http://127.0.0.1:${PORT}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+        } catch {
+          await sleep(400);
+        }
+      }
+      return null;
+    };
+    await post('/api/presence', { id: 'win-stale', since: 0 });
+    const owOs0 = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: { ...baseEnv, MAILAPP_FAKE_OS_WINDOWS: '0' }, encoding: 'utf8', timeout: 60 * 1000 });
+    assert(/すでに起動しています/.test(owOs0) && !/すでに画面が開いています/.test(owOs0), '窓が無いと分かれば、合図が残っていても(ほかの端末の画面など)開く');
+    await post('/api/presence/win-stale/close');
+
     // 監視役がいない(pid ファイルが無い)ときは待たずに画面を開く
     const pidBackup = fs.readFileSync(path.join(app, 'mailapp-supervisor.pid'), 'utf8');
     fs.rmSync(path.join(app, 'mailapp-supervisor.pid'));
