@@ -396,6 +396,9 @@ body[data-layout="threecol"] #resizer-split {
 .col-mark { width: 26px; text-align: center; }
 .col-corr { width: 26%; }
 .col-date { width: 90px; }
+.col-size { width: 64px; text-align: right; }
+#message-table td.size { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#message-table td.size.big { color: var(--accent-text, #1a5fb4); font-weight: 600; }
 
 /* 一覧の列幅をドラッグで調整するつまみ(ダブルクリックでリセット) */
 .col-grip {

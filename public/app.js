@@ -1527,6 +1527,15 @@ function correspondentOf(msg) {
   return friendlyAddrText(msg.from);
 }
 
+// メールの大きさ(本文と添付を合わせた情報量)を短く表示
+function formatSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (!n) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
 function buildMessageRow(msg) {
   const tr = document.createElement('tr');
   tr.className = msg.seen ? '' : 'unread';
@@ -1559,7 +1568,8 @@ function buildMessageRow(msg) {
       msg.hasAttachment ? '<span class="att-clip" title="添付ファイルあり">📎</span>' : ''
     }${escapeHtml(msg.subject)}</td>
     <td class="dim" title="${escapeHtml(corr)}">${escapeHtml(displayName(corr))}</td>
-    <td class="dim">${formatDate(msg.date)}</td>`;
+    <td class="dim">${formatDate(msg.date)}</td>
+    <td class="dim size${(msg.size || 0) >= 1024 * 1024 ? ' big' : ''}" title="${msg.size ? `${Number(msg.size).toLocaleString('ja-JP')} バイト` : ''}">${formatSize(msg.size)}</td>`;
   const selBox = tr.querySelector('input[type="checkbox"]');
   selBox.onclick = (e) => e.stopPropagation();
   selBox.onchange = () => {
@@ -1841,6 +1851,8 @@ function listQueryParams() {
   if (state.unreadOnly) p += '&unseen=1';
   if (state.listFilter.flagged) p += '&flagged=1';
   if (state.listFilter.needsReply) p += '&needsReply=1';
+  const sort = state.ui.sort || {};
+  if (sort.key === 'size') p += `&sort=size&dir=${sort.dir === 'asc' ? 'asc' : 'desc'}`;
   return p;
 }
 
@@ -1858,7 +1870,9 @@ function sortForList(msgs) {
       ? String(m.subject || '')
       : key === 'from'
         ? String(correspondentOf(m) || '').replace(/^→\s*/, '')
-        : new Date(m.date).getTime() || 0;
+        : key === 'size'
+          ? Number(m.size) || 0
+          : new Date(m.date).getTime() || 0;
   return [...msgs].sort((a, b) => {
     const va = val(a);
     const vb = val(b);
@@ -1885,7 +1899,7 @@ function renderList() {
     )
   );
   if (!msgs.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="dim">メッセージはありません</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="dim">メッセージはありません</td></tr>';
     return;
   }
   if (!state.ui.threading) {
@@ -2001,7 +2015,7 @@ async function loadMessages(append = false) {
     updateMailBulkbar();
     // 前回の内容をすぐ表示(無ければ従来どおり「読み込み中…」)
     if (!showCachedList()) {
-      tbody.innerHTML = '<tr><td colspan="7">読み込み中…</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8">読み込み中…</td></tr>';
     }
     setStatus('メッセージを受信中…');
   }
@@ -2064,7 +2078,7 @@ async function loadMessages(append = false) {
         $('#page-info').textContent =
           `⚠️ 更新できませんでした(前回の内容を表示中): ${String(err.message || '').split('\n')[0].slice(0, 120)}`;
       } else {
-        tbody.innerHTML = `<tr><td colspan="7">⚠️ ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8">⚠️ ${escapeHtml(err.message)}</td></tr>`;
       }
     }
     setStatus(`⚠️ ${err.message}`);
@@ -2214,6 +2228,7 @@ function updateListHeaders() {
     ['th-subject', 'subject'],
     ['th-corr', 'from'],
     ['th-date', 'date'],
+    ['th-size', 'size'],
   ]) {
     const th = $('#' + id);
     if (!th) continue;
@@ -2231,16 +2246,23 @@ function setListSort(k) {
   state.ui.sort =
     cur.key === k
       ? { key: k, dir: cur.dir === 'asc' ? 'desc' : 'asc' } // 同じ列: 昇順⇔降順
-      : { key: k, dir: k === 'date' ? 'desc' : 'asc' }; // 日付は新しい順、他は昇順から
+      : { key: k, dir: k === 'date' || k === 'size' ? 'desc' : 'asc' }; // 日付は新しい順、サイズは大きい順、他は昇順から
   saveUi();
   updateListHeaders();
-  renderList();
+  // サイズ順はフォルダ全体から並べ直す(読み込み済みの分だけでなく)ので、本体から取り直す
+  if (k === 'size' || cur.key === 'size') {
+    state.page = 1;
+    loadMessages();
+  } else {
+    renderList();
+  }
 }
 
 for (const [id, k] of [
   ['th-subject', 'subject'],
   ['th-corr', 'from'],
   ['th-date', 'date'],
+  ['th-size', 'size'],
 ]) {
   const th = $('#' + id);
   if (!th) continue;

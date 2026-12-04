@@ -3955,6 +3955,30 @@ function hasAttachmentNode(node) {
 
 const LIST_FETCH_FIELDS = { uid: true, envelope: true, flags: true, bodyStructure: true };
 
+// 一覧の並べ替えのうち、本体側で行うもの(フォルダ全体から並べるため)。いまはサイズ(情報量)だけ
+function parseListSort(query) {
+  if (query?.sort !== 'size') return null;
+  return { key: 'size', dir: query.dir === 'asc' ? 'asc' : 'desc' };
+}
+const bySize = (sort) => (a, b) => (sort.dir === 'asc' ? 1 : -1) * ((a.size || 0) - (b.size || 0)) || new Date(b.date) - new Date(a.date);
+
+// IMAP: フォルダ全体のサイズを(UID とサイズだけ)取って並べ、上から limit 件の UID を返す
+async function uidsBySize(client, sort, offset, limit) {
+  const all = [];
+  for await (const m of client.fetch('1:*', { uid: true, size: true })) all.push({ uid: m.uid, size: m.size || 0 });
+  all.sort((a, b) => (sort.dir === 'asc' ? 1 : -1) * (a.size - b.size) || b.uid - a.uid);
+  return all.slice(offset, offset + limit).map((x) => x.uid);
+}
+
+// POP3: 取り込んだメールファイルの大きさ
+function pop3SizeOf(accountId, id) {
+  try {
+    return fs.statSync(path.join(pop3Paths(accountId).dir, `${id}.eml`)).size;
+  } catch {
+    return 0;
+  }
+}
+
 // ---- 一覧の見出しキャッシュ ----
 // 件名・差出人・日付・添付の有無は、同じメール(UID)なら変わらない。
 // 一度取得したらこのPCに保存しておき、2回目以降は「フラグ(既読・★)だけ」を
@@ -4002,8 +4026,8 @@ function saveListCache(accountId, mailbox, cache) {
 async function fetchListMessages(client, accountId, mailbox, range, byUid = false) {
   const cache = loadListCache(accountId, mailbox, client.mailbox?.uidValidity);
   const rows = [];
-  for await (const msg of client.fetch(range, { uid: true, flags: true }, byUid ? { uid: true } : undefined)) {
-    rows.push({ uid: msg.uid, flags: msg.flags });
+  for await (const msg of client.fetch(range, { uid: true, flags: true, size: true }, byUid ? { uid: true } : undefined)) {
+    rows.push({ uid: msg.uid, flags: msg.flags, size: msg.size || 0 });
   }
   const missing = rows.filter((r) => !cache.msgs[r.uid]).map((r) => r.uid);
   if (missing.length) {
@@ -4023,6 +4047,7 @@ async function fetchListMessages(client, accountId, mailbox, range, byUid = fals
     .map((r) => ({
       uid: r.uid,
       ...cache.msgs[r.uid],
+      size: r.size,
       seen: r.flags.has('\\Seen'),
       flagged: r.flags.has('\\Flagged'),
       needsReply: r.flags.has('NeedsReply') || r.flags.has('$NeedsReply'),
@@ -4172,6 +4197,7 @@ app.get('/api/messages', async (req, res, next) => {
   const pageSize = 50;
   const q = String(req.query.q || '').trim();
   const listFilter = parseListFilter(req.query);
+  const listSort = parseListSort(req.query);
   try {
     const account = getAccount(req.query.account);
     if (isPop3(account)) {
@@ -4189,7 +4215,10 @@ app.get('/api/messages', async (req, res, next) => {
       } else {
         index = loadPop3Index(account.id); // 送信済み・ゴミ箱はローカルのみ
       }
-      const entries = await filterPop3Entries(account, index, q, listFilter, mailbox);
+      let entries = await filterPop3Entries(account, index, q, listFilter, mailbox);
+      if (listSort) {
+        entries = entries.map((m) => ({ ...m, size: pop3SizeOf(account.id, m.uid) })).sort(bySize(listSort));
+      }
       const total = entries.length;
       const messages = entries.slice((page - 1) * pageSize, page * pageSize).map((m) => ({
         uid: m.uid,
@@ -4197,6 +4226,7 @@ app.get('/api/messages', async (req, res, next) => {
         from: m.from,
         to: m.to,
         date: m.date,
+        size: m.size ?? pop3SizeOf(account.id, m.uid),
         seen: m.seen,
         flagged: Boolean(m.flagged),
         needsReply: Boolean(m.needsReply),
@@ -4218,7 +4248,7 @@ app.get('/api/messages', async (req, res, next) => {
           const messages = uids.length
             ? await fetchListMessages(client, account.id, mailbox, uids.join(','), true)
             : [];
-          messages.sort((a, b) => new Date(b.date) - new Date(a.date));
+          messages.sort(listSort ? bySize(listSort) : (a, b) => new Date(b.date) - new Date(a.date));
           return {
             total: messages.length,
             page,
@@ -4228,6 +4258,13 @@ app.get('/api/messages', async (req, res, next) => {
         }
         const total = client.mailbox.exists;
         if (total === 0) return { total: 0, page, pageSize, messages: [] };
+        if (listSort) {
+          // サイズ順: フォルダ全体から大きい(小さい)順にページ分を取る
+          const uids = await uidsBySize(client, listSort, (page - 1) * pageSize, pageSize);
+          const messages = uids.length ? await fetchListMessages(client, account.id, mailbox, uids.join(','), true) : [];
+          messages.sort(bySize(listSort));
+          return { total, page, pageSize, messages };
+        }
         // シーケンス番号は 1 が最古なので、末尾からページ分を切り出す
         const end = total - (page - 1) * pageSize;
         const start = Math.max(1, end - pageSize + 1);
@@ -4843,7 +4880,7 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
 // (スクロールで続きを読むとき、limit を増やして呼び直す)
 const IMAP_LIST_WAIT_MS = Number(process.env.IMAP_LIST_WAIT_MS) || 45 * 1000;
 
-async function listInboxMessages(account, limit = 50, q = '', listFilter = null) {
+async function listInboxMessages(account, limit = 50, q = '', listFilter = null, listSort = null) {
   if (isPop3(account)) {
     let index;
     let refreshing = false;
@@ -4852,7 +4889,8 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
     } catch {
       index = loadPop3Index(account.id);
     }
-    const entries = await filterPop3Entries(account, index, q, listFilter);
+    let entries = await filterPop3Entries(account, index, q, listFilter);
+    if (listSort) entries = entries.map((m) => ({ ...m, size: pop3SizeOf(account.id, m.uid) })).sort(bySize(listSort));
     return {
       refreshing,
       total: entries.length,
@@ -4862,6 +4900,7 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
         from: m.from,
         to: m.to,
         date: m.date,
+        size: m.size ?? pop3SizeOf(account.id, m.uid),
         seen: Boolean(m.seen),
         flagged: Boolean(m.flagged),
         needsReply: Boolean(m.needsReply),
@@ -4872,7 +4911,7 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
   // 1つのアカウントが固まっても統合受信トレイ全体を止めない(時間切れは失敗扱いにして他を返す)
   let timer;
   return Promise.race([
-    listInboxMessagesImap(account, limit, q, listFilter),
+    listInboxMessagesImap(account, limit, q, listFilter, listSort),
     new Promise((_, reject) => {
       timer = setTimeout(
         () => reject(new Error(`${IMAP_LIST_WAIT_MS / 1000}秒以内に応答がありません`)),
@@ -4882,7 +4921,7 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null)
   ]).finally(() => clearTimeout(timer));
 }
 
-async function listInboxMessagesImap(account, limit, q, listFilter) {
+async function listInboxMessagesImap(account, limit, q, listFilter, listSort = null) {
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {
@@ -4896,6 +4935,11 @@ async function listInboxMessagesImap(account, limit, q, listFilter) {
       }
       const total = client.mailbox.exists;
       if (!total) return { total: 0, messages: [] };
+      if (listSort) {
+        const uids = await uidsBySize(client, listSort, 0, limit);
+        const messages = uids.length ? await fetchListMessages(client, account.id, 'INBOX', uids.join(','), true) : [];
+        return { total, messages };
+      }
       const start = Math.max(1, total - limit + 1);
       const messages = await fetchListMessages(client, account.id, 'INBOX', `${start}:${total}`);
       return { total, messages };
@@ -4910,6 +4954,7 @@ app.get('/api/unified', async (req, res, next) => {
   const pageSize = 50;
   const q = String(req.query.q || '').trim();
   const listFilter = parseListFilter(req.query);
+  const listSort = parseListSort(req.query);
   try {
     const config = loadConfig();
     const targets = config.accounts.filter((a) => a.pass);
@@ -4918,7 +4963,7 @@ app.get('/api/unified', async (req, res, next) => {
     const results = await Promise.all(
       targets.map(async (a) => {
         try {
-          const r = await listInboxMessages(a, depth, q, listFilter);
+          const r = await listInboxMessages(a, depth, q, listFilter, listSort);
           return {
             total: r.total,
             messages: r.messages.map((m) => ({
@@ -4940,7 +4985,7 @@ app.get('/api/unified', async (req, res, next) => {
     );
     const all = results
       .flatMap((r) => r.messages)
-      .sort((a, b) => new Date(b.date) - new Date(a.date));
+      .sort(listSort ? bySize(listSort) : (a, b) => new Date(b.date) - new Date(a.date));
     const grandTotal = results.reduce((s, r) => s + r.total, 0);
     res.json({
       total: grandTotal,

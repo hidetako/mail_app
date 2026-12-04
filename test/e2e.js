@@ -6521,6 +6521,46 @@ async function imapCheck(fn) {
     appProcO.kill();
     await page94.close();
 
+    console.log('== 96. 情報量(メールの大きさ)で並べ替える ==');
+    // 古い日付の大きなメール(添付つき)を入れておく。日付順なら下の方、サイズ順なら先頭に来るはず
+    await imapCheck(async (client) => {
+      const big = Buffer.alloc(1600 * 1024, 7).toString('base64').replace(/(.{76})/g, '$1\r\n');
+      const b96 = 'b96';
+      await client.append('INBOX', [
+        'From: big@example.org', `To: ${USER}`, 'Subject: Big attachment 96', 'Date: Mon, 01 Jan 2024 09:00:00 +0900',
+        'MIME-Version: 1.0', `Content-Type: multipart/mixed; boundary="${b96}"`, '',
+        `--${b96}`, 'Content-Type: text/plain; charset=utf-8', '', 'see attached', '',
+        `--${b96}`, 'Content-Type: application/octet-stream; name="big.bin"', 'Content-Disposition: attachment; filename="big.bin"', 'Content-Transfer-Encoding: base64', '', big,
+        `--${b96}--`, '',
+      ].join('\r\n'), ['\\Seen']);
+    });
+    const accA96 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+    const bySizeApi = await httpJson(APP_PORT, `/api/messages?account=${accA96.id}&mailbox=INBOX&sort=size&dir=desc`);
+    const sizes96 = bySizeApi.messages.map((m) => m.size);
+    assert(bySizeApi.messages[0]?.subject === 'Big attachment 96' && sizes96.every((v, i) => i === 0 || sizes96[i - 1] >= v) && sizes96[0] > 2 * 1024 * 1024,
+      `サイズの大きい順: フォルダ全体から大きいものが先頭に来る (先頭: ${bySizeApi.messages[0]?.subject} ${sizes96[0]})`);
+    const ascApi = await httpJson(APP_PORT, `/api/messages?account=${accA96.id}&mailbox=INBOX&sort=size&dir=asc`);
+    const asc96 = ascApi.messages.map((m) => m.size);
+    assert(asc96.every((v, i) => i === 0 || asc96[i - 1] <= v) && asc96[0] > 0, '小さい順にも並べられる');
+    const popAcc96 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === POP_USER);
+    const pop96 = await httpJson(APP_PORT, `/api/messages?account=${popAcc96.id}&mailbox=INBOX&sort=size&dir=desc`);
+    const popSizes = pop96.messages.map((m) => m.size);
+    assert(popSizes.length > 0 && popSizes.every((v, i) => v > 0 && (i === 0 || popSizes[i - 1] >= v)), `POP3 のアカウントもサイズで並べられる (${popSizes.slice(0, 3).join(', ')})`);
+    const uni96 = await httpJson(APP_PORT, '/api/unified?sort=size&dir=desc');
+    assert(uni96.messages[0]?.subject === 'Big attachment 96', `すべての受信トレイでもサイズ順に並ぶ (先頭: ${uni96.messages[0]?.subject})`);
+    // 画面: 「サイズ」の見出しを押すと大きい順、もう一度で小さい順。サイズが表示される
+    await page.evaluate(() => selectAccount(state.accounts.find((a) => a.email === 'testuser@example.com').id));
+    await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+    await page.click('#th-size');
+    await page.waitForFunction(() => /Big attachment 96/.test(document.querySelector('#list-items tr[data-uid]')?.textContent || ''), null, { timeout: 10000 });
+    const firstRow96 = await page.textContent('#list-items tr[data-uid]');
+    assert(/Big attachment 96/.test(firstRow96) && /MB|KB/.test(firstRow96) && (await page.textContent('#th-size')).includes('▼'), `画面で「サイズ」を押すと大きい順になり、大きさが表示される (先頭行: ${firstRow96.replace(/\s+/g, ' ').slice(0, 60)})`);
+    await page.click('#th-size');
+    await page.waitForFunction(() => !/Big attachment 96/.test(document.querySelector('#list-items tr[data-uid]')?.textContent || ''), null, { timeout: 10000 });
+    assert((await page.textContent('#th-size')).includes('▲'), 'もう一度押すと小さい順');
+    await page.click('#th-date'); // 日付順に戻す
+    await page.waitForFunction(() => (document.querySelector('#th-date')?.textContent || '').match(/[▲▼]/), null, { timeout: 10000 });
+
     console.log('== 95. アプリの更新用トークン(全PC共通)と、更新できない理由の案内 ==');
     const badTok = await fetch('http://localhost:3985/api/update-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'github_pat_bad' }) });
     assert(badTok.status === 400 && /読めません/.test((await badTok.json()).error), '読めないトークンは保存しない(理由を出す)');
