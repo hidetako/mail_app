@@ -6414,7 +6414,7 @@ async function imapCheck(fn) {
     const mkPc = async (name, port) => {
       const dir = path.join(tmp, name);
       fs.mkdirSync(path.join(dir, 'home'), { recursive: true });
-      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', JOIN_REPUBLISH_MS: '1' });
     };
     const login94 = async (port, accountId) => {
       oauthMock.email = OAUTH3;
@@ -6561,6 +6561,43 @@ async function imapCheck(fn) {
     const u3bO2 = JSON.parse(fs.readFileSync(path.join(tmp, 'pcO', 'config.json'), 'utf8')).accounts.find((a) => a.email === U3B);
     assert(u3bO2.pass === 'u3b-pass', '受け取った正しいパスワードで、間違ったものが置き換わる');
     appProcO.kill();
+    // 自動の受け渡しを知らない古い版の PC(v1.14.54 など)が混ざっていても届く。
+    // 古い版は保存のたびに依頼・受け渡し・PC の一覧を同期データから消してしまうので、消されたら出し直す
+    const appProcW = await mkPc('pcW', 3980);
+    await httpJson(3980, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+    const w1 = await httpJson(3980, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+    await login94(3980, w1.account.id);
+    await httpJson(3980, '/api/sync/now', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3980, '/api/sync/now', { method: 'POST' }); // 依頼(証明付き)を置く
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3985, '/api/sync/now', { method: 'POST' }); // PC1 が証明を確かめて渡す
+    await new Promise((r) => setTimeout(r, 2500));
+    const docW = await readDoc94();
+    const reqW = Object.entries(docW.joinRequests || {}).find(([, r]) => (r.missing || []).includes(U3B));
+    assert(reqW && docW.joinGrants?.[reqW[0]], '(準備)新しい PC の依頼に PC1 が応え、受け渡しが同期データに載る');
+    // 古い版の PC の保存を再現: 知らない項目を落として書き戻す
+    const wipedW = { ...docW, savedBy: 'OLD-PC', savedVersion: '1.14.54', savedAt: Date.now() };
+    for (const k of ['joinRequests', 'joinGrants', 'devices', 'passwordVariants']) delete wipedW[k];
+    {
+      const c = new ImapFlow({ host: '127.0.0.1', port: IMAP3_PORT, secure: false, auth: { user: U3B, pass: 'u3b-pass' }, logger: false });
+      await c.connect();
+      const bodyW = Buffer.from(JSON.stringify(wipedW), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+      await c.append('SimpleSyncMail', [`From: ${U3B}`, `To: ${U3B}`, 'Subject: simple-sync-mail-settings-v1', `Date: ${new Date(Date.now() + 5000).toUTCString()}`, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64', '', bodyW].join('\r\n'), ['\\Seen']);
+      await c.logout().catch(() => {});
+    }
+    await httpJson(3985, '/api/sync/now', { method: 'POST' }); // PC1: 依頼が消えていても、古い版のせいなら渡す分を捨てない
+    const cfgL = JSON.parse(fs.readFileSync(path.join(tmp, 'pcL', 'config.json'), 'utf8'));
+    assert(cfgL.joinGrantsOut?.[reqW[0]], '古い版の PC に依頼を消されても、渡す側は渡す分を捨てない');
+    await httpJson(3980, '/api/sync/now', { method: 'POST' }); // 新しい PC: 依頼が消されたのに気づいて出し直す
+    const hW = await httpJson(3980, '/api/health');
+    assert(!(await hasPass94(3980, U3B)) && hW.join?.waiting?.diag?.oldPeer?.host === 'OLD-PC' && hW.join.waiting.diag.oldPeer.version === '1.14.54', `待っている PC の画面に、止めている古い PC の名前と版が出る (実際: ${JSON.stringify(hW.join?.waiting?.diag?.oldPeer)})`);
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3985, '/api/sync/now', { method: 'POST' }); // PC1: 受け渡しを置き直す
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3980, '/api/sync/now', { method: 'POST' });
+    assert((await hasPass94(3980, U3B)) && (await hasPass94(3980, POP_USER)), '古い版の PC に消されたあとも、出し直して人の操作なしで届く');
+    appProcW.kill();
     await page94.close();
 
     console.log('== 96. 情報量(メールの大きさ)で並べ替える ==');

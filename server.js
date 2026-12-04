@@ -2131,6 +2131,28 @@ const joinProofFailed = new Set(); // 証明を確かめられなかった依頼
 let joinDiag = null;
 // 自動の受け渡しに対応した最初の版。これより前の版は依頼を読めず、保存のたびに依頼を消してしまう
 const JOIN_MIN_VERSION = '1.14.56';
+// 古い版の PC が保存すると、依頼・受け渡し・PC の一覧が同期データから消える。消されたのに気づいたら出し直す
+// (出し直しは間隔を空ける。古い版の PC と交互に保存し合って通信を使い続けないように)
+let joinRepublishAt = 0;
+function republishJoinState(reason) {
+  if (Date.now() - joinRepublishAt < (Number(process.env.JOIN_REPUBLISH_MS) || 45 * 1000)) return;
+  joinRepublishAt = Date.now();
+  console.log(`設定同期: ${reason}ので、出し直します`);
+  scheduleSyncPush();
+}
+// 古い版で動いている PC の覚え書き(どの PC が受け渡しを止めているかを、待っている PC の画面に出すため)。
+// 見かけた PC が同期データに書いて全 PC で共有する(新しい版の PC が保存し直すと「最後に保存した PC」からは
+// 分からなくなるため)。その PC が新しい版になって登録し直すか、2 時間見かけなければ消える
+const OLD_PEER_KEEP_MS = 2 * 60 * 60 * 1000;
+function activeOldPeers(config, doc) {
+  return Object.entries(config.oldPeers || {})
+    .filter(([host, o]) => Date.now() - (o.at || 0) < OLD_PEER_KEEP_MS && !Object.values(doc?.devices || {}).some((d) => d?.host === host && (d.at || 0) > (o.at || 0)))
+    .map(([host, o]) => ({ host, version: o.version, savedAt: o.at }))
+    .sort((a, b) => b.savedAt - a.savedAt);
+}
+const savedByOldVersion = (doc) =>
+  /^\d+\.\d+\.\d+/.test(String(doc?.savedVersion || '')) &&
+  require('./lib/installer-update').compareVersions(String(doc.savedVersion), JOIN_MIN_VERSION) < 0;
 
 // パスワードと一緒に届ける「アプリの更新用トークン」(GitHub の読み取り専用)。束の中ではこの名前で扱う
 const UPDATE_TOKEN_KEY = '__update__';
@@ -2544,6 +2566,35 @@ async function pullFromClient(client, viaAccount) {
     // 経由アカウントのどれか1つでも正しい鍵を知っていれば、残りのアカウントの
     // パスワード(他の Google アカウント、GMO の POP3 など)は全部そこから届く
     let applied = false;
+    // 古い版の PC が保存した同期データを見かけたら覚えて、ほかの PC にも知らせる
+    {
+      const seen = { ...(config.oldPeers || {}) };
+      let dirty = false;
+      if (savedByOldVersion(doc) && doc.savedBy && doc.savedBy !== os.hostname()) {
+        const at = doc.savedAt || Date.now();
+        if (!seen[doc.savedBy] || at - (seen[doc.savedBy].at || 0) > 60 * 1000) {
+          seen[doc.savedBy] = { version: String(doc.savedVersion), at };
+          dirty = true;
+          scheduleSyncPush();
+        }
+      }
+      for (const [host, o] of Object.entries(doc.oldPeers || {})) {
+        if (host !== os.hostname() && o?.version && (!seen[host] || (seen[host].at || 0) < (o.at || 0))) {
+          seen[host] = { version: String(o.version), at: o.at || 0 };
+          dirty = true;
+        }
+      }
+      for (const [host, o] of Object.entries(seen)) {
+        if (Date.now() - (o.at || 0) > OLD_PEER_KEEP_MS) {
+          delete seen[host];
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        config.oldPeers = seen;
+        changed = true;
+      }
+    }
     // このPCで認証に失敗しているアカウント(古いアプリパスワード等)。届いたものが違えば時刻に関係なく試す
     const authFailing = (a) => {
       const h = accountHealth.get(a.id);
@@ -2653,21 +2704,15 @@ async function pullFromClient(client, viaAccount) {
         }
       }
       // 届かない理由を画面に出せるよう、進み具合を控える。
-      // 同期データを最後に保存したのが古い版の PC なら、その PC が受け渡しを止めている
-      const savedV = String(doc.savedVersion || '');
-      const oldPeer =
-        doc.savedBy && doc.savedBy !== os.hostname() && /^\d+\.\d+\.\d+/.test(savedV) &&
-        require('./lib/installer-update').compareVersions(savedV, JOIN_MIN_VERSION) < 0
-          ? { host: doc.savedBy, version: savedV, savedAt: doc.savedAt || 0, seenAt: Date.now() }
-          : null;
+      // 古い版で動いている PC がいれば、その PC が受け渡しを止めている
+      const oldPeer = activeOldPeers(config, doc)[0] || null;
       const prevDiag = joinDiag && joinDiag.id === req.id ? joinDiag : null;
       const sameRound = prevDiag && prevDiag.round === syncStatus.pullStartedAt;
       const diag = {
         id: req.id,
         round: syncStatus.pullStartedAt,
         at: Date.now(),
-        // 古い版の PC を見かけたら 30 分は覚えておく(新しい版の PC が保存し直すと見えなくなるため)
-        oldPeer: oldPeer || (prevDiag?.oldPeer && Date.now() - prevDiag.oldPeer.seenAt < 30 * 60 * 1000 ? prevDiag.oldPeer : null),
+        oldPeer,
         givers: givers.map(([, d]) => d.host || '別のPC'),
         canProve: Boolean(proofAcc),
         proofSent: givers.length > 0 && givers.every(([id]) => req.proofs?.[id]),
@@ -2679,7 +2724,10 @@ async function pullFromClient(client, viaAccount) {
     }
     // ほかの PC からの依頼: 証明を確かめられたら自動で渡す
     for (const [id, r] of Object.entries(doc.joinRequests || {})) {
-      if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
+      if (!r?.pub || id === config.joinRequest?.id || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
+      // 対応済みの依頼は飛ばす。ただし、渡した記録はあるのに受け渡しがどこにも残っていない依頼
+      // (古い版の PC に消された等)は、もう一度確かめて渡し直す。拒否したものは渡さない
+      if (config.joinHandled?.[id] && (config.joinDenied?.[id] || config.joinGrantsOut?.[id] || doc.joinGrants?.[id])) continue;
       if (joinCode(r.pub) !== r.code) continue;
       const sealed = r.proofs?.[config.deviceId];
       if (!sealed) continue;
@@ -2704,11 +2752,22 @@ async function pullFromClient(client, viaAccount) {
       scheduleSyncPush();
     }
     // 自分が許可した受け渡しのうち、相手が受け取った(依頼が消えた)ものは片付ける
-    for (const id of Object.keys(config.joinGrantsOut || {})) {
-      if (!doc.joinRequests?.[id]) {
+    // (依頼が消えたのが、受け渡しを知らない古い版の PC の保存のせいなら、相手はまだ受け取っていない。捨てずに残す)
+    for (const [id, g] of Object.entries(config.joinGrantsOut || {})) {
+      const expired = Date.now() - (g?.at || 0) > JOIN_TTL_MS;
+      if (expired || (!doc.joinRequests?.[id] && !savedByOldVersion(doc))) {
         delete config.joinGrantsOut[id];
         changed = true;
+      } else if (doc.joinRequests?.[id] && !doc.joinGrants?.[id]) {
+        republishJoinState('渡したパスワードが同期データから消えていた'); // 依頼はあるのに受け渡しが載っていない
       }
+    }
+    // このPCの依頼・この PC の登録が同期データから消されていたら出し直す
+    if (config.joinRequest && !config.joinConsumed?.[config.joinRequest.id] && !doc.joinRequests?.[config.joinRequest.id]) {
+      republishJoinState('このPCの受け渡しの依頼が同期データから消えていた');
+    }
+    if (config.deviceId && config.deviceKey?.pub && Object.keys(secretItems(config)).length && !doc.devices?.[config.deviceId] && savedByOldVersion(doc)) {
+      republishJoinState('このPCの登録が同期データから消えていた');
     }
     for (const field of ['joinHandled', 'joinDenied', 'joinConsumed']) {
       for (const [id, at] of Object.entries(config[field] || {})) {
@@ -2917,6 +2976,15 @@ async function pushToClient(client, account) {
         const mine = config.joinRequest;
         if (mine && !config.joinConsumed?.[mine.id]) {
           out[mine.id] = { host: os.hostname(), pub: mine.pub, at: mine.at, code: mine.code, missing: mine.missing, proofs: mine.proofs || {} };
+        }
+        return out;
+      })(),
+      // 古い版で動いている PC の覚え書き(待っている PC の画面に「どの PC を更新すればよいか」を出すため)
+      oldPeers: (() => {
+        const out = {};
+        for (const [host, o] of [...Object.entries(remoteDoc?.oldPeers || {}), ...Object.entries(config.oldPeers || {})]) {
+          if (!o?.version || Date.now() - (o.at || 0) > OLD_PEER_KEEP_MS) continue;
+          if (!out[host] || (out[host].at || 0) < (o.at || 0)) out[host] = { version: String(o.version), at: o.at || 0 };
         }
         return out;
       })(),
