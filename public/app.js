@@ -2729,7 +2729,12 @@ function joinWaitingReason(w) {
   const generic = '起動しているほかの PC から自動で届きます(数分)。ほかの PC がすべて止まっているときは、どれか 1 台を起動してください。';
   if (!d) return generic;
   if (d.oldPeer) {
-    return `⚠️ 「${d.oldPeer.host}」のアプリが古い版(v${d.oldPeer.version})です。この版は自動の受け渡しに対応しておらず、こちらの依頼も消してしまうため届きません。その PC でアプリを更新してください(右下の版の番号を押す。「更新できませんでした」と出る PC は、最新のインストーラーを 1 回だけ入れ直す)。`;
+    const others = (d.givers || []).filter((h) => h !== d.oldPeer.host);
+    return (
+      `⚠️ 「${d.oldPeer.host}」のアプリが古い版(v${d.oldPeer.version})です。この版は自動の受け渡しに対応しておらず、こちらの依頼も消してしまうため、届かないか、届くのが遅れます。` +
+      'その PC でアプリを更新してください(右下の版の番号を押す。「更新できませんでした」と出る PC は、最新のインストーラーを 1 回だけ入れ直す)。' +
+      (others.length ? `ほかに ${others.map((h) => `「${h}」`).join('・')} が持っているので、そちらからは自動で届く見込みです。` : '')
+    );
   }
   if (!d.givers.length) {
     return 'このパスワードを持っている PC が、まだ見つかりません。持っている PC でアプリを起動しておくと、数分で見つかります(その PC のアプリが古いと見つかりません)。';
