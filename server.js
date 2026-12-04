@@ -3126,6 +3126,8 @@ app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({
     orgPresets: ORG_PRESETS, // 「頭の部分とパスワードだけ」で設定できるドメイン
+    // どちらの版か(職員用のブランチには org-presets.json がある)。右下の版の表示に出す
+    edition: fs.existsSync(path.join(__dirname, 'org-presets.json')) ? 'staff' : 'main',
     orgManual: ORG_PRESETS.length > 0 && fs.existsSync(STAFF_MANUAL), // 職員向けの説明書があるか
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),

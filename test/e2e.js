@@ -6183,7 +6183,8 @@ async function imapCheck(fn) {
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
-    assert(/^v\d+\.\d+\.\d+$/.test(verText), `ステータスバーにバージョンが表示される (実際: ${verText})`);
+    const staffEdition = fs.existsSync(path.join(__dirname, '..', 'org-presets.json'));
+    assert(/^v\d+\.\d+\.\d+( 職員用)?$/.test(verText) && / 職員用$/.test(verText) === staffEdition, `ステータスバーにバージョンが表示される(職員用の版だけ「職員用」と添える) (実際: ${verText})`);
 
     console.log('== 92. 二重送信の防止(同じ画面からの送り直し・同じ内容・送信中) ==');
     const accA92 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
