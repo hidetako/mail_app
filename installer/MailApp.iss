@@ -43,6 +43,15 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdir
 ; (git は .git の中のファイルを読み取り専用にすることがある。上書きインストールで確認を出さずに置き換える)
 Source: "{#StageDir}\.git\*"; DestDir: "{app}\.git"; Flags: recursesubdirs createallsubdirs ignoreversion overwritereadonly uninsremovereadonly
 
+[InstallDelete]
+; メイン用と職員用を入れ替えたとき、前の版にしか無いファイルを残さない。
+; (職員用の設定 org-presets.json が残ると、メイン用を入れても職員用として動き、更新も職員用を取りに行ってしまう。
+;  職員用のインストーラーの場合は、消したあとに改めて入る)
+Type: files; Name: "{app}\org-presets.json"
+Type: files; Name: "{app}\docs\staff-manual.pdf"
+Type: files; Name: "{app}\docs\releases\staff.md"
+Type: files; Name: "{app}\scripts\build-staff-manual.js"
+
 [Icons]
 Name: "{autoprograms}\シンプル同期メール"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\MailApp.ico"; Comment: "メールアプリを開く"
 Name: "{autoprograms}\シンプル同期メール (iPad からも使う LAN モード)"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"" lan"; WorkingDir: "{app}"; IconFilename: "{app}\MailApp.ico"
