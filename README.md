@@ -6,6 +6,21 @@ Thunderbird からアカウント設定とアドレス帳をインポートで�
 ![メール画面(3ペイン)](docs/screenshot-mail.png)
 ![アドレス帳](docs/screenshot-abook.png)
 
+## 入り口(インストーラー)
+
+どちらのリンクも、いつでも最新版が取れます。入れたあとの更新はアプリの中で完結します(インストーラーを使うのは最初の 1 回だけ)。
+
+| | メイン用 | 安藤病院職員用 |
+|---|---|---|
+| 使う人 | 自分の PC(複数台で同期) | 病院の職員の PC |
+| インストーラー | [MailApp-Setup.exe](https://github.com/hidetako/mail_app/releases/latest/download/MailApp-Setup.exe) | [MailApp-Staff-Setup.exe](https://github.com/hidetako/mail_app/releases/download/staff-installer/MailApp-Staff-Setup.exe) |
+| 最初の設定 | アカウントを自分で設定 | 「🏥 病院のメールを設定」で、アドレスの頭の部分とパスワードだけ |
+| 説明書 | この README | [かんたん説明書(PDF)](https://github.com/hidetako/mail_app/blob/staff/docs/staff-manual.pdf) |
+| 右下の表示 | `v1.2.3` | `v1.2.3 安藤病院職員用` |
+| もとになるブランチ | 既定のブランチ | [`staff`](https://github.com/hidetako/mail_app/tree/staff)(メインのリリースのたびに自動で取り込む) |
+
+間違えて入れたときは、正しい方のインストーラーを上から入れれば切り替わります(設定とメールは残ります)。
+
 ## 仕組み(なぜ同期されるのか)
 
 メールの実体・既読状態・送信済みメール・削除は、すべて **IMAP サーバー側**
@@ -65,7 +80,7 @@ Gmail の迷惑メールに以前の版の同期データ(件名 `simple-sync-ma
   (対象はインストーラーで入れた Windows の PC。メインは Releases の最新版の `MailApp-Setup.exe`、職員用は
   `staff-installer` の `MailApp-Staff-Setup.exe` を使います)。v1.14.61 以前を入れた PC のうち自動更新の部品が無いものだけは、
   この仕組み自体がまだ入っていないので、最後に 1 回だけ手で入れ直す必要があります
-- 🏥 **組織のメールのかんたん設定(職員用のブランチ `staff`)**: アプリのフォルダに `org-presets.json`(ドメインと
+- 🏥 **組織のメールのかんたん設定(安藤病院職員用のブランチ `staff`)**: アプリのフォルダに `org-presets.json`(ドメインと
   受信・送信サーバーの設定)があると、はじめの画面に「🏥 ○○のメール(@ドメイン)を設定」が出て、
   メールアドレスの頭の部分(@ より前)とパスワードを入れるだけで使えます。全角や大文字、アドレス全体を入れてしまっても
   自動で直し、パスワード違いは分かりやすい言葉で知らせます。
