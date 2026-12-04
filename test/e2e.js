@@ -6414,7 +6414,7 @@ async function imapCheck(fn) {
     const mkPc = async (name, port) => {
       const dir = path.join(tmp, name);
       fs.mkdirSync(path.join(dir, 'home'), { recursive: true });
-      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', JOIN_REPUBLISH_MS: '1' });
+      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', JOIN_REPUBLISH_MS: '1', JOIN_MANUAL_AFTER_MS: '0', JOIN_VERIFY_RETRY_MS: '0' });
     };
     const login94 = async (port, accountId) => {
       oauthMock.email = OAUTH3;
@@ -6489,7 +6489,7 @@ async function imapCheck(fn) {
       none: joinWaitingReason({ diag: { givers: [], canProve: true } }),
       noProof: joinWaitingReason({ diag: { givers: ['PC-A'], canProve: false } }),
     }), hM.join.waiting);
-    assert(/受け渡しを頼みました/.test(why94.sent) && /PC-OLD/.test(why94.old) && /v1\.14\.54/.test(why94.old) && /更新してください/.test(why94.old) && /まだ見つかりません/.test(why94.none) && /「PC-A」/.test(why94.noProof) && /許可/.test(why94.noProof),
+    assert(/受け渡しを頼みました/.test(why94.sent) && /PC-OLD/.test(why94.old) && /v1\.14\.54/.test(why94.old) && /更新してください/.test(why94.old) && /まだ見つかりません/.test(why94.none) && /自動では受け取れません/.test(why94.noProof) && !/許可/.test(why94.noProof + why94.sent),
       `届かない理由と次にすることを画面に出す(古い版の PC がいる/持っている PC が見つからない/頼んだ) (実際: ${why94.sent})`);
     const docReq = await readDoc94();
     const myReq94 = Object.values(docReq.joinRequests || {})[0];
@@ -6598,6 +6598,25 @@ async function imapCheck(fn) {
     await httpJson(3980, '/api/sync/now', { method: 'POST' });
     assert((await hasPass94(3980, U3B)) && (await hasPass94(3980, POP_USER)), '古い版の PC に消されたあとも、出し直して人の操作なしで届く');
     appProcW.kill();
+    // 証明がまだ付いていない依頼には「許可」を出さない(以前は 10 分たつと人に確認を求めていた。
+    // PC の間を行き来して確認コードを見比べるのは現実的でないので、証明が付くのを待って自動で渡す)
+    {
+      const cryptoX = require('crypto');
+      const pubX = cryptoX.generateKeyPairSync('x25519').publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+      const codeX = String(parseInt(cryptoX.createHash('sha256').update(pubX).digest('hex').slice(0, 8), 16) % 1000000).padStart(6, '0');
+      const docX = await readDoc94();
+      docX.joinRequests = { ...(docX.joinRequests || {}), 'req-no-proof': { host: 'PC-X', pub: pubX, at: Date.now() - 20 * 60 * 1000, code: codeX, missing: [U3B], proofs: {} } };
+      docX.savedAt = Date.now();
+      const c = new ImapFlow({ host: '127.0.0.1', port: IMAP3_PORT, secure: false, auth: { user: U3B, pass: 'u3b-pass' }, logger: false });
+      await c.connect();
+      const bodyX = Buffer.from(JSON.stringify(docX), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+      await c.append('SimpleSyncMail', [`From: ${U3B}`, `To: ${U3B}`, 'Subject: simple-sync-mail-settings-v1', `Date: ${new Date(Date.now() + 9000).toUTCString()}`, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64', '', bodyX].join('\r\n'), ['\\Seen']);
+      await c.logout().catch(() => {});
+      await httpJson(3985, '/api/sync/now', { method: 'POST' });
+      const hX = await httpJson(3985, '/api/health');
+      const docX2 = await readDoc94();
+      assert(!(hX.join?.requests || []).some((r) => r.host === 'PC-X') && !docX2.joinGrants?.['req-no-proof'], '証明の付いていない依頼には、時間がたっても「許可」を出さず、渡しもしない(証明が付くのを待つ)');
+    }
     await page94.close();
 
     console.log('== 96. 情報量(メールの大きさ)で並べ替える ==');
