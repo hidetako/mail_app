@@ -4642,7 +4642,36 @@ function updateAuthUi(acc) {
   $('#oauth-revert-btn').hidden = acc?.auth !== 'oauth';
   renderOauthClient();
 }
-$('#cfg-auth').onchange = () => updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
+// 「Google でログイン」は Google のアカウント専用。独自ドメイン(Google Workspace)のアドレスは
+// ドメインからサーバーを決められないので、受信/送信サーバーの欄が空なら Gmail の設定を入れる
+function fillGoogleServersIfEmpty() {
+  if ($('#cfg-imap-host').value.trim() && $('#cfg-smtp-host').value.trim()) return false;
+  const g = DOMAIN_PRESETS['gmail.com'];
+  $('#cfg-recv-type').value = 'imap';
+  $('#pop3-hint').hidden = true;
+  $('#cfg-imap-host').value = g.imap[0];
+  $('#cfg-imap-port').value = g.imap[1];
+  $('#cfg-imap-sec').value = g.imap[2];
+  $('#cfg-smtp-host').value = g.smtp[0];
+  $('#cfg-smtp-port').value = g.smtp[1];
+  $('#cfg-smtp-sec').value = g.smtp[2];
+  return true;
+}
+// 設定画面のエラーは欄のいちばん下に出る。画面の外で気づけないことがあるので、通知にも出して見える位置へ寄せる
+function showSettingsError(message) {
+  const el = $('#settings-error');
+  el.textContent = message;
+  if (message) {
+    el.scrollIntoView({ block: 'nearest' });
+    toast(`⚠️ ${message}`, { ms: 8000 });
+  }
+}
+$('#cfg-auth').onchange = () => {
+  if ($('#cfg-auth').value === 'oauth' && $('#cfg-user').value.trim() && fillGoogleServersIfEmpty()) {
+    toast('Google(Gmail)のサーバー設定を自動入力しました');
+  }
+  updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
+};
 
 function renderOauthClient() {
   const c = state.oauthCfg || {};
@@ -4680,8 +4709,18 @@ $('#oauth-client-save').onclick = async () => {
 // 「Google でログイン」: 必要ならアカウントを先に保存し、ブラウザの別窓で Google の許可画面を開く。
 // 許可が済むと本体が更新トークンを保存するので、それを待って画面を更新する
 let oauthLoginRunning = false;
+let oauthWindow = null; // 開いている Google のログイン画面
 async function startOauthLogin(accId, { fromSettings = true } = {}) {
-  if (oauthLoginRunning) return;
+  if (oauthLoginRunning) {
+    // すでにログイン画面を開いている。黙って何もしないと「押しても動かない」ように見えるので、
+    // その画面を前に出す。閉じられていたら、待たずにやり直せるようにする
+    if (oauthWindow && !oauthWindow.closed) {
+      oauthWindow.focus();
+      toast('Google のログイン画面がすでに開いています(別の窓)。そちらで続けてください', { ms: 6000 });
+      return;
+    }
+    oauthLoginRunning = false;
+  }
   if (!state.oauthCfg) await reloadOauthCfg();
   if (!state.oauthCfg?.configured) {
     if (fromSettings) {
@@ -4696,11 +4735,13 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
   let id = accId;
   if (!id) {
     // 新規アカウント: ログイン待ちの状態で先に保存する(メールアドレスとサーバーが必要)
-    const payload = { ...settingsFormPayload(), auth: 'oauth', pass: '' };
-    if (!payload.user || !payload.imap.host || !payload.smtp.host) {
-      $('#settings-error').textContent = 'メールアドレスと受信/送信サーバーを入力してから「Google でログイン」を押してください';
+    if (!$('#cfg-user').value.trim()) {
+      showSettingsError('メールアドレスを入力してから「Google でログイン」を押してください');
+      $('#cfg-user').focus();
       return;
     }
+    fillGoogleServersIfEmpty(); // 独自ドメインの Google アカウントでも、サーバーの入力なしで進める
+    const payload = { ...settingsFormPayload(), auth: 'oauth', pass: '' };
     try {
       const r = await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
       id = r.account.id;
@@ -4708,7 +4749,7 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
       renderAccountList(id);
       $('#cfg-id').value = id;
     } catch (err) {
-      $('#settings-error').textContent = err.message;
+      showSettingsError(err.message);
       return;
     }
   }
@@ -4719,6 +4760,7 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
     return;
   }
   oauthLoginRunning = true;
+  oauthWindow = w;
   toast(`Google の画面で ${acc?.email || ''} を選んで許可してください。終わるとここに戻ります`, { ms: 8000 });
   const started = Date.now();
   const before = acc ? `${acc.auth}:${acc.hasPass}:${acc.oauthEmail || ''}` : '';
