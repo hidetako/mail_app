@@ -72,3 +72,5 @@ jobs:
           pkill -f 'server\.js' || true
       - name: 起動しっぱなしでも新しい版を取り込んで立ち上げ直す
         run: node test/launcher-update.js
+      - name: 通常の更新ができない PC でも、アプリ内の更新だけで入れ直せる(模擬)
+        run: node test/installer-update.js

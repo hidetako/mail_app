@@ -15,6 +15,7 @@ const readline = require('readline');
 const { execFileSync, spawnSync } = require('child_process');
 const { openBrowser } = require('../lib/open-browser');
 const { updateRunningApp, windowAlreadyOpen } = require('../lib/request-update');
+const inst = require('../lib/installer-update');
 
 const root = path.join(__dirname, '..');
 const lan = process.argv.includes('--lan');
@@ -147,14 +148,87 @@ const [UPDATE_HOUR_FROM, UPDATE_HOUR_TO] = String(process.env.MAILAPP_UPDATE_HOU
   .split('-')
   .map((n) => Number(n));
 
-function writeUpdateStatus(patch) {
-  let cur = {};
+function readUpdateStatus() {
   try {
-    cur = JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
-  } catch {}
+    return JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeUpdateStatus(patch) {
+  const cur = readUpdateStatus();
   try {
     fs.writeFileSync(updateStatusPath, JSON.stringify({ ...cur, ...patch }));
   } catch {}
+}
+
+// ---- git で更新できない PC 向け: インストーラーを取ってきて入れ直す ----
+// インストーラーの古い版で入れた PC(.git が無い)や、git の取り込みが失敗し続ける PC でも、
+// 画面の「更新」や放置中の自動更新だけで新しい版になるようにする(利用者に入れ直しをさせない)。
+// 自動のときは同じ版を何度も取りに行かない(失敗を繰り返して通信を使い続けないように)
+const INSTALLER_RETRY_MS = Number(process.env.MAILAPP_INSTALLER_RETRY_MS) || 6 * 60 * 60 * 1000;
+let installerBusy = false;
+
+// 開いている画面(メインの窓)の数。分からなければ 0
+function openWindows() {
+  return new Promise((resolve) => {
+    const req = require('http').get({ host: '127.0.0.1', port, path: '/api/presence', timeout: 3000 }, (res) => {
+      let body = '';
+      res.on('data', (d) => (body += d));
+      res.on('end', () => {
+        try {
+          resolve(Number(JSON.parse(body).windows) || 0);
+        } catch {
+          resolve(0);
+        }
+      });
+    });
+    req.on('error', () => resolve(0));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(0);
+    });
+  });
+}
+
+// 戻り値の result: 'installing'(入れ直しを始めた。まもなくこの処理ごと止められ、新しい版で起動し直される)
+//                  'uptodate' / 'failed'(error に理由) / 'waiting'(同じ版を試したばかり) /
+//                  'unsupported'(インストーラーで入れた PC ではない) / 'none'(更新しない設定・処理中)
+async function installerUpdate({ manual }) {
+  if (process.env.NO_UPDATE || installerBusy) return { result: 'none' };
+  const from = readVersion();
+  const c = await inst.check(root, from);
+  if (!c.supported) return { result: 'unsupported' };
+  if (c.available === null) return { result: 'failed', error: c.error };
+  if (!c.available) return { result: 'uptodate', version: from };
+  const prev = readUpdateStatus().installer || {};
+  if (!manual && prev.version === c.version && Date.now() - (prev.at || 0) < INSTALLER_RETRY_MS) return { result: 'waiting' };
+  installerBusy = true;
+  const record = (state, extra = {}) => writeUpdateStatus({ installer: { at: Date.now(), from, version: c.version, state, ...extra } });
+  try {
+    console.log(`インストーラーで v${from} → v${c.version} に入れ直します(通常の更新ができないため)…`);
+    record('downloading');
+    const exe = await inst.download(c.channel, c.manifest, { log: console.log });
+    // 画面が開いていれば、入れ直しのあとは画面を開かずに起動する(開いている画面がつなぎ直す)。
+    // アイコンの押し直しで来た依頼で画面が無ければ、入れ直しのあとに画面を開く
+    const windows = await openWindows();
+    const relaunchArgs = [manual && !windows ? '' : 'quiet', lan ? 'lan' : ''].filter(Boolean).join(' ');
+    record('installing');
+    inst.launch(exe, root, { relaunchArgs });
+    // インストーラーがこの処理ごと止めに来る。10 分たっても動いていたら失敗と見なす
+    setTimeout(() => {
+      installerBusy = false;
+      record('failed', { error: 'インストーラーが完了しませんでした' });
+    }, 10 * 60 * 1000);
+    return { result: 'installing', from, version: c.version };
+  } catch (err) {
+    installerBusy = false;
+    const error = String(err.message || err);
+    console.log(`インストーラーでの更新に失敗しました: ${error}`);
+    record('failed', { error });
+    return { result: 'failed', error };
+  }
 }
 
 // 新しい版があるか(取り込みはしない)。確認できなかったときは null と理由を返す
@@ -342,24 +416,53 @@ function supervise() {
 
   // 実行中の更新確認(起動直後は起動時の更新が済んでいるので、少し待ってから)
   writeUpdateStatus({ available: null, error: '', checkedAt: 0, startedAt: Date.now() }); // まだ確認していない
+  // インストーラーでの入れ直しのあとの起動なら、うまくいったかを記録する(設定画面の「同期の状況」に出る)
+  const prevInst = readUpdateStatus().installer;
+  if (prevInst && (prevInst.state === 'installing' || prevInst.state === 'downloading')) {
+    const ok = inst.compareVersions(readVersion(), prevInst.version) >= 0;
+    writeUpdateStatus({
+      installer: { ...prevInst, state: ok ? 'done' : 'failed', doneAt: Date.now(), error: ok ? '' : '入れ直しのあとも版が変わっていません' },
+    });
+  }
   let checking = false;
   const check = async () => {
     if (!stillMine() || restartingForUpdate || checking) return;
     checking = true;
     try {
-      const { available, availableVersion, error } = updateAvailable();
-      writeUpdateStatus({ available, availableVersion: availableVersion || '', error: error || '', checkedAt: Date.now() });
+      let { available, availableVersion, error } = updateAvailable();
+      let via = 'git';
+      // git で確かめられない PC(.git が無い・git の確認に失敗)は、公開されているインストーラーの版で確かめる
+      const hasGit = fs.existsSync(path.join(root, '.git'));
+      if (available !== true && !process.env.NO_UPDATE && (available === null || !hasGit)) {
+        const c = await inst.check(root, readVersion());
+        if (c.supported && c.available) {
+          available = true;
+          availableVersion = c.version;
+          error = '';
+          via = 'installer';
+        } else if (c.supported && !hasGit) {
+          available = c.available;
+          error = c.error || '';
+          via = 'installer';
+        }
+      }
+      writeUpdateStatus({ available, availableVersion: availableVersion || '', error: error || '', checkedAt: Date.now(), via });
       if (!available) return;
       // 深夜か、画面を閉じて放置しているときだけ取り込む(使っている最中に止めない)
       if (!inUpdateHours() && !(await idleLongEnough())) return;
       if (!stillMine() || restartingForUpdate) return;
-      applyUpdate();
+      await applyUpdate();
     } finally {
       checking = false;
     }
   };
-  const applyUpdate = () => {
-    if (!update()) return; // 取り込めなかった(ネットワーク等)。次回また試す
+  const applyUpdate = async () => {
+    if (!update()) {
+      // git では取り込めなかった。インストーラーで入れ直せる PC ならそちらで更新する
+      // (できなければ次回また試す)
+      if ((readUpdateStatus().startup || {}).result !== 'uptodate') await installerUpdate({ manual: false });
+      return;
+    }
     writeUpdateStatus({ available: false, availableVersion: '', appliedAt: Date.now() });
     restartingForUpdate = true;
     if (child && child.exitCode === null) child.kill();
@@ -379,25 +482,34 @@ function supervise() {
   // 画面の「今すぐ更新」: 本体が mailapp-update-request を置いたら、時間帯に関係なく
   // すぐ更新して立ち上げ直す(新しい版が無ければ確認結果だけ記録する)
   const requestPath = path.join(root, 'mailapp-update-request');
-  setInterval(() => {
-    if (!fs.existsSync(requestPath) || !stillMine() || restartingForUpdate) return;
+  let handlingRequest = false;
+  setInterval(async () => {
+    if (!fs.existsSync(requestPath) || !stillMine() || restartingForUpdate || handlingRequest) return;
+    handlingRequest = true;
     try {
-      fs.rmSync(requestPath, { force: true });
-    } catch {}
-    console.log('画面からの指示で更新を確認します…');
-    const updated = update();
-    const cur = (() => {
       try {
-        return JSON.parse(fs.readFileSync(updateStatusPath, 'utf8'));
-      } catch {
-        return {};
+        fs.rmSync(requestPath, { force: true });
+      } catch {}
+      console.log('画面からの指示で更新を確認します…');
+      const updated = update();
+      let startup = readUpdateStatus().startup || {};
+      if (!updated && startup.result !== 'uptodate') {
+        // git では更新できない(.git が無い・取り込みに失敗)。インストーラーで入れ直す
+        const r = await installerUpdate({ manual: true });
+        if (r.result === 'installing') startup = { at: Date.now(), result: 'installing', from: r.from, version: r.version };
+        else if (r.result === 'uptodate') startup = { at: Date.now(), result: 'uptodate', version: r.version };
+        else if (r.result === 'failed') startup = { at: Date.now(), result: 'failed', error: r.error, version: readVersion() };
+        // それ以外(インストーラーで入れた PC ではない等)は git の結果のまま
       }
-    })();
-    writeUpdateStatus({ startup: { ...(cur.startup || {}), manual: true }, available: false, availableVersion: '', checkedAt: Date.now() });
-    if (!updated) return;
-    writeUpdateStatus({ appliedAt: Date.now() });
-    restartingForUpdate = true;
-    if (child && child.exitCode === null) child.kill();
-    else launch();
+      // manual: true が付いたものが「画面からの依頼の最終結果」(画面と起動側はこれを待つ)
+      writeUpdateStatus({ startup: { ...startup, manual: true }, available: false, availableVersion: '', checkedAt: Date.now() });
+      if (!updated) return;
+      writeUpdateStatus({ appliedAt: Date.now() });
+      restartingForUpdate = true;
+      if (child && child.exitCode === null) child.kill();
+      else launch();
+    } finally {
+      handlingRequest = false;
+    }
   }, 5000);
 }

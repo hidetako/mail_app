@@ -5,7 +5,7 @@
 name: installer
 on:
   push:
-    paths: ['package.json', 'installer/**', 'scripts/build-installer.js', '.github/workflows/installer.yml']
+    paths: ['package.json', 'installer/**', 'scripts/build-installer.js', 'scripts/start.js', 'lib/installer-update.js', 'test/installer-selfupdate.ps1', '.github/workflows/installer.yml']
   workflow_dispatch:
 jobs:
   windows-installer:
@@ -39,6 +39,9 @@ jobs:
           $changed = & $git -C $dir status --porcelain --untracked-files=no
           if ($changed) { Write-Error "インストール直後に変更扱いのファイルがあります(更新を取り込めない): $changed"; exit 1 }
           & $git -C $dir remote get-url origin
+      - name: アプリ内の更新だけで入れ直せることを確認(自動更新の部品が無い PC を再現)
+        shell: pwsh
+        run: pwsh -NoProfile -File test/installer-selfupdate.ps1 -Dir (Join-Path $env:RUNNER_TEMP 'mailapp-install-test') -Dist dist
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
