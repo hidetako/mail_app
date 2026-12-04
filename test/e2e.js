@@ -6183,6 +6183,7 @@ async function imapCheck(fn) {
 
     // バージョン表示(更新の反映確認用)
     const verText = await page.textContent('#app-version');
+    const verOnly = verText.split(' ')[0]; // 版の番号だけ(職員用の版では後ろに呼び名が付く)
     const presetFile91 = path.join(__dirname, '..', 'org-presets.json');
     const staffLabel = fs.existsSync(presetFile91) ? JSON.parse(fs.readFileSync(presetFile91, 'utf8'))[0]?.editionLabel || '職員用' : '';
     assert(/^v\d+\.\d+\.\d+/.test(verText) && verText.replace(/^v[\d.]+/, '') === (staffLabel ? ` ${staffLabel}` : ''), `ステータスバーにバージョンが表示される(職員用の版だけ呼び名を添える) (実際: ${verText})`);
@@ -6231,14 +6232,14 @@ async function imapCheck(fn) {
       fs.writeFileSync(updPath, JSON.stringify({ available: true, availableVersion: '9.9.9-test', checkedAt: Date.now() }));
       const health91 = await httpJson(APP_PORT, '/api/health');
       assert(
-        health91.version === verText.slice(1) && health91.update?.availableVersion === '9.9.9-test',
+        health91.version === verOnly.slice(1) && health91.update?.availableVersion === '9.9.9-test',
         '/api/health が本体の版と新しい版の情報を返す(画面の読み込み直しと案内に使う)'
       );
       await page.evaluate(() => refreshHealth());
       await page.waitForFunction(() => !document.querySelector('#update-banner').hidden, null, { timeout: 10000 });
       const updText = await page.textContent('#update-banner');
       assert(
-        /新しい版 v9\.9\.9-test/.test(updText) && updText.includes(verText) && /今すぐ更新して立ち上げ直す/.test(updText),
+        /新しい版 v9\.9\.9-test/.test(updText) && updText.includes(verOnly) && /今すぐ更新して立ち上げ直す/.test(updText),
         `上部に「新しい版 v○」と現在の版、「今すぐ更新」ボタンが出る (実際: ${updText.replace(/\s+/g, ' ').slice(0, 100)})`
       );
       await page.click('#update-banner-later');
@@ -6352,6 +6353,35 @@ async function imapCheck(fn) {
     const popupText = await popupO.evaluate(() => document.body.textContent).catch(() => '');
     assert(/ログインできました/.test(popupText), '画面の「Google でログイン」から許可画面を経て完了画面が出る');
     await popupO.close().catch(() => {});
+    // 新しいアカウントを独自ドメインの Google アカウント(Google Workspace)で追加: サーバーの欄を自分で埋めなくても進める。
+    // (以前は欄が空だと、画面の外に注意が出るだけで「押しても何も動かない」ように見えた)
+    await page.waitForFunction(() => !oauthLoginRunning, null, { timeout: 20000 }).catch(() => {}); // 直前のログインの後始末(画面の更新)が済むのを待つ
+    await page.evaluate(() => openSettings(null));
+    await page.selectOption('#cfg-auth', 'oauth');
+    await page.click('#oauth-login-btn'); // メールアドレスが空
+    await page.waitForFunction(() => /メールアドレスを入力してから/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+    assert(/メールアドレスを入力してから/.test(await page.textContent('#toast')) && /メールアドレスを入力してから/.test(await page.textContent('#settings-error')), 'メールアドレスが空のまま押すと、理由が通知にも出る(何も起きないように見えない)');
+    await page.fill('#cfg-user', 'support@workspace-example.org');
+    await page.locator('#cfg-user').blur();
+    assert((await page.inputValue('#cfg-imap-host')) === '', '独自ドメインのアドレスは、ドメインからはサーバーを決められない(欄は空)');
+    await page.selectOption('#cfg-auth', 'password');
+    await page.selectOption('#cfg-auth', 'oauth');
+    const hostsO = await page.evaluate(() => [document.querySelector('#cfg-imap-host').value, document.querySelector('#cfg-imap-port').value, document.querySelector('#cfg-smtp-host').value]);
+    assert(hostsO[0] === 'imap.gmail.com' && hostsO[1] === '993' && hostsO[2] === 'smtp.gmail.com', `「Google でログイン」を選ぶと Google のサーバー設定が自動で入る (実際: ${hostsO.join(' / ')})`);
+    // 欄を空に戻しても、ボタンを押した時点で補って保存へ進む。保存で断られたら、その理由も通知に出る
+    await page.evaluate(() => { document.querySelector('#cfg-imap-host').value = ''; document.querySelector('#cfg-smtp-host').value = ''; });
+    let posted93 = null;
+    await page.route('**/api/accounts', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posted93 = JSON.parse(route.request().postData() || '{}');
+      await route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'テスト用: 保存できません' }) });
+    });
+    await page.click('#oauth-login-btn');
+    await page.waitForFunction(() => /テスト用: 保存できません/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+    await page.unroute('**/api/accounts');
+    assert(posted93 && posted93.auth === 'oauth' && posted93.imap.host === 'imap.gmail.com' && posted93.smtp.host === 'smtp.gmail.com' && posted93.user === 'support@workspace-example.org',
+      `サーバーの欄が空でも、押せば Google の設定を補って保存へ進む (実際: ${posted93?.imap?.host} / ${posted93?.smtp?.host})`);
+    assert(/テスト用: 保存できません/.test(await page.textContent('#toast')), '保存で断られたときの理由も通知に出る');
     await page.click('#settings-dialog .cancel');
     // 許可が取り消されたら、原因と「ログインし直す」が案内される
     oauthMock.revoked = true;
