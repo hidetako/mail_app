@@ -1,0 +1,77 @@
+# メインのリリースができたら、職員用のブランチ(staff)にメインの変更を自動で取り込む。
+# 取り込んだあと、職員用インストーラー(Releases の staff-installer)も作り直す。
+# 職員の PC は staff ブランチを追いかけて自動更新するので、これでメインの新しい版が職員の PC にも届く。
+# 手動で動かすこともできる(Actions → staff-sync → Run workflow)
+name: staff-sync
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency: staff-sync
+jobs:
+  sync:
+    # メイン(既定のブランチ)のリリースが成功したときだけ動かす(staff 自身のリリース完了では動かさない)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: staff
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: メインの変更を取り込む
+        id: merge
+        env:
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --quiet origin "$MAIN"
+          if git merge-base --is-ancestor "origin/$MAIN" HEAD; then
+            echo "職員用はすでにメインの最新を含んでいます"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ver=$(git show "origin/$MAIN:package.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
+          # 職員用の違いはファイルの追加だけなので、通常は衝突しない。衝突したらここで止まり、staff は変わらない
+          git merge --no-edit -m "メインの変更を職員用に取り込む (v$ver)" "origin/$MAIN"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: 職員用の設定と説明書が残っていて、起動できることを確認
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          test -f org-presets.json
+          test -f docs/staff-manual.pdf
+          npm ci
+          PORT=3990 NO_BROWSER=1 NO_UPDATE=1 SYNC_DISABLED=1 DATA_DIR="$RUNNER_TEMP/staff-data" node server.js &
+          for i in $(seq 1 30); do
+            sleep 1
+            if curl -sf http://localhost:3990/api/config -o "$RUNNER_TEMP/config.json"; then ok=1; break; fi
+          done
+          test "$ok" = 1
+          CFG="$RUNNER_TEMP/config.json" node -e "
+            const c = JSON.parse(require('fs').readFileSync(process.env.CFG, 'utf8'));
+            const want = require('./org-presets.json');
+            if ((c.orgPresets || []).length !== want.length || c.orgPresets[0].domain !== want[0].domain || !c.orgManual) {
+              console.error('職員用の設定か説明書が効いていません', JSON.stringify(c.orgPresets), c.orgManual);
+              process.exit(1);
+            }
+            console.log('職員用の設定:', c.orgPresets.map((o) => o.domain).join(', '), '/ 版', c.version);
+          "
+          kill %1 || true
+      - name: staff ブランチへ反映
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:staff
+      - name: 職員用インストーラーを作り直す
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release.yml --ref staff
