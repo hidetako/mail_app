@@ -157,10 +157,16 @@ function readUpdateStatus() {
 }
 
 function writeUpdateStatus(patch) {
-  const cur = readUpdateStatus();
+  const text = JSON.stringify({ ...readUpdateStatus(), ...patch });
+  // 別名で書いてから置き換える(書いている途中の空のファイルを、本体や起動側が読んでしまわないように)
   try {
-    fs.writeFileSync(updateStatusPath, JSON.stringify({ ...cur, ...patch }));
-  } catch {}
+    fs.writeFileSync(`${updateStatusPath}.tmp`, text);
+    fs.renameSync(`${updateStatusPath}.tmp`, updateStatusPath);
+  } catch {
+    try {
+      fs.writeFileSync(updateStatusPath, text); // 置き換えられない(読まれている最中など)ときは直接書く
+    } catch {}
+  }
 }
 
 // ---- git で更新できない PC 向け: インストーラーを取ってきて入れ直す ----

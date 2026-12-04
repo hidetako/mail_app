@@ -13,6 +13,7 @@ mailapp-app.log
 mailapp-supervisor.pid
 logs/
 mailapp-update.json
+mailapp-update.json.tmp
 dist/
 tools/
 opened/
