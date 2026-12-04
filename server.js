@@ -6176,7 +6176,21 @@ server.listen(PORT, HOST, () => {
       console.log('  ⚠️ LAN_PIN が未設定です。同じネットワークの誰でもアクセスできます');
     }
   }
-  openBrowser(url);
+  // 起動時に画面を開く。ただし、すでに画面が開いているなら開かない。
+  // 更新や異常終了のあとの立ち上げ直しでは、開いていた画面がそのままつなぎ直すので、ここで開くと窓が増える
+  // (新しい監視役は立ち上げ直しのとき NO_BROWSER を付けるが、動き続けている古い監視役は付けないので、
+  //  本体の側でも確かめる。Windows は窓の一覧で、それ以外は「更新を取り込んだ直後か」で判断する)
+  let openAtStart = true;
+  if (!process.env.NO_BROWSER) {
+    // 新しい監視役の下では、ここへ来るのは最初の起動だけ(立ち上げ直しには NO_BROWSER が付く)。
+    // 前に開いた窓が残っていれば、それを前面に出して使う
+    const byNewSupervisor = Boolean(process.env.MAILAPP_SUPERVISOR);
+    const windows = require('./lib/find-window').findAppWindows({ focus: byNewSupervisor });
+    if (windows !== null) openAtStart = windows === 0;
+    else if (!byNewSupervisor) openAtStart = !(Date.now() - (readUpdateStatus()?.appliedAt || 0) < 2 * 60 * 1000);
+    if (!openAtStart) console.log('画面はすでに開いているので、新しい窓は開きません');
+  }
+  if (openAtStart) openBrowser(url);
 
   // 予約送信ワーカー
   setInterval(() => processOutbox().catch(() => {}), OUTBOX_INTERVAL_MS);
