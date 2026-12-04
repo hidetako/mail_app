@@ -81,6 +81,12 @@ app.get('/api/version', (req, res) => res.json({ version: require('./package.jso
 // 画面は 20 秒ごとに合図を送り、閉じるときに知らせる。起動側は「前面に出して」と頼める
 const presence = new Map(); // windowId → 最後の合図の時刻
 let focusRequestAt = 0;
+// 本体が立ち上がった直後(更新の立ち上げ直しなど)は、開いている画面がまだ合図を送り直していないので、
+// 「画面は無い」とは言い切れない。合図が一巡するまで(画面は 20 秒ごとに送る)は settled: false を返し、
+// 起動側はそれを待ってから判断する(待たないと、更新のたびに窓が二重に開く)
+const PRESENCE_STARTED_AT = Date.now();
+const PRESENCE_WARMUP_MS = Number(process.env.PRESENCE_WARMUP_MS) || 25 * 1000;
+const presenceSettled = () => Date.now() - PRESENCE_STARTED_AT >= PRESENCE_WARMUP_MS;
 const presencePurge = () => {
   for (const [k, t] of presence) if (Date.now() - t > 60 * 1000) presence.delete(k);
 };
@@ -98,13 +104,14 @@ app.post('/api/presence/:id/close', (req, res) => {
 });
 app.get('/api/presence', (req, res) => {
   presencePurge();
-  res.json({ windows: presence.size });
+  res.json({ windows: presence.size, settled: presenceSettled() });
 });
 // 起動側(アイコンの押し直し)から: 開いている画面に前面へ出るよう頼み、画面があるかどうかを返す
 app.post('/api/presence/focus', (req, res) => {
   presencePurge();
-  if (presence.size) focusRequestAt = Date.now();
-  res.json({ ok: true, windows: presence.size });
+  // 立ち上がった直後は、まだ合図を送り直していない画面にも届くように頼んでおく
+  if (presence.size || !presenceSettled()) focusRequestAt = Date.now();
+  res.json({ ok: true, windows: presence.size, settled: presenceSettled() });
 });
 
 // LAN公開時(HOST=0.0.0.0)の認証。LAN_PIN 設定時のみ有効。

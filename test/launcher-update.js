@@ -104,11 +104,14 @@ async function version() {
     } catch {}
     sup.kill();
     // 本体(孫プロセス)は起動パスで探して止める
-    for (let i = 0; i < 10 && (await version()); i++) {
+    // (応答の有無だけで判断しない。立ち上げ直しの直後は問い合わせが 1 回失敗することがあり、
+    //  止まったと見誤ると本体が残って次の場面の起動を邪魔する)
+    for (let i = 0; i < 10; i++) {
       try {
         execFileSync('pkill', ['-f', path.join(app, 'server.js')]);
       } catch {}
       await sleep(500);
+      if (!(await version()) && !(await version())) break;
     }
     await sleep(500);
   };
@@ -183,6 +186,21 @@ async function version() {
     const owOpen = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
     const ping = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'win-test', since: 0 }) }).then((r) => r.json());
     assert(/すでに画面が開いています/.test(owOpen) && !/画面を開きました/.test(owOpen) && ping.focus > 0, `画面が開いていれば新しい窓を開かず、その画面に前面へ出るよう頼む (出力: ${owOpen.trim().split('\n').pop()})`);
+    // 画面が開いたまま新しい版が出たとき: アイコンの押し直しで更新して立ち上げ直しても、新しい窓は開かない
+    // (立ち上げ直しの直後は「開いている画面」の記録が空になる。以前はそこで窓が無いと判断して二重に開いていた)
+    await uiRequest(); // 使っている最中(放置による自動更新はまだ走らない)
+    const dupVersion = pushBump();
+    const owDup = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 120 * 1000 });
+    // (立ち上げ直しの直後は、前の本体とのつなぎっぱなしの接続が切れていることがあるので、つなぎ直して聞く)
+    let pingDup = {};
+    for (let i = 0; i < 10 && !pingDup.ok; i++) {
+      pingDup = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-test', since: 0 }) })
+        .then((r) => r.json())
+        .catch(() => ({}));
+      if (!pingDup.ok) await sleep(500);
+    }
+    assert((await version()) === dupVersion && /新しい版に更新しました/.test(owDup) && /すでに画面が開いています/.test(owDup) && !/すでに起動しています/.test(owDup) && pingDup.focus > 0,
+      `画面が開いたまま更新が入っても、新しい窓は開かない(開いている画面に前面へ出るよう頼む) (出力: ${owDup.trim().split('\n').join(' / ')})`);
     await fetch(`http://127.0.0.1:${PORT}/api/presence/win-test/close`, { method: 'POST' });
     const owClosed = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
     assert(/すでに起動しています/.test(owClosed) && !/すでに画面が開いています/.test(owClosed), '画面を閉じた後は従来どおり画面を開く');
