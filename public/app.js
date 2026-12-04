@@ -5838,8 +5838,8 @@ async function init() {
   await reloadContacts().catch(() => {});
   await reloadAiConfig();
   state.accounts = config.accounts;
-  // 職員用の版は「職員用」と添える(メイン用と職員用のどちらが入っているか、ひと目で分かるように)
-  if (config.version) $('#app-version').textContent = `v${config.version}${config.edition === 'staff' ? ' 職員用' : ''}`;
+  // 職員用の版は呼び名(例: 「安藤病院職員用」)を添える(メイン用と職員用のどちらが入っているか、ひと目で分かるように)
+  if (config.version) $('#app-version').textContent = `v${config.version}${config.edition === 'staff' ? ` ${config.editionLabel || '職員用'}` : ''}`;
   state.loadedVersion = config.version || '';
   state.orgPresets = config.orgPresets || [];
   state.orgManual = !!config.orgManual;

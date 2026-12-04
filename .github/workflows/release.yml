@@ -71,7 +71,10 @@ jobs:
             # アプリ内からの更新(lib/installer-update.js)もこの 2 つを見る
             $fixed = (Resolve-Path dist/MailApp-Staff-Setup.exe).Path
             $info = (Resolve-Path dist/MailApp-Staff-Setup.json).Path
-            $title = "職員用インストーラー (v$ver)"
+            # 呼び名は org-presets.json の先頭の editionLabel(例: 「安藤病院職員用」)。無ければ「職員用」
+            $label = '職員用'
+            try { $p = Get-Content org-presets.json -Raw | ConvertFrom-Json; if ($p[0].editionLabel) { $label = $p[0].editionLabel } } catch {}
+            $title = "${label}インストーラー (v$ver)"
             $notes = 'docs/releases/staff.md'
             if (-not (Test-Path $notes)) { Set-Content -Path (Join-Path $env:RUNNER_TEMP 'staff.md') -Value "職員用 v$ver" -Encoding utf8; $notes = Join-Path $env:RUNNER_TEMP 'staff.md' }
             gh release view staff-installer 2>$null

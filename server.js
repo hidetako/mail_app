@@ -3166,6 +3166,8 @@ app.get('/api/config', (req, res) => {
     orgPresets: ORG_PRESETS, // 「頭の部分とパスワードだけ」で設定できるドメイン
     // どちらの版か(職員用のブランチには org-presets.json がある)。右下の版の表示に出す
     edition: fs.existsSync(path.join(__dirname, 'org-presets.json')) ? 'staff' : 'main',
+    // 版の番号に添える呼び名(org-presets.json の先頭の editionLabel。例: 「安藤病院職員用」)
+    editionLabel: fs.existsSync(path.join(__dirname, 'org-presets.json')) ? String(ORG_PRESETS[0]?.editionLabel || '職員用') : '',
     orgManual: ORG_PRESETS.length > 0 && fs.existsSync(STAFF_MANUAL), // 職員向けの説明書があるか
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
