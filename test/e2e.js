@@ -6742,10 +6742,19 @@ async function imapCheck(fn) {
     // 何も設定していない新しい PC。テストではドメイン example.com をモックのサーバーに向ける
     const dir97 = path.join(tmp, 'pcStaff');
     fs.mkdirSync(path.join(dir97, 'home'), { recursive: true });
-    const appStaff = await startApp({
-      PORT: '3981', DATA_DIR: dir97, HOME: path.join(dir97, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1',
-      ORG_PRESETS_JSON: JSON.stringify([{ id: 't', domain: 'example.com', label: '病院のメール', type: 'pop3', imap: { host: '127.0.0.1', port: POP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }]),
+    // 病院のメールサーバーが IMAP にも対応している想定(受信は POP3 のまま、PC 間の同期の置き場にだけ IMAP を使う)
+    const IMAP97_PORT = 3151;
+    const imapServer97 = hoodiecrow({
+      plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE'],
+      storage: { INBOX: { messages: [] }, '': { separator: '/', folders: {} } },
+      users: { [POP_USER]: { password: pop3Auth.pass || POP_PASS } },
     });
+    await new Promise((r) => imapServer97.listen(IMAP97_PORT, '127.0.0.1', () => r()));
+    const env97 = {
+      NO_BROWSER: '1', SYNC_DISABLED: '1',
+      ORG_PRESETS_JSON: JSON.stringify([{ id: 't', domain: 'example.com', label: '病院のメール', type: 'pop3', imap: { host: '127.0.0.1', port: POP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false }, syncImap: [{ host: '127.0.0.1', port: IMAP97_PORT, secure: false }] }]),
+    };
+    const appStaff = await startApp({ PORT: '3981', DATA_DIR: dir97, HOME: path.join(dir97, 'home'), ...env97 });
     const page97 = await browser.newPage();
     page97.on('pageerror', (e) => errors.push(e.message));
     await page97.goto('http://localhost:3981/');
@@ -6794,6 +6803,35 @@ async function imapCheck(fn) {
       assert(manual97.status === 404 && list97.manual === null, 'メイン: 説明書が無い版では説明書へのリンクを出さない');
     }
     await page97.close();
+    // 職員が 2 台の PC で同じ病院のアドレスを使う: 病院のアカウントだけで PC 間の同期ができる
+    // (受信は POP3 のまま。同じサーバーの IMAP を同期の置き場に使う。Gmail などは要らない)
+    await httpJson(3981, '/api/sync/now', { method: 'POST' });
+    const stS1 = await httpJson(3981, '/api/sync/status');
+    assert(stS1.pop3Sync?.[0]?.ok === true && stS1.pop3Sync[0].port === IMAP97_PORT && (stS1.syncVia || []).includes(POP_USER), `POP3 のアカウントでも、サーバーが IMAP に対応していれば同期の置き場に使う (実際: ${JSON.stringify(stS1.pop3Sync)})`);
+    const accS1 = (await httpJson(3981, '/api/config')).accounts[0];
+    const listS1 = await httpJson(3981, `/api/messages?account=${accS1.id}&mailbox=INBOX`);
+    const msgS1 = (listS1.messages || []).find((m) => m.seen === false);
+    await httpJson(3981, `/api/messages/${msgS1.uid}/flags?account=${accS1.id}&mailbox=INBOX`, { method: 'POST', body: JSON.stringify({ seen: true, flagged: true }) });
+    await httpJson(3981, '/api/contacts', { method: 'POST', body: JSON.stringify({ name: '職員用 連絡先', email: 'staff-contact@example.org' }) });
+    await new Promise((r) => setTimeout(r, 2500));
+    await httpJson(3981, '/api/sync/now', { method: 'POST' });
+    const dir97b = path.join(tmp, 'pcStaff2');
+    fs.mkdirSync(path.join(dir97b, 'home'), { recursive: true });
+    const appStaff2 = await startApp({ PORT: '3978', DATA_DIR: dir97b, HOME: path.join(dir97b, 'home'), ...env97 });
+    const preset97 = (await httpJson(3978, '/api/config')).orgPresets[0];
+    const accS2 = (await httpJson(3978, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: '山田 太郎', email: POP_USER, user: POP_USER, pass: pop3Auth.pass || POP_PASS, type: preset97.type, imap: preset97.imap, smtp: preset97.smtp }) })).account;
+    await httpJson(3978, '/api/sync/now', { method: 'POST' }); // 先に同期(1 台目の既読・アドレス帳が届く)
+    const listS2 = await httpJson(3978, `/api/messages?account=${accS2.id}&mailbox=INBOX`);
+    await httpJson(3978, '/api/sync/now', { method: 'POST' });
+    const listS2b = await httpJson(3978, `/api/messages?account=${accS2.id}&mailbox=INBOX`);
+    const msgS2 = (listS2b.messages || listS2.messages || []).find((m) => m.subject === msgS1.subject && m.date === msgS1.date);
+    const contactsS2 = await httpJson(3978, '/api/contacts');
+    assert(msgS2 && msgS2.seen === true && msgS2.flagged === true, `1 台目で付けた既読と★が、同じ病院のアカウントの 2 台目に届く (実際: ${JSON.stringify(msgS2 && { seen: msgS2.seen, flagged: msgS2.flagged })})`);
+    assert(contactsS2.some((c) => c.email === 'staff-contact@example.org'), '1 台目で登録したアドレス帳も 2 台目に届く');
+    const healthS1 = await httpJson(3981, '/api/health');
+    assert(!(healthS1.accounts || []).some((a) => a.failing), '同期に IMAP を使っても、メール(POP3)の接続状態の表示は変わらない');
+    appStaff2.kill();
+    imapServer97.close();
     appStaff.kill();
 
     console.log('== 95. アプリの更新用トークン(全PC共通)と、更新できない理由の案内 ==');

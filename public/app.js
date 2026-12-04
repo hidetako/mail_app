@@ -4374,6 +4374,16 @@ function renderSyncStatus(st) {
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
   installerUpdateSupported = !!st.installerUpdate;
+  // POP3 のアカウント(病院のメールなど)が、PC 間の同期に使えているか
+  for (const p of st.pop3Sync || []) {
+    if (p.ok) lines.push(`🔗 ${p.email}: このメールサーバーは IMAP にも対応しているので、PC 間の同期に使っています(${p.host}:${p.port})`);
+    else if (p.checkedAt) {
+      lines.push(
+        `ℹ️ ${p.email}: このメールサーバーには IMAP で入れなかったため、このアカウントだけでは PC 間で同期できません` +
+          ((st.syncVia || []).length ? '(ほかのアカウント経由で同期しています)' : '(メールは各 PC に届きますが、既読・下書き・アドレス帳は PC ごとになります)')
+      );
+    }
+  }
   if (st.update?.installer) {
     const ins = st.update.installer;
     const when = fmtSyncTime(ins.doneAt || ins.at);

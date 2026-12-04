@@ -453,11 +453,24 @@ async function smtpAuthFor(account) {
 
 // ---- IMAP 接続 ----
 
-async function createImapClient(account) {
+// POP3 のアカウントでも、同じメールサーバーが IMAP に対応していれば、PC 間の同期(同期データの置き場)にだけ
+// IMAP を使う(メールの受信は POP3 のまま)。その接続先(見つかっていれば account.syncImap)
+function syncEndpoint(account) {
+  if (!account) return null;
+  if ((account.type || 'imap') !== 'pop3') return account.imap;
+  return account.syncImap && account.syncImap.host ? account.syncImap : null;
+}
+// 同期の置き場として使えるアカウントか
+const canSyncVia = (a) => Boolean(a && a.pass && syncEndpoint(a));
+
+async function createImapClient(account, endpoint) {
+  const ep = endpoint || syncEndpoint(account) || account.imap;
   const client = new ImapFlow({
-    host: account.imap.host,
-    port: account.imap.port,
-    secure: account.imap.secure !== false,
+    host: ep.host,
+    port: ep.port,
+    secure: ep.secure !== false,
+    // 暗号化なしの口(143)でも、必ず STARTTLS で暗号化してから入る指定(受信が暗号化ありのアカウント用)
+    ...(ep.starttls ? { doSTARTTLS: true } : {}),
     auth: await imapAuthFor(account),
     logger: false,
     // 応答が来なくなった接続(スリープ復帰後など)をいつまでも待たない。
@@ -470,6 +483,8 @@ async function createImapClient(account) {
   });
   // 使い終わった後に届く切断・タイムアウトの通知でプロセスが落ちないように(どの用途の接続でも)
   client.on('error', () => {});
+  // 同期データを置くフォルダ(サーバーによっては「INBOX.」の下にしか作れない)
+  client.syncMailbox = ep.mailbox || SYNC_MAILBOX;
   return client;
 }
 
@@ -710,9 +725,11 @@ app.get('/api/health', (req, res) => {
 
 async function withImapAccount(account, fn, lane = 'main') {
   try {
+    // (POP3 のアカウントの IMAP は同期専用。その成否でメールの接続状態(画面の「接続できません」)は変えない)
+    const viaSyncOnly = (account.type || 'imap') === 'pop3';
     const client = await pooledImapClient(account, lane);
     const r = await fn(client, account);
-    noteAccountOk(account);
+    if (!viaSyncOnly) noteAccountOk(account);
     return r;
   } catch (err) {
     // アプリ由来のエラー(404など)はそのまま。接続切れの可能性だけ張り直して1回再試行
@@ -721,10 +738,10 @@ async function withImapAccount(account, fn, lane = 'main') {
     try {
       const client = await pooledImapClient(account, lane);
       const r = await fn(client, account);
-      noteAccountOk(account);
+      if ((account.type || 'imap') !== 'pop3') noteAccountOk(account);
       return r;
     } catch (err2) {
-      if (!err2.status) noteAccountFailure(account, err2);
+      if (!err2.status && (account.type || 'imap') !== 'pop3') noteAccountFailure(account, err2);
       throw err2;
     }
   }
@@ -2270,7 +2287,7 @@ async function loginProofFor(account) {
 
 // 受け取った証明を確かめる(本物なら true)
 async function verifyLoginProof(proof, config) {
-  const acc = config.accounts.find((a) => accountSyncKey(a) === proof?.account && !isPop3(a));
+  const acc = config.accounts.find((a) => accountSyncKey(a) === proof?.account && syncEndpoint(a));
   if (!acc) return false;
   if (proof.type === 'oauth') {
     const { clientId } = oauthClient(config);
@@ -2350,7 +2367,7 @@ function scheduleSyncPush() {
 // (どれか1つでも共通のアカウントがあれば同期が成立する)
 function getSyncAccounts() {
   const config = loadConfig();
-  return config.accounts.filter((a) => a.pass && !isPop3(a));
+  return config.accounts.filter(canSyncVia);
 }
 
 // 同期メールから設定データ(JSON)を取り出す。
@@ -2372,11 +2389,12 @@ function parseSyncDoc(parsed) {
 const syncDocCache = new Map(); // cacheKey → { uid, date, messageId, json, legacy }
 async function fetchRemoteSyncDoc(client, cacheKey) {
   let lock;
-  setSyncStage(`${SYNC_MAILBOX} フォルダを開く`);
+  const box = client.syncMailbox || SYNC_MAILBOX;
+  setSyncStage(`${box} フォルダを開く`);
   try {
-    lock = await client.getMailboxLock(SYNC_MAILBOX);
+    lock = await client.getMailboxLock(box);
   } catch (e) {
-    setSyncStage(`${SYNC_MAILBOX} フォルダを開けない (${e.message})`);
+    setSyncStage(`${box} フォルダを開けない (${e.message})`);
     return { doc: null, uids: [], latestUid: 0, latestDate: 0, legacy: false }; // フォルダ未作成
   }
   try {
@@ -2439,7 +2457,100 @@ async function fetchRemoteSyncDoc(client, cacheKey) {
 const SYNC_PULL_TIMEOUT_MS = Number(process.env.SYNC_PULL_TIMEOUT_MS) || 120 * 1000;
 let pullRemoteSeen = null; // 今回の取り込みで見た同期データのうち最新のもの
 
+// ---- POP3 のアカウント(病院のメールなど)を、PC 間の同期にも使えるようにする ----
+// 同期データの置き場には IMAP のフォルダが要る。POP3 でつないでいるアカウントでも、同じメールサーバーが
+// IMAP に対応していることは多い(お名前メールなど)。同じ ID とパスワードで IMAP に入れるかを自動で確かめ、
+// 入れればそこを同期の置き場にする(メールの受信は POP3 のまま変えない)。
+// 見つからなければ、そのアカウントだけでは PC 間で同期できない(「同期の状況」に理由を出す)
+const SYNC_IMAP_RECHECK_MS = 7 * 24 * 3600 * 1000;
+function syncImapCandidates(account) {
+  const host = String(account.imap?.host || '');
+  const email = String(account.email || account.user || '').toLowerCase();
+  const preset = ORG_PRESETS.find((o) => email.endsWith(`@${o.domain}`));
+  const list = (preset?.syncImap || []).map((c) => ({ host: c.host, port: Number(c.port), secure: c.secure !== false }));
+  const hosts = [host];
+  const alt = host.replace(/^pop3?(\d*)\./i, 'imap$1.'); // pop4.example.jp → imap4.example.jp
+  if (alt !== host) hosts.push(alt);
+  // 受信(POP3)を暗号化ありでつないでいるアカウントでは、IMAP も暗号化できるときだけ使う
+  // (同期のためにパスワードを暗号化なしで流すことはしない)。受信が暗号化なしなら、同じ条件で試す
+  const popEncrypted = account.imap?.secure !== false;
+  for (const h of hosts.filter(Boolean)) {
+    list.push({ host: h, port: 993, secure: true });
+    list.push({ host: h, port: 143, secure: false, ...(popEncrypted ? { starttls: true } : {}) });
+  }
+  const seen = new Set();
+  return list.filter((c) => c.host && c.port && !seen.has(`${c.host}:${c.port}`) && seen.add(`${c.host}:${c.port}`));
+}
+async function probeSyncImap(account) {
+  const tried = [];
+  for (const c of syncImapCandidates(account)) {
+    let client = null;
+    try {
+      client = await createImapClient(account, c);
+      await Promise.race([
+        client.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('時間内に応答がありません')), 12 * 1000)),
+      ]);
+      // 同期データのフォルダを作って開けるか(サーバーによっては「INBOX.」の下にしか作れない)
+      let mailbox = SYNC_MAILBOX;
+      const open = async (path) => {
+        await client.mailboxCreate(path).catch(() => {});
+        const lock = await client.getMailboxLock(path);
+        lock.release();
+      };
+      try {
+        await open(mailbox);
+      } catch {
+        mailbox = `${client.namespace?.prefix || 'INBOX.'}${SYNC_MAILBOX}`;
+        await open(mailbox);
+      }
+      await client.logout().catch(() => {});
+      return { ok: true, host: c.host, port: c.port, secure: c.secure, mailbox, ...(c.starttls ? { starttls: true } : {}) };
+    } catch (e) {
+      tried.push(`${c.host}:${c.port} ${String(e.responseText || e.message || e).slice(0, 80)}`);
+      try {
+        client?.close();
+      } catch {}
+    }
+  }
+  return { ok: false, error: tried.join(' / ') || '候補がありません' };
+}
+let syncImapProbing = false;
+async function ensureSyncImapProbes() {
+  if (syncImapProbing) return;
+  syncImapProbing = true;
+  try {
+    const need = loadConfig().accounts.filter((a) => {
+      if (!isPop3(a) || !a.pass) return false;
+      const p = a.syncImapProbe;
+      if (!p || p.passTs !== (a.passTs || 0)) return true; // まだ確かめていない / パスワードが変わった
+      return !a.syncImap && Date.now() - (p.at || 0) > SYNC_IMAP_RECHECK_MS; // 使えなかったものは週 1 回確かめ直す
+    });
+    for (const a of need) {
+      const r = await probeSyncImap(a);
+      const config = loadConfig();
+      const cur = config.accounts.find((x) => x.id === a.id);
+      if (!cur) continue;
+      if (r.ok) cur.syncImap = { host: r.host, port: r.port, secure: r.secure, mailbox: r.mailbox, ...(r.starttls ? { starttls: true } : {}) };
+      else delete cur.syncImap;
+      cur.syncImapProbe = { at: Date.now(), ok: r.ok, passTs: cur.passTs || 0, error: r.ok ? '' : r.error };
+      saveConfig(config);
+      console.log(
+        r.ok
+          ? `設定同期: ${cur.email || cur.user} のサーバーは IMAP に対応しています(${r.host}:${r.port})。PC 間の同期に使います`
+          : `設定同期: ${cur.email || cur.user} のサーバーには IMAP で入れませんでした(このアカウントだけでは PC 間で同期できません): ${r.error}`
+      );
+      if (r.ok) scheduleSyncPush();
+    }
+  } catch (e) {
+    console.log(`設定同期: IMAP の確認に失敗しました(${e.message})`);
+  } finally {
+    syncImapProbing = false;
+  }
+}
+
 async function syncPull() {
+  await ensureSyncImapProbes();
   const result = { changed: false, via: [], errors: [] };
   // 前回の取り込みがまだ終わっていなければ重ねない(詰まったまま積み上がるのを防ぐ)。
   // ただし、あまりに長く終わらないものは見限って新しく始める
@@ -2730,7 +2841,7 @@ async function pullFromClient(client, viaAccount) {
     const undecrypted = []; // このPCの鍵では開けなかった束(中身を持っている PC がほかにある)
     const keys = new Set([...Object.keys(doc.passwords || {}), ...Object.keys(doc.passwordVariants || {})]);
     for (const key of keys) {
-      const keyAcc = config.accounts.find((a) => accountSyncKey(a) === key && a.pass && !isPop3(a));
+      const keyAcc = config.accounts.find((a) => accountSyncKey(a) === key && canSyncVia(a));
       for (const v of passwordVariants(doc, key)) {
         const bundle = keyAcc ? decryptVariant(v, secretsOf(keyAcc)) : null;
         if (bundle) {
@@ -2788,8 +2899,8 @@ async function pullFromClient(client, viaAccount) {
     const req = config.joinRequest;
     if (req && !doc.joinGrants?.[req.id]) {
       const proofAcc =
-        config.accounts.find((a) => a.pass && !isPop3(a) && isOauth(a) && !authFailing(a)) ||
-        config.accounts.find((a) => a.pass && !isPop3(a) && !authFailing(a));
+        config.accounts.find((a) => canSyncVia(a) && isOauth(a) && !authFailing(a)) ||
+        config.accounts.find((a) => canSyncVia(a) && !authFailing(a));
       const givers = Object.entries(doc.devices || {}).filter(
         ([id, d]) => id !== config.deviceId && d?.pub && (d.gives || []).some((k) => req.missing.includes(k))
       );
@@ -2949,7 +3060,7 @@ async function syncPushOnce() {
 
 async function pushToClient(client, account) {
   {
-    await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
+    await client.mailboxCreate(client.syncMailbox || SYNC_MAILBOX).catch(() => {});
     const { doc: remoteDoc, uids: oldUids, latestUid } = await fetchRemoteSyncDoc(client, account.id);
     const config = loadConfig();
     // アカウント定義は他PC分と統合して書き戻す(他PCで追加した分を消さない)
@@ -3088,6 +3199,18 @@ async function pushToClient(client, account) {
         }
         return out;
       })(),
+      // POP3 のアカウントのサーバーが IMAP に対応しているかの確認結果(ドメインごと。中身はサーバー名とポートだけ)
+      syncImapProbes: (() => {
+        const out = { ...(remoteDoc?.syncImapProbes || {}) };
+        for (const a of config.accounts) {
+          const p = a.syncImapProbe;
+          const domain = String(a.email || a.user || '').toLowerCase().split('@')[1];
+          if (!isPop3(a) || !p || !domain) continue;
+          if (out[domain] && (out[domain].at || 0) >= p.at) continue;
+          out[domain] = { ok: p.ok, host: a.syncImap?.host || '', port: a.syncImap?.port || 0, secure: a.syncImap?.secure !== false, mailbox: a.syncImap?.mailbox || '', at: p.at, by: os.hostname(), error: p.error || '' };
+        }
+        return out;
+      })(),
       // 古い版で動いている PC の覚え書き(待っている PC の画面に「どの PC を更新すればよいか」を出すため)
       oldPeers: (() => {
         const out = {};
@@ -3135,7 +3258,7 @@ async function pushToClient(client, account) {
       const extra = oldUids.filter((u) => u !== latestUid);
       if (extra.length) {
         const trash = await findSpecialBox(client, '\\Trash');
-        const lock = await client.getMailboxLock(SYNC_MAILBOX);
+        const lock = await client.getMailboxLock(client.syncMailbox || SYNC_MAILBOX);
         try {
           if (trash) await client.messageMove(extra.join(','), trash, { uid: true });
           else await client.messageDelete(extra.join(','), { uid: true });
@@ -3169,10 +3292,10 @@ async function pushToClient(client, account) {
     })
       .compile()
       .build();
-    const appended = await client.append(SYNC_MAILBOX, raw, ['\\Seen']);
+    const appended = await client.append(client.syncMailbox || SYNC_MAILBOX, raw, ['\\Seen']);
     // Gmail が迷惑メールに分類しても、迷惑ラベルを外して隠しフォルダだけに残す
     if (appended?.uid && client.capabilities?.has('X-GM-EXT-1')) {
-      const lock = await client.getMailboxLock(SYNC_MAILBOX);
+      const lock = await client.getMailboxLock(client.syncMailbox || SYNC_MAILBOX);
       try {
         await client.messageFlagsRemove(String(appended.uid), ['\\Spam'], { uid: true, useLabels: true });
       } catch {
@@ -3185,7 +3308,7 @@ async function pushToClient(client, account) {
     // ゴミ箱へ移動すれば本当に消える(30日後に自動削除)
     if (oldUids.length) {
       const trash = await findSpecialBox(client, '\\Trash');
-      const lock = await client.getMailboxLock(SYNC_MAILBOX);
+      const lock = await client.getMailboxLock(client.syncMailbox || SYNC_MAILBOX);
       try {
         if (trash) await client.messageMove(oldUids.join(','), trash, { uid: true });
         else await client.messageDelete(oldUids.join(','), { uid: true });
@@ -3288,6 +3411,18 @@ app.get('/api/sync/status', (req, res) => {
     update: readUpdateStatus(),
     // 通常の更新(git)ができなくても、インストーラーを自動で取ってきて入れ直せる PC か
     installerUpdate: require('./lib/installer-update').supported(__dirname),
+    // 同期の置き場に使っているアカウントと、POP3 のアカウントが同期に使えるかどうか
+    syncVia: getSyncAccounts().map((a) => a.email || a.user),
+    pop3Sync: loadConfig()
+      .accounts.filter((a) => isPop3(a) && a.pass)
+      .map((a) => ({
+        email: a.email || a.user,
+        ok: Boolean(a.syncImap),
+        host: a.syncImap?.host || '',
+        port: a.syncImap?.port || 0,
+        checkedAt: a.syncImapProbe?.at || 0,
+        error: a.syncImapProbe?.error || '',
+      })),
   });
 });
 
