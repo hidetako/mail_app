@@ -53,6 +53,9 @@ jobs:
           $changed = & $git -C $dir status --porcelain --untracked-files=no
           if ($changed) { Write-Error "インストール直後に変更扱いのファイルがあります(更新を取り込めない): $changed"; exit 1 }
           & $git -C $dir remote get-url origin
+      - name: アプリ内の更新だけで入れ直せることを確認(自動更新の部品が無い PC を再現)
+        shell: pwsh
+        run: pwsh -NoProfile -File test/installer-selfupdate.ps1 -Dir (Join-Path $env:RUNNER_TEMP 'mailapp-install-test') -Dist dist
       - name: タグとリリースを作成
         shell: pwsh
         env:
@@ -64,20 +67,24 @@ jobs:
           # 「最新版(latest)」の印はメインのリリースに残す
           if ($env:GITHUB_REF_NAME -eq 'staff') {
             $ver = (Get-Content package.json | ConvertFrom-Json).version
-            $src = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
-            $fixed = Join-Path (Resolve-Path dist) 'MailApp-Staff-Setup.exe'
-            Copy-Item $src.FullName $fixed -Force
+            # 組み立てのときに作られた、決まった名前のインストーラーとその情報(版・大きさ・SHA-256)。
+            # アプリ内からの更新(lib/installer-update.js)もこの 2 つを見る
+            $fixed = (Resolve-Path dist/MailApp-Staff-Setup.exe).Path
+            $info = (Resolve-Path dist/MailApp-Staff-Setup.json).Path
             $title = "職員用インストーラー (v$ver)"
             $notes = 'docs/releases/staff.md'
             if (-not (Test-Path $notes)) { Set-Content -Path (Join-Path $env:RUNNER_TEMP 'staff.md') -Value "職員用 v$ver" -Encoding utf8; $notes = Join-Path $env:RUNNER_TEMP 'staff.md' }
             gh release view staff-installer 2>$null
             if ($LASTEXITCODE -eq 0) {
+              # インストーラー → 情報 の順に入れ替える(情報が先に新しくなると、中身の確認が合わない時間ができる)
               gh release upload staff-installer $fixed --clobber
               if ($LASTEXITCODE -ne 0) { Write-Error 'インストーラーを入れ替えられませんでした'; exit 1 }
+              gh release upload staff-installer $info --clobber
+              if ($LASTEXITCODE -ne 0) { Write-Error 'インストーラーの情報を入れ替えられませんでした'; exit 1 }
               gh release edit staff-installer --title $title --notes-file $notes --latest=false
               gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/staff-installer" -f sha=$env:GITHUB_SHA -F force=true | Out-Null
             } else {
-              gh release create staff-installer $fixed --target $env:GITHUB_SHA --title $title --notes-file $notes --latest=false
+              gh release create staff-installer $fixed $info --target $env:GITHUB_SHA --title $title --notes-file $notes --latest=false
               if ($LASTEXITCODE -ne 0) { Write-Error 'リリースを作れませんでした'; exit 1 }
             }
             exit 0
@@ -86,8 +93,13 @@ jobs:
           if ($LASTEXITCODE -eq 0) { Write-Host "リリース $env:TAG は既にあります"; exit 0 }
           $notes = "docs/releases/$env:TAG.md"
           $exe = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+          # 版の入った名前のほかに、決まった名前(MailApp-Setup.exe)とその情報(MailApp-Setup.json)も付ける。
+          # アプリ内からの更新は「最新版」のリリースのこの 2 つを見る
+          $fixed = (Resolve-Path dist/MailApp-Setup.exe).Path
+          $info = (Resolve-Path dist/MailApp-Setup.json).Path
           if (Test-Path $notes) {
-            gh release create $env:TAG $exe.FullName --target $env:GITHUB_SHA --title $env:TAG --notes-file $notes
+            gh release create $env:TAG $exe.FullName $fixed $info --target $env:GITHUB_SHA --title $env:TAG --notes-file $notes
           } else {
-            gh release create $env:TAG $exe.FullName --target $env:GITHUB_SHA --title $env:TAG --generate-notes
+            gh release create $env:TAG $exe.FullName $fixed $info --target $env:GITHUB_SHA --title $env:TAG --generate-notes
           }
+          if ($LASTEXITCODE -ne 0) { Write-Error 'リリースを作れませんでした'; exit 1 }

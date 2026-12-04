@@ -3066,7 +3066,14 @@ app.post('/api/update/now', (req, res) => {
 });
 
 app.get('/api/sync/status', (req, res) => {
-  res.json({ ...syncStatus, hostname: os.hostname(), version: APP_VERSION, update: readUpdateStatus() });
+  res.json({
+    ...syncStatus,
+    hostname: os.hostname(),
+    version: APP_VERSION,
+    update: readUpdateStatus(),
+    // 通常の更新(git)ができなくても、インストーラーを自動で取ってきて入れ直せる PC か
+    installerUpdate: require('./lib/installer-update').supported(__dirname),
+  });
 });
 
 // 手動同期(受信→送信)

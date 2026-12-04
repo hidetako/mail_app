@@ -4287,7 +4287,11 @@ function fmtSyncTime(ts) {
 
 // 更新できない理由を、何をすればよいかの形で言い直す
 const UPDATE_TOKEN_HINT = '「⚙️ アカウント設定」の「アプリの更新」に GitHub の読み取り用トークンを入れてください(全PC共通・1回だけ)';
+let installerUpdateSupported = false; // このPCは、インストーラーを自動で取ってきて入れ直せるか(本体が知らせる)
 function explainUpdateProblem(result, error) {
+  if ((result === 'disabled' || result === 'no-git') && installerUpdateSupported) {
+    return 'このPCには通常の更新の部品が入っていませんが、「今すぐ更新」を押すとアプリが自分でインストーラーを取ってきて入れ直します(画面を閉じて放置している間にも自動で行います。設定やメールはそのまま残ります)';
+  }
   if (result === 'disabled' || result === 'no-git') {
     return 'このPCはインストーラーの古い版で入れたため、自動更新の仕組みが入っていません。GitHub のリリースから最新のインストーラーを 1 回だけ入れ直してください(設定やメールはそのまま残ります)';
   }
@@ -4338,11 +4342,25 @@ function renderSyncStatus(st) {
   }
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
+  installerUpdateSupported = !!st.installerUpdate;
+  if (st.update?.installer) {
+    const ins = st.update.installer;
+    const when = fmtSyncTime(ins.doneAt || ins.at);
+    lines.push(
+      ins.state === 'done'
+        ? `🧰 インストーラーでの入れ直し(${when}): v${ins.from || '?'} → v${ins.version} に更新しました`
+        : ins.state === 'failed'
+          ? `⚠️ インストーラーでの入れ直し(${when})に失敗: ${ins.error || '理由不明'}(「今すぐ更新」でもう一度試せます)`
+          : `🧰 インストーラーで v${ins.from || '?'} → v${ins.version} に入れ直しています(${when} 開始)`
+    );
+  }
   if (st.update?.startup) {
     const su = st.update.startup;
     const when = fmtSyncTime(su.at);
     lines.push(
-      su.result === 'updated'
+      su.result === 'installing'
+        ? `🚀 更新(${when}): インストーラーで v${su.from || '?'} → v${su.version} に入れ直しています`
+        : su.result === 'updated'
         ? `🚀 起動時の更新確認(${when}): v${su.from || '?'} → v${su.version} に更新しました`
         : su.result === 'uptodate'
           ? `🚀 起動時の更新確認(${when}): 最新版でした(v${su.version})`
@@ -4414,6 +4432,7 @@ async function updateNow(btn) {
     btn.textContent = label;
   };
   let updating = false; // 監視役が「更新した」と記録した(立ち上げ直し待ち)
+  let installing = false; // 通常の更新ができず、インストーラーで入れ直している(数分かかる)
   const poll = setInterval(async () => {
     try {
       const v = (await api('/api/config')).version;
@@ -4427,8 +4446,14 @@ async function updateNow(btn) {
         // 監視役の記録(startup.manual)で結果を見分ける: 最新版/失敗ならここで終わる
         const st = await api('/api/sync/status');
         const su = st.update?.startup;
+        const ins = st.update?.installer;
+        if (!installing && ins && ins.at >= started - 10000 && (ins.state === 'downloading' || ins.state === 'installing')) {
+          installing = true;
+          btn.textContent = '⬇ 入れ直しています…';
+          toast(`通常の更新ができないため、インストーラーで v${ins.version} に入れ直しています。数分で自動的に新しい版になります(このままお待ちください。設定やメールはそのまま残ります)`, { ms: 60000 });
+        }
         if (su?.manual && su.at >= started - 10000) {
-          if (su.result === 'updated') updating = true;
+          if (su.result === 'updated' || su.result === 'installing') updating = true;
           else {
             clearInterval(poll);
             restore();
@@ -4441,10 +4466,14 @@ async function updateNow(btn) {
     } catch {
       // 立ち上げ直し中は応答が無い。待つ
     }
-    if (Date.now() - started > 3 * 60 * 1000) {
+    if (Date.now() - started > (installing ? 15 : 3) * 60 * 1000) {
       clearInterval(poll);
       restore();
-      toast('⚠️ 3分たっても版が変わりません。アプリのフォルダの mailapp-start.log を確認してください');
+      toast(
+        installing
+          ? '⚠️ 15分たっても入れ直しが終わりません。しばらくしてからもう一度「今すぐ更新」を押してください(設定画面の「同期の状況」に理由が出ます)'
+          : '⚠️ 3分たっても版が変わりません。アプリのフォルダの mailapp-start.log を確認してください'
+      );
     }
   }, 3000);
 }

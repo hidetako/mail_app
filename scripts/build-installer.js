@@ -121,7 +121,22 @@ function buildInstaller() {
   const out = path.join(dist, `MailApp-Setup-${version}.exe`);
   if (!fs.existsSync(out)) throw new Error('インストーラーが作られませんでした');
   log(`完成: ${out} (${Math.round(fs.statSync(out).size / 1024 / 1024)} MB)`);
+  writeManifest(out);
   return out;
+}
+
+// アプリ内からの更新(lib/installer-update.js)用に、決まった名前の写しと、その情報(版・大きさ・SHA-256)を作る。
+// リリースには「版の入った名前」「決まった名前」「情報」の 3 つを付ける。アプリは先に情報を見て、
+// 新しい版のときだけ決まった名前のインストーラーを取り、SHA-256 が合うことを確かめてから動かす。
+// 職員用のブランチ(org-presets.json がある)は名前を MailApp-Staff-Setup にする
+function writeManifest(out) {
+  const base = fs.existsSync(path.join(root, 'org-presets.json')) ? 'MailApp-Staff-Setup' : 'MailApp-Setup';
+  const fixed = path.join(dist, `${base}.exe`);
+  fs.copyFileSync(out, fixed);
+  const buf = fs.readFileSync(fixed);
+  const manifest = { version, size: buf.length, sha256: require('crypto').createHash('sha256').update(buf).digest('hex') };
+  fs.writeFileSync(path.join(dist, `${base}.json`), JSON.stringify(manifest) + '\n');
+  log(`アプリ内更新用: ${base}.exe / ${base}.json (sha256 ${manifest.sha256.slice(0, 12)}…)`);
 }
 
 (function main() {

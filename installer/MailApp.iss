@@ -38,9 +38,10 @@ Name: "desktopicon"; Description: "デスクトップにアイコンを作る"; 
 Name: "startup"; Description: "Windows の起動時にメールアプリを自動で立ち上げる(画面は開かず裏で動く)"; GroupDescription: "自動起動:"; Flags: unchecked
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion overwritereadonly uninsremovereadonly
 ; 自動更新に使う .git(Windows では隠しフォルダなのでワイルドカードから漏れる。明示して入れる)
-Source: "{#StageDir}\.git\*"; DestDir: "{app}\.git"; Flags: recursesubdirs createallsubdirs ignoreversion
+; (git は .git の中のファイルを読み取り専用にすることがある。上書きインストールで確認を出さずに置き換える)
+Source: "{#StageDir}\.git\*"; DestDir: "{app}\.git"; Flags: recursesubdirs createallsubdirs ignoreversion overwritereadonly uninsremovereadonly
 
 [Icons]
 Name: "{autoprograms}\シンプル同期メール"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\MailApp.ico"; Comment: "メールアプリを開く"
@@ -51,6 +52,9 @@ Name: "{userstartup}\シンプル同期メール"; Filename: "{sys}\wscript.exe"
 
 [Run]
 Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"""; WorkingDir: "{app}"; Description: "メールアプリを今すぐ開く"; Flags: postinstall nowait skipifsilent
+; アプリ自身が画面なしで入れ直したとき(/RELAUNCH=1)は、終わったらアプリを起動し直す。
+; /RELAUNCHARGS には起動の仕方が入る(quiet = 画面は開かない、lan = LAN モード)
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\MailApp-App.vbs"" {param:RELAUNCHARGS}"; WorkingDir: "{app}"; Flags: nowait; Check: RelaunchRequested
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c ""{app}\MailApp-Stop.bat"""; WorkingDir: "{app}"; Flags: runhidden; RunOnceId: "StopMailApp"
@@ -73,6 +77,12 @@ begin
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
   Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(2000);
+end;
+
+{ アプリ自身による入れ直し(lib/installer-update.js が /RELAUNCH=1 を付けて動かす)か }
+function RelaunchRequested(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
