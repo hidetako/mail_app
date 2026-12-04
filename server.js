@@ -297,6 +297,8 @@ function accountSummary(a) {
 const GOOGLE_AUTH_URL = process.env.GOOGLE_OAUTH_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = process.env.GOOGLE_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
 const GOOGLE_TOKENINFO_URL = process.env.GOOGLE_OAUTH_TOKENINFO_URL || 'https://oauth2.googleapis.com/tokeninfo';
+// Google が ID トークンに付ける署名を確かめるための公開鍵の置き場所
+const GOOGLE_CERTS_URL = process.env.GOOGLE_OAUTH_CERTS_URL || 'https://www.googleapis.com/oauth2/v3/certs';
 const OAUTH_SCOPES = 'https://mail.google.com/ openid email';
 const oauthPending = new Map(); // state → { accountId, verifier, createdAt }
 const oauthTokens = new Map(); // accountId → { accessToken, expiresAt, refreshToken }
@@ -380,9 +382,62 @@ async function getAccessToken(account) {
     accessToken: json.access_token,
     expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
     refreshToken: account.pass,
+    // Google の署名つきの「このアカウントでログインした」という証(パスワードの受け渡しの証明に使う)
+    idToken: json.id_token || (cached && cached.refreshToken === account.pass ? cached.idToken : '') || '',
   };
   oauthTokens.set(account.id, entry);
   return entry.accessToken;
+}
+
+// Google の署名つきの ID トークン(無ければ取り直す)。取れなければ空文字
+async function getIdToken(account) {
+  await getAccessToken(account);
+  let entry = oauthTokens.get(account.id);
+  if (!entry?.idToken) {
+    oauthTokens.delete(account.id); // 手元に無ければ、更新トークンでもう一度もらう
+    await getAccessToken(account);
+    entry = oauthTokens.get(account.id);
+  }
+  return entry?.idToken || '';
+}
+
+// ID トークン(JWT)が本物かを、Google の公開鍵で確かめる。本物なら中身(claims)を、違えば null を返す。
+// 有効期限(1 時間)は見ない: 「いつ・どのアカウントで・どのアプリからログインしたか」を Google が署名した事実は
+// 期限が過ぎても変わらないので、発行時刻(iat)が maxAgeMs 以内なら証明として受け入れる
+let googleCerts = { at: 0, keys: [] };
+async function googleCertFor(kid) {
+  const find = () => googleCerts.keys.find((k) => k.kid === kid);
+  if (find() && Date.now() - googleCerts.at < 6 * 3600 * 1000) return find();
+  try {
+    const r = await fetch(GOOGLE_CERTS_URL, { signal: AbortSignal.timeout(15 * 1000) });
+    if (r.ok) googleCerts = { at: Date.now(), keys: (await r.json()).keys || [] };
+  } catch {}
+  return find() || null;
+}
+async function verifyGoogleIdToken(idToken, { clientId, email, maxAgeMs }) {
+  try {
+    const [h, p, sig] = String(idToken || '').split('.');
+    if (!h || !p || !sig) return null;
+    const header = JSON.parse(Buffer.from(h, 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const jwk = await googleCertFor(header.kid);
+    if (!jwk) return null;
+    const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    if (!crypto.verify('RSA-SHA256', Buffer.from(`${h}.${p}`), key, Buffer.from(sig, 'base64url'))) return null;
+    const iat = Number(claims.iat) * 1000;
+    const ok =
+      ['https://accounts.google.com', 'accounts.google.com'].includes(claims.iss) &&
+      claims.aud === clientId &&
+      String(claims.email || '').toLowerCase() === String(email || '').toLowerCase() &&
+      (claims.email_verified === true || claims.email_verified === 'true') &&
+      iat > 0 &&
+      iat <= Date.now() + 5 * 60 * 1000 &&
+      Date.now() - iat <= maxAgeMs;
+    return ok ? claims : null;
+  } catch {
+    return null;
+  }
 }
 
 // 接続用の認証情報(パスワード方式ならそのまま、OAuth ならアクセストークン)
@@ -2204,7 +2259,12 @@ function deviceKeyOf(config) {
 
 // このPCが持つ、そのアカウントにログインできる証明(依頼に付ける)
 async function loginProofFor(account) {
-  if (isOauth(account)) return { account: accountSyncKey(account), type: 'oauth', accessToken: await getAccessToken(account) };
+  if (isOauth(account)) {
+    // アクセストークン(1 時間有効)に加えて、署名つきの ID トークンも付ける。
+    // 受け取る PC と渡す PC が同時に動いているとは限らない(家と職場の PC など)。アクセストークンだけだと、
+    // 渡す PC が 1 時間以上あとに動き出したときに確かめられず、いつまでも渡せなかった
+    return { account: accountSyncKey(account), type: 'oauth', accessToken: await getAccessToken(account), idToken: await getIdToken(account).catch(() => '') };
+  }
   return { account: accountSyncKey(account), type: 'password', pass: account.pass };
 }
 
@@ -2214,21 +2274,31 @@ async function verifyLoginProof(proof, config) {
   if (!acc) return false;
   if (proof.type === 'oauth') {
     const { clientId } = oauthClient(config);
-    if (!clientId || !proof.accessToken) return false;
-    try {
-      const r = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(proof.accessToken)}`, {
-        signal: AbortSignal.timeout(15 * 1000),
-      });
-      if (!r.ok) return false;
-      const info = await r.json();
-      return (
-        (info.aud === clientId || info.azp === clientId) &&
-        String(info.email || '').toLowerCase() === proof.account &&
-        Number(info.expires_in || 0) > 0
-      );
-    } catch {
-      return false;
+    if (!clientId) return false;
+    // (1) アクセストークンを Google に照合する(発行から 1 時間以内なら通る)
+    if (proof.accessToken) {
+      try {
+        const r = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(proof.accessToken)}`, {
+          signal: AbortSignal.timeout(15 * 1000),
+        });
+        if (r.ok) {
+          const info = await r.json();
+          if (
+            (info.aud === clientId || info.azp === clientId) &&
+            String(info.email || '').toLowerCase() === proof.account &&
+            Number(info.expires_in || 0) > 0
+          ) {
+            return true;
+          }
+        }
+      } catch {}
     }
+    // (2) 署名つきの ID トークンを Google の公開鍵で確かめる。期限が切れていても、依頼の有効期間内に
+    //     発行されたものなら受け入れる(PC が同時に動いていなくても、あとから動き出した PC が渡せるように)
+    if (proof.idToken) {
+      return Boolean(await verifyGoogleIdToken(proof.idToken, { clientId, email: proof.account, maxAgeMs: JOIN_TTL_MS }));
+    }
+    return false;
   }
   if (proof.type === 'password' && proof.pass) {
     try {
@@ -2705,7 +2775,7 @@ async function pullFromClient(client, viaAccount) {
       );
       const have = Object.keys(req.proofs || {});
       // (証明は 10 分ごとに作り直す。渡す側が確かめそこねても、新しい証明で自動的にやり直せるように)
-      const stale = !req.proofsAt || Date.now() - req.proofsAt > 10 * 60 * 1000;
+      const stale = !req.proofsAt || Date.now() - req.proofsAt > (Number(process.env.JOIN_PROOF_REFRESH_MS) || 10 * 60 * 1000);
       if (proofAcc && givers.length && (stale || givers.some(([id]) => !have.includes(id)))) {
         try {
           const proof = await loginProofFor(proofAcc);
@@ -3436,6 +3506,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
     accessToken: json.access_token,
     expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
     refreshToken: json.refresh_token,
+    idToken: json.id_token || '',
   });
   saveConfig(config);
   pop3AuthFailedAt.delete(account.id);

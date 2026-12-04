@@ -40,11 +40,24 @@ const OAUTH_PORT = 3147;
 process.env.GOOGLE_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/auth`;
 process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
 process.env.GOOGLE_OAUTH_TOKENINFO_URL = `http://127.0.0.1:${OAUTH_PORT}/tokeninfo`;
+process.env.GOOGLE_OAUTH_CERTS_URL = `http://127.0.0.1:${OAUTH_PORT}/certs`;
 process.env.GITHUB_API_URL = `http://127.0.0.1:${OAUTH_PORT}/gh`; // 更新用トークンの確認先(モック)
 const OAUTH3 = 'oauth3@example.net'; // §94 用の Google アカウント(アクセストークンも別)
 const OAUTH3_TOKEN = 'tok-3';
 const accessTokenFor = (email) => (email === OAUTH3 ? OAUTH3_TOKEN : OAUTH_TOKEN);
 const oauthMock = { email: OAUTH_USER, revoked: false, expiresIn: 1, codes: new Map(), refreshCount: 0, lastAuth: null, issued: new Set(), n: 0, rtEmail: new Map(), tokeninfoFail: false };
+// 本物の Google と同じく、署名つきの ID トークン(JWT)を出す。発行先(aud)と発行時刻は場面ごとに変えられる
+oauthMock.key = require('crypto').generateKeyPairSync('rsa', { modulusLength: 2048 });
+oauthMock.idTokenAud = 'test-client';
+oauthMock.idTokenAgeMs = 0;
+function signIdToken(email) {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const iat = Math.floor((Date.now() - oauthMock.idTokenAgeMs) / 1000);
+  const head = b64({ alg: 'RS256', kid: 'test-key-1', typ: 'JWT' });
+  const body = b64({ iss: 'https://accounts.google.com', aud: oauthMock.idTokenAud, email, email_verified: true, iat, exp: iat + 3600 });
+  const sig = require('crypto').sign('RSA-SHA256', Buffer.from(`${head}.${body}`), oauthMock.key.privateKey).toString('base64url');
+  return `${head}.${body}.${sig}`;
+}
 function startOauthMock() {
   const crypto = require('crypto');
   const server = http.createServer((req, res) => {
@@ -66,6 +79,10 @@ function startOauthMock() {
       // GitHub の代わり: 読み取り用トークンが正しければ 200
       return req.headers.authorization === 'Bearer github_pat_good' ? json({ private: true }) : json({ message: 'Bad credentials' }, 401);
     }
+    if (u.pathname === '/certs') {
+      // Google の署名の公開鍵の置き場所の代わり
+      return json({ keys: [{ ...oauthMock.key.publicKey.export({ format: 'jwk' }), kid: 'test-key-1', alg: 'RS256', use: 'sig' }] });
+    }
     if (u.pathname === '/tokeninfo') {
       // Google のトークン照合の代わり: 発行先(aud)とアカウントを返す
       const t = u.searchParams.get('access_token');
@@ -84,7 +101,7 @@ function startOauthMock() {
           if (!c) return json({ error: 'invalid_grant' }, 400);
           const expect = crypto.createHash('sha256').update(p.get('code_verifier') || '').digest('base64url');
           if (expect !== c.challenge) return json({ error: 'invalid_grant', error_description: 'PKCE mismatch' }, 400);
-          const idToken = 'h.' + Buffer.from(JSON.stringify({ email: oauthMock.email })).toString('base64url') + '.s';
+          const idToken = signIdToken(oauthMock.email);
           // 本物の Google と同じく、ログインのたびに別の更新トークンを発行する(PC ごとに違う)
           const rt = `rt-${++oauthMock.n}`;
           oauthMock.issued.add(rt);
@@ -94,7 +111,7 @@ function startOauthMock() {
         if (p.get('grant_type') === 'refresh_token') {
           oauthMock.refreshCount++;
           if (oauthMock.revoked || !oauthMock.issued.has(p.get('refresh_token'))) return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400);
-          return json({ access_token: accessTokenFor(oauthMock.rtEmail.get(p.get('refresh_token'))), expires_in: oauthMock.expiresIn, token_type: 'Bearer' });
+          return json({ access_token: accessTokenFor(oauthMock.rtEmail.get(p.get('refresh_token'))), expires_in: oauthMock.expiresIn, token_type: 'Bearer', id_token: signIdToken(oauthMock.rtEmail.get(p.get('refresh_token'))) });
         }
         json({ error: 'unsupported_grant_type' }, 400);
       });
@@ -6411,10 +6428,10 @@ async function imapCheck(fn) {
     });
     await new Promise((r) => imapServer3.listen(IMAP3_PORT, '127.0.0.1', () => r()));
     const srv3 = { imap: { host: '127.0.0.1', port: IMAP3_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } };
-    const mkPc = async (name, port) => {
+    const mkPc = async (name, port, extraEnv = {}) => {
       const dir = path.join(tmp, name);
       fs.mkdirSync(path.join(dir, 'home'), { recursive: true });
-      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', JOIN_REPUBLISH_MS: '1', JOIN_MANUAL_AFTER_MS: '0', JOIN_VERIFY_RETRY_MS: '0' });
+      return startApp({ PORT: String(port), DATA_DIR: dir, HOME: path.join(dir, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', JOIN_REPUBLISH_MS: '1', JOIN_MANUAL_AFTER_MS: '0', JOIN_VERIFY_RETRY_MS: '0', ...extraEnv });
     };
     const login94 = async (port, accountId) => {
       oauthMock.email = OAUTH3;
@@ -6517,6 +6534,8 @@ async function imapCheck(fn) {
     const hL2 = await httpJson(3985, '/api/health');
     assert((hL2.join?.requests || []).length === 0 && (await hasPass94(3985, U3B)) && (await hasPass94(3985, OAUTH3)), 'PC1 の「許可」は消え、PC1 はそのまま全部使える');
     // 証明が確かめられない依頼(Google が本物と認めない等)は自動では渡さず、画面の「許可/拒否」に回る
+    // (ここでは、別のアプリ向けに発行されたログインの証を持ってきた場合を再現する)
+    oauthMock.idTokenAud = 'other-client';
     const appProcN = await mkPc('pcN', 3983);
     await httpJson(3983, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
     const n1 = await httpJson(3983, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
@@ -6538,6 +6557,7 @@ async function imapCheck(fn) {
     await httpJson(3983, '/api/sync/now', { method: 'POST' });
     assert(!(await hasPass94(3983, U3B)) && ((await httpJson(3985, '/api/health')).join?.requests || []).length === 0, '「拒否」した依頼には渡されず、その PC の「許可」表示も消える');
     appProcN.kill();
+    oauthMock.idTokenAud = 'test-client';
     // 古い(間違った)パスワードを持っている PC も、依頼して正しいものを受け取れる
     const appProcO = await mkPc('pcO', 3982);
     await httpJson(3982, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
@@ -6598,6 +6618,42 @@ async function imapCheck(fn) {
     await httpJson(3980, '/api/sync/now', { method: 'POST' });
     assert((await hasPass94(3980, U3B)) && (await hasPass94(3980, POP_USER)), '古い版の PC に消されたあとも、出し直して人の操作なしで届く');
     appProcW.kill();
+    // 受け取る PC と渡す PC が同時に動いていなくても届く(家と職場の PC など。人は同時に 2 か所にはいられない)。
+    // 渡す PC が動き出したときにはアクセストークン(1 時間有効)は切れているが、Google の署名つきの
+    // ID トークンなら、発行から時間がたっていても本物と確かめられる
+    {
+      const appProcT = await mkPc('pcT', 3979, { JOIN_PROOF_REFRESH_MS: '1' });
+      await httpJson(3979, '/api/oauth/google', { method: 'POST', body: JSON.stringify({ clientId: 'test-client', clientSecret: 'test-secret' }) });
+      const t1 = await httpJson(3979, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Google 3', email: OAUTH3, user: OAUTH3, auth: 'oauth', pass: '', ...srv3 }) });
+      await login94(3979, t1.account.id);
+      // 古すぎる証(依頼の有効期間 7 日より前のログイン)は受け入れない
+      oauthMock.idTokenAgeMs = 8 * 24 * 3600 * 1000;
+      await httpJson(3979, '/api/sync/now', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 2500));
+      await httpJson(3979, '/api/sync/now', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 2500));
+      oauthMock.tokeninfoFail = true; // アクセストークンは期限切れ
+      await httpJson(3985, '/api/sync/now', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 2500));
+      const docT0 = await readDoc94();
+      const reqT = Object.entries(docT0.joinRequests || {}).find(([, r]) => r.host && (r.missing || []).includes(U3B) && Object.keys(r.proofs || {}).length);
+      assert(reqT && !docT0.joinGrants?.[reqT[0]], '8 日前のログインの証では渡さない(古すぎる証は受け入れない)');
+      // 3 時間前の証(アクセストークンは切れている)なら、あとから動き出した PC が自動で渡す
+      oauthMock.tokeninfoFail = false;
+      oauthMock.idTokenAgeMs = 3 * 3600 * 1000;
+      await httpJson(3979, '/api/sync/now', { method: 'POST' }); // 証明を作り直す
+      await new Promise((r) => setTimeout(r, 2500));
+      oauthMock.idTokenAgeMs = 0;
+      oauthMock.tokeninfoFail = true; // 渡す PC が動き出したのは 3 時間後。アクセストークンはもう照合できない
+      await httpJson(3985, '/api/sync/now', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 2500));
+      oauthMock.tokeninfoFail = false;
+      const docT1 = await readDoc94();
+      assert(docT1.joinGrants?.[reqT[0]]?.auto === true, `アクセストークンが切れたあとでも、署名つきの証で確かめて自動で渡す (実際: ${JSON.stringify(Object.keys(docT1.joinGrants || {}))})`);
+      await httpJson(3979, '/api/sync/now', { method: 'POST' });
+      assert((await hasPass94(3979, U3B)) && (await hasPass94(3979, POP_USER)), '受け取る PC は、次に動いたときに人の操作なしで受け取る(2 台が同時に動いている必要はない)');
+      appProcT.kill();
+    }
     // 証明がまだ付いていない依頼には「許可」を出さない(以前は 10 分たつと人に確認を求めていた。
     // PC の間を行き来して確認コードを見比べるのは現実的でないので、証明が付くのを待って自動で渡す)
     {
