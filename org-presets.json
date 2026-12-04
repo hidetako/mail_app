@@ -6,6 +6,7 @@
     "editionLabel": "安藤病院職員用",
     "type": "pop3",
     "imap": { "host": "pop4.gmoserver.jp", "port": 110, "secure": false },
-    "smtp": { "host": "smtp4.gmoserver.jp", "port": 587, "secure": false }
+    "smtp": { "host": "smtp4.gmoserver.jp", "port": 587, "secure": false },
+    "syncImap": [{ "host": "pop4.gmoserver.jp", "port": 993, "secure": true }]
   }
 ]
