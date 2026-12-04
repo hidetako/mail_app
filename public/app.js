@@ -2741,11 +2741,11 @@ function joinWaitingReason(w) {
   }
   const hosts = d.givers.map((h) => `「${h}」`).join('・');
   if (!d.canProve) {
-    return `この PC には接続できているアカウント(Gmail など)が無いため、自動では受け取れません。10 分ほどで ${hosts} の画面に「許可」が出るので、確認コードが同じなら押してください。`;
+    return `この PC には接続できているアカウント(Gmail など)が無いため、自動では受け取れません。どれか 1 つのアカウントを接続できる状態にするか、「パスワードを入力する」で入れてください。`;
   }
   if (d.proofSent) {
     const mins = Math.max(0, Math.round((Date.now() - (d.proofsAt || Date.now())) / 60000));
-    return `${hosts} に受け渡しを頼みました(${mins} 分前)。その PC でアプリが動いていれば、数分で自動的に届きます。${mins >= 10 ? '10 分以上届かないときは、その PC の画面に「許可」が出ていないか見てください。' : ''}`;
+    return `${hosts} に受け渡しを頼みました(${mins} 分前)。その PC でアプリが動いていれば、数分で自動的に届きます。${mins >= 10 ? 'まだ届かないのは、その PC でアプリが動いていないか、スリープ中のためと思われます。動き出せば人の操作なしで届きます。' : ''}`;
   }
   return `${hosts} が持っています。受け渡しを頼む準備をしています(1〜2 分)。`;
 }
@@ -2770,8 +2770,12 @@ function renderJoinBanner() {
       <span>🔑</span><strong>このPCにまだ届いていないパスワードがあります</strong>
       <span class="join-muted">(${escapeHtml(joinNames(j.waiting.missing))})</span>
       <span class="join-why">${escapeHtml(joinWaitingReason(j.waiting))}</span>
-      <span class="join-muted">確認コード</span>
-      <span class="join-code">${escapeHtml(fmtJoinCode(j.waiting.code))}</span>
+      ${
+        // 確認コードは、ほかの PC に「許可」が出たときに見比べるためのもの。ふだんは自動で届くので出さない
+        Date.now() - (j.waiting.at || 0) > 30 * 60 * 1000
+          ? `<span class="join-muted">確認コード</span><span class="join-code">${escapeHtml(fmtJoinCode(j.waiting.code))}</span>`
+          : ''
+      }
       <button type="button" class="join-check">今すぐ確認</button>
       <button type="button" class="join-settings" title="パスワードを手で入力する場合">パスワードを入力する</button>
     </div>`);

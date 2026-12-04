@@ -2133,7 +2133,12 @@ function openJoinGrant(grant, privB64) {
 }
 
 const joinSeen = new Map(); // 他の PC からの受け渡しの依頼(自動で確かめられなかった分。画面に出す)
-const joinProofFailed = new Set(); // 証明を確かめられなかった依頼
+// 証明を確かめられなかった依頼(id → { firstAt, lastAt })。確かめ直しは自動で続ける。
+// 人に「許可」を求めるのは、長いあいだ確かめられないときだけ(PC の間を行き来して確認コードを見比べるのは
+// 現実的でないため、ふだんは人の操作なしで渡す)
+const joinProofFailed = new Map();
+const JOIN_MANUAL_AFTER_MS = process.env.JOIN_MANUAL_AFTER_MS !== undefined ? Number(process.env.JOIN_MANUAL_AFTER_MS) : 30 * 60 * 1000;
+const JOIN_VERIFY_RETRY_MS = process.env.JOIN_VERIFY_RETRY_MS !== undefined ? Number(process.env.JOIN_VERIFY_RETRY_MS) : 45 * 1000;
 // このPCが頼んだ受け渡しが、いまどこまで進んでいるか(届かない理由を画面に出すため)
 let joinDiag = null;
 // 自動の受け渡しに対応した最初の版。これより前の版は依頼を読めず、保存のたびに依頼を消してしまう
@@ -2698,7 +2703,8 @@ async function pullFromClient(client, viaAccount) {
         ([id, d]) => id !== config.deviceId && d?.pub && (d.gives || []).some((k) => req.missing.includes(k))
       );
       const have = Object.keys(req.proofs || {});
-      const stale = !req.proofsAt || Date.now() - req.proofsAt > 30 * 60 * 1000;
+      // (証明は 10 分ごとに作り直す。渡す側が確かめそこねても、新しい証明で自動的にやり直せるように)
+      const stale = !req.proofsAt || Date.now() - req.proofsAt > 10 * 60 * 1000;
       if (proofAcc && givers.length && (stale || givers.some(([id]) => !have.includes(id)))) {
         try {
           const proof = await loginProofFor(proofAcc);
@@ -2745,11 +2751,14 @@ async function pullFromClient(client, viaAccount) {
       if (!proof || proof.req !== id) continue;
       const canGive = (r.missing || []).filter((k) => hasSecretFor(config, k));
       if (!canGive.length) continue;
+      const failed = joinProofFailed.get(id);
+      if (failed && Date.now() - failed.lastAt < JOIN_VERIFY_RETRY_MS) continue; // 確かめ直しは間隔を空ける
       if (!(await verifyLoginProof(proof, config))) {
-        console.log(`設定同期: ${r.host || '別のPC'} の依頼の証明を確かめられませんでした(${proof.account})`);
-        joinProofFailed.add(id);
-        continue; // 画面の「許可」に回る
+        console.log(`設定同期: ${r.host || '別のPC'} の依頼の証明を確かめられませんでした(${proof.account})。次の同期で確かめ直します`);
+        joinProofFailed.set(id, { firstAt: failed?.firstAt || Date.now(), lastAt: Date.now() });
+        continue; // 自動で確かめ直す(長く続くときだけ、画面の「許可」に回る)
       }
+      joinProofFailed.delete(id);
       const items = secretItems(config);
       config.joinGrantsOut = { ...(config.joinGrantsOut || {}), [id]: { by: os.hostname(), at: Date.now(), auto: true, ...sealJoinGrant(items, r.pub) } };
       config.joinHandled = { ...(config.joinHandled || {}), [id]: Date.now() };
@@ -2788,8 +2797,10 @@ async function pullFromClient(client, viaAccount) {
     for (const [id, r] of Object.entries(doc.joinRequests || {})) {
       if (!r?.pub || id === config.joinRequest?.id || config.joinHandled?.[id] || Date.now() - (r.at || 0) > JOIN_TTL_MS) continue;
       const canGive = (r.missing || []).filter((k) => hasSecretFor(config, k));
-      // 画面の「許可」は、自動で渡せなかったときだけ(証明が確かめられなかった/10 分たっても証明が無い)
-      const manual = joinProofFailed.has(id) || (!r.proofs?.[config.deviceId] && Date.now() - (r.at || 0) > 10 * 60 * 1000);
+      // 画面の「許可」は最後の手段: 証明を確かめられない状態が長く続いたときだけ出す。
+      // (証明がまだ付いていない依頼は待つ。相手の PC が動いていれば、数分で証明付きに変わる)
+      const failedFor = joinProofFailed.get(id);
+      const manual = Boolean(failedFor) && Date.now() - failedFor.firstAt >= JOIN_MANUAL_AFTER_MS;
       if (canGive.length && manual && joinCode(r.pub) === r.code) joinSeen.set(id, { ...r, id, canGive, seenAt: Date.now() });
     }
     if (applied) {
