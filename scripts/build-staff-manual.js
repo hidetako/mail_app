@@ -15,7 +15,8 @@ const OUT = path.join(ROOT, 'docs', 'staff-manual.pdf');
 const APP_PORT = 3180;
 const POP3_PORT = 3181;
 const SMTP_PORT = 3182;
-const ORG = { id: 'ando-hp', domain: 'ando-hp.com', label: '病院のメール' };
+// ドメインや呼び名は、アプリが使うのと同じ設定(org-presets.json)から取る
+const ORG = (({ id, domain, label, editionLabel }) => ({ id, domain, label, editionLabel }))(require('../org-presets.json')[0]);
 const LOCAL = 'yamada';
 const PASS = 'sample-pass';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -160,7 +161,7 @@ function manualHtml(img, version) {
 
   <div class="page">
   <h1>メールアプリ かんたん説明書</h1>
-  <p class="sub">職員向け / 病院のメール(@${ORG.domain})を使うために ・ ${ym}版(アプリ v${version})</p>
+  <p class="sub">安藤病院職員用 / 病院のメール(@${ORG.domain})を使うために ・ ${ym}版(アプリ v${version})</p>
   <p class="lead">病院のメールを、このパソコンで読み書きするためのアプリ「シンプル同期メール」の説明書です。
   むずかしい設定はありません。<b>メールアドレスの頭の部分</b>と<b>パスワード</b>の 2 つを入れるだけで使えます。</p>
 

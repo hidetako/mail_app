@@ -3,6 +3,7 @@
     "id": "ando-hp",
     "domain": "ando-hp.com",
     "label": "病院のメール",
+    "editionLabel": "安藤病院職員用",
     "type": "pop3",
     "imap": { "host": "pop4.gmoserver.jp", "port": 110, "secure": false },
     "smtp": { "host": "smtp4.gmoserver.jp", "port": 587, "secure": false }
