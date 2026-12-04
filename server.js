@@ -3091,29 +3091,26 @@ app.post('/api/sync/now', async (req, res) => {
 const APP_VERSION = require('./package.json').version;
 
 // ---- 組織(病院など)のメールのかんたん設定 ----
-// メールアドレスの頭の部分(@ より前)とパスワードだけで設定できるよう、ドメインごとのサーバー設定を持っておく
-// (お名前.com / GMO のメールサーバー。受信は POP3)
+// メールアドレスの頭の部分(@ より前)とパスワードだけで設定できるよう、ドメインごとのサーバー設定を持てる。
+// 設定は org-presets.json(アプリのフォルダ直下)に置く。このファイルは職員用のブランチ(staff)にだけあり、
+// メインには無い(= メインでは「かんたん設定」のボタンは出ない)
 const ORG_PRESETS = (() => {
+  const valid = (list) =>
+    (Array.isArray(list) ? list : []).filter((o) => o && o.domain && o.imap && o.imap.host && o.smtp && o.smtp.host);
   if (process.env.ORG_PRESETS_JSON) {
     try {
-      return JSON.parse(process.env.ORG_PRESETS_JSON);
+      return valid(JSON.parse(process.env.ORG_PRESETS_JSON));
     } catch {}
   }
-  return [
-    {
-      id: 'ando-hp',
-      domain: 'ando-hp.com',
-      label: '病院のメール',
-      type: 'pop3',
-      imap: { host: 'pop4.gmoserver.jp', port: 110, secure: false },
-      smtp: { host: 'smtp4.gmoserver.jp', port: 587, secure: false },
-    },
-  ];
+  try {
+    return valid(JSON.parse(fs.readFileSync(path.join(__dirname, 'org-presets.json'), 'utf8')));
+  } catch {}
+  return [];
 })();
-
-// 職員向けの説明書(PDF)
+// 職員向けの説明書(これも職員用のブランチにだけある)
+const STAFF_MANUAL = path.join(__dirname, 'docs', 'staff-manual.pdf');
 app.get('/staff-manual.pdf', (req, res) => {
-  res.sendFile(path.join(__dirname, 'docs', 'staff-manual.pdf'), (err) => {
+  res.sendFile(STAFF_MANUAL, (err) => {
     if (err && !res.headersSent) res.status(404).send('説明書が見つかりません');
   });
 });
@@ -3122,6 +3119,7 @@ app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({
     orgPresets: ORG_PRESETS, // 「頭の部分とパスワードだけ」で設定できるドメイン
+    orgManual: ORG_PRESETS.length > 0 && fs.existsSync(STAFF_MANUAL), // 職員向けの説明書があるか
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
     version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)

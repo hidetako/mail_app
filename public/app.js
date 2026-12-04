@@ -4126,6 +4126,7 @@ function openOrgSetup(preset) {
   $('#org-name').value = '';
   $('#org-error').textContent = '';
   $('#org-error-detail').hidden = true;
+  $('#org-manual').hidden = !state.orgManual; // 説明書がある版(職員用)でだけ出す
   $('#org-dialog').showModal();
   $('#org-local').focus();
 }
@@ -4494,7 +4495,7 @@ function renderAccountList(editId) {
     list.appendChild(orgAdd);
   }
   // 職員向けの説明書(設定を済ませたあとでも、ここからいつでも開ける)
-  if ((state.orgPresets || []).length) {
+  if (state.orgManual) {
     const manual = document.createElement('a');
     manual.className = 'new-acc acc-manual';
     manual.href = '/staff-manual.pdf';
@@ -5789,6 +5790,7 @@ async function init() {
   if (config.version) $('#app-version').textContent = `v${config.version}`;
   state.loadedVersion = config.version || '';
   state.orgPresets = config.orgPresets || [];
+  state.orgManual = !!config.orgManual;
   // 右下の版数をクリック → その場で更新確認(設定画面を開かなくても更新できる入口)
   $('#app-version').onclick = (e) => updateNow(e.currentTarget);
 

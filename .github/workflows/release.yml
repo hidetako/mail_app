@@ -1,6 +1,7 @@
 # タグ付けと GitHub リリースの作成(インストーラーを添付)。
 # リリースノートの push、または手動実行(Actions → release → Run workflow)で、package.json の版に v を付けたタグを作り、
-# docs/releases/<タグ>.md をリリースノートにして公開する。同じタグのリリースが既にあれば何もしない
+# docs/releases/<タグ>.md をリリースノートにして公開する。同じタグのリリースが既にあれば何もしない。
+# 職員用のブランチ(staff)では、決まった名前のリリース(staff-installer)のインストーラーを入れ替える
 name: release
 on:
   # リリースノート(docs/releases/<タグ>.md)を push すると、その版のリリースを作る
@@ -58,6 +59,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          # 職員用のブランチ(staff): 版ごとのリリースは作らず、決まった名前のリリース(staff-installer)を
+          # 毎回新しいインストーラーに入れ替える(説明書に書いたダウンロード先を変えずに済むように)。
+          # 「最新版(latest)」の印はメインのリリースに残す
+          if ($env:GITHUB_REF_NAME -eq 'staff') {
+            $ver = (Get-Content package.json | ConvertFrom-Json).version
+            $src = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+            $fixed = Join-Path (Resolve-Path dist) 'MailApp-Staff-Setup.exe'
+            Copy-Item $src.FullName $fixed -Force
+            $title = "職員用インストーラー (v$ver)"
+            $notes = 'docs/releases/staff.md'
+            if (-not (Test-Path $notes)) { Set-Content -Path (Join-Path $env:RUNNER_TEMP 'staff.md') -Value "職員用 v$ver" -Encoding utf8; $notes = Join-Path $env:RUNNER_TEMP 'staff.md' }
+            gh release view staff-installer 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload staff-installer $fixed --clobber
+              if ($LASTEXITCODE -ne 0) { Write-Error 'インストーラーを入れ替えられませんでした'; exit 1 }
+              gh release edit staff-installer --title $title --notes-file $notes --latest=false
+              gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/staff-installer" -f sha=$env:GITHUB_SHA -F force=true | Out-Null
+            } else {
+              gh release create staff-installer $fixed --target $env:GITHUB_SHA --title $title --notes-file $notes --latest=false
+              if ($LASTEXITCODE -ne 0) { Write-Error 'リリースを作れませんでした'; exit 1 }
+            }
+            exit 0
+          }
           gh release view $env:TAG 2>$null
           if ($LASTEXITCODE -eq 0) { Write-Host "リリース $env:TAG は既にあります"; exit 0 }
           $notes = "docs/releases/$env:TAG.md"

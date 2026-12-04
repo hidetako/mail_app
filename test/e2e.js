@@ -6562,10 +6562,20 @@ async function imapCheck(fn) {
     await page.waitForFunction(() => (document.querySelector('#th-date')?.textContent || '').match(/[▲▼]/), null, { timeout: 10000 });
 
     console.log('== 97. 病院のメールのかんたん設定: アドレスの頭の部分とパスワードだけで使える ==');
+    // 病院の設定(org-presets.json)と説明書は職員用のブランチ(staff)にだけある。メインには無く、ボタンも出ない
     const cfg97 = await httpJson(APP_PORT, '/api/config');
-    const def97 = (cfg97.orgPresets || [])[0];
-    assert(def97?.domain === 'ando-hp.com' && def97.type === 'pop3' && def97.imap.host === 'pop4.gmoserver.jp' && def97.imap.port === 110 && def97.smtp.host === 'smtp4.gmoserver.jp' && def97.smtp.port === 587,
-      `標準の設定は病院のドメインと お名前.com(GMO)のサーバー(POP3 110 / SMTP 587) (実際: ${def97?.domain} ${def97?.imap?.host}:${def97?.imap?.port})`);
+    const presetFile97 = path.join(__dirname, '..', 'org-presets.json');
+    const manualFile97 = path.join(__dirname, '..', 'docs', 'staff-manual.pdf');
+    if (fs.existsSync(presetFile97)) {
+      const file97 = JSON.parse(fs.readFileSync(presetFile97, 'utf8'));
+      const def97 = (cfg97.orgPresets || [])[0];
+      assert((cfg97.orgPresets || []).length === file97.length && def97?.domain === file97[0].domain && def97.imap.host === file97[0].imap.host && def97.imap.port === file97[0].imap.port && def97.smtp.host === file97[0].smtp.host && def97.smtp.port === file97[0].smtp.port,
+        `職員用: org-presets.json の設定がそのまま使われる (実際: ${def97?.domain} ${def97?.imap?.host}:${def97?.imap?.port} / ${def97?.smtp?.host}:${def97?.smtp?.port})`);
+      assert(fs.existsSync(manualFile97) && cfg97.orgManual === true, '職員用: 説明書(PDF)が同梱されている');
+    } else {
+      assert((cfg97.orgPresets || []).length === 0 && !cfg97.orgManual, 'メイン: 病院の設定は入っておらず、かんたん設定は出ない');
+      assert(!(await page.$('.org-setup-btn')) && !(await page.$('#account-list .acc-org-add')), 'メイン: 画面にも病院のメール用のボタンは無い');
+    }
     // 何も設定していない新しい PC。テストではドメイン example.com をモックのサーバーに向ける
     const dir97 = path.join(tmp, 'pcStaff');
     fs.mkdirSync(path.join(dir97, 'home'), { recursive: true });
@@ -6611,11 +6621,15 @@ async function imapCheck(fn) {
     assert(send97.ok && smtpReceived.length === sent97 + 1 && /山田/.test(require('libmime').decodeWords(smtpReceived[smtpReceived.length - 1].raw.match(/^From: .*$/m)[0])), '自動で入った設定で送信でき、差出人にお名前が付く');
     const manual97 = await fetch('http://localhost:3981/staff-manual.pdf');
     const manualHead = Buffer.from(await manual97.arrayBuffer()).subarray(0, 5).toString();
-    assert(manual97.status === 200 && manualHead === '%PDF-', '説明書(PDF)をアプリから開ける');
     await page97.click('#settings-btn');
-    await page97.waitForSelector('#settings-dialog[open] #account-list a.acc-manual');
-    const list97 = await page97.$eval('#account-list', (el) => ({ manual: el.querySelector('a.acc-manual').getAttribute('href'), orgAdd: !!el.querySelector('.acc-org-add') }));
-    assert(list97.manual === '/staff-manual.pdf' && !list97.orgAdd, '設定後も設定画面から説明書を開ける(設定済みなら「かんたん追加」は出さない)');
+    await page97.waitForSelector('#settings-dialog[open] #account-list .new-acc');
+    const list97 = await page97.$eval('#account-list', (el) => ({ manual: el.querySelector('a.acc-manual')?.getAttribute('href') || null, orgAdd: !!el.querySelector('.acc-org-add') }));
+    assert(!list97.orgAdd, '設定済みなら設定画面に「かんたん追加」は出さない');
+    if (fs.existsSync(manualFile97)) {
+      assert(manual97.status === 200 && manualHead === '%PDF-' && list97.manual === '/staff-manual.pdf', '職員用: 設定後も設定画面から説明書(PDF)を開ける');
+    } else {
+      assert(manual97.status === 404 && list97.manual === null, 'メイン: 説明書が無い版では説明書へのリンクを出さない');
+    }
     await page97.close();
     appStaff.kill();
 
