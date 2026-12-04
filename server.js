@@ -2365,7 +2365,12 @@ function parseSyncDoc(parsed) {
   }
 }
 
-async function fetchRemoteSyncDoc(client) {
+// 同期データ(数百 KB)は、前回読んだものと同じなら取り直さない。
+// 各 PC は 1 分ごとに確かめに行くので、毎回まるごと取ると PC 1 台につき 1 日数百 MB の通信になる。
+// 台数が増えると Gmail の IMAP の通信量の上限(1 日 2.5 GB ほど)に届き、そのアカウントのメール全体が
+// 一時的に読めなくなるおそれがあった。一覧(件名と日付だけ)を見て、変わっていたときだけ中身を取る
+const syncDocCache = new Map(); // cacheKey → { uid, date, messageId, json, legacy }
+async function fetchRemoteSyncDoc(client, cacheKey) {
   let lock;
   setSyncStage(`${SYNC_MAILBOX} フォルダを開く`);
   try {
@@ -2389,20 +2394,35 @@ async function fetchRemoteSyncDoc(client) {
       for await (const msg of client.fetch(all.join(','), { uid: true, envelope: true }, { uid: true })) {
         if (isSyncSubject(msg.envelope.subject)) {
           uids.push(msg.uid);
-          found.push({ uid: msg.uid, date: new Date(msg.envelope.date || 0).getTime() || 0 });
+          found.push({ uid: msg.uid, date: new Date(msg.envelope.date || 0).getTime() || 0, messageId: msg.envelope.messageId || '' });
         }
       }
       if (found.length) {
         // 「最新」は保存日時(Date ヘッダー)で選ぶ。迷惑メールから戻した分などは
         // UID が後になっても古い内容のことがあるため、UID の大小だけでは決めない
         found.sort((a, b) => a.date - b.date || a.uid - b.uid);
-        latestUid = found[found.length - 1].uid;
-        latestDate = found[found.length - 1].date;
-        setSyncStage('同期データをダウンロード');
-        const dl = await client.download(String(latestUid), undefined, { uid: true });
-        const parsed = await simpleParser(dl.content);
-        ({ doc, legacy } = parseSyncDoc(parsed));
-        setSyncStage(doc ? '同期データを読み込んだ' : '同期データを読めない(形式不明)');
+        const latest = found[found.length - 1];
+        latestUid = latest.uid;
+        latestDate = latest.date;
+        const cached = cacheKey ? syncDocCache.get(cacheKey) : null;
+        if (cached && cached.uid === latest.uid && cached.date === latest.date && cached.messageId === latest.messageId) {
+          // 前回読んだものと同じメール。中身は取り直さない(毎回、新しく読み直したのと同じ形で返す)
+          doc = JSON.parse(cached.json);
+          legacy = cached.legacy;
+          syncStatus.docCacheHits = (syncStatus.docCacheHits || 0) + 1;
+          setSyncStage('同期データは前回と同じ(取り直さない)');
+        } else {
+          setSyncStage('同期データをダウンロード');
+          const dl = await client.download(String(latestUid), undefined, { uid: true });
+          const parsed = await simpleParser(dl.content);
+          ({ doc, legacy } = parseSyncDoc(parsed));
+          syncStatus.docDownloads = (syncStatus.docDownloads || 0) + 1;
+          if (cacheKey) {
+            if (doc) syncDocCache.set(cacheKey, { uid: latest.uid, date: latest.date, messageId: latest.messageId, json: JSON.stringify(doc), legacy });
+            else syncDocCache.delete(cacheKey);
+          }
+          setSyncStage(doc ? '同期データを読み込んだ' : '同期データを読めない(形式不明)');
+        }
       } else {
         setSyncStage(`同期データなし(フォルダ内 ${all.length}通は別のメール)`);
       }
@@ -2495,7 +2515,7 @@ async function syncPull() {
 
 async function pullFromClient(client, viaAccount) {
   {
-    const { doc, legacy, latestDate } = await fetchRemoteSyncDoc(client);
+    const { doc, legacy, latestDate } = await fetchRemoteSyncDoc(client, viaAccount?.id);
     if (!doc || doc.type !== 'simple-sync-mail-settings') return false;
     const config = loadConfig();
     const stamps = getSyncStamps(config);
@@ -2930,7 +2950,7 @@ async function syncPushOnce() {
 async function pushToClient(client, account) {
   {
     await client.mailboxCreate(SYNC_MAILBOX).catch(() => {});
-    const { doc: remoteDoc, uids: oldUids, latestUid } = await fetchRemoteSyncDoc(client);
+    const { doc: remoteDoc, uids: oldUids, latestUid } = await fetchRemoteSyncDoc(client, account.id);
     const config = loadConfig();
     // アカウント定義は他PC分と統合して書き戻す(他PCで追加した分を消さない)
     const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));

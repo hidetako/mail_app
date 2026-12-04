@@ -5548,6 +5548,15 @@ async function imapCheck(fn) {
       `古い版のPCが同期していることが分かる (実際: ${JSON.stringify(r77.status?.remote)})`
     );
 
+    // 同期データが変わっていなければ、中身(数百 KB)を取り直さない。各 PC は 1 分ごとに確かめるので、
+    // 毎回まるごと取ると台数に比例して通信量が増え、Gmail の IMAP の上限に届くおそれがある
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const stA = await httpJson(APP_PORT, '/api/sync/status');
+    await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+    const stB = await httpJson(APP_PORT, '/api/sync/status');
+    assert(stB.docDownloads === stA.docDownloads && stB.docCacheHits > stA.docCacheHits, `同期データが前回と同じなら取り直さない (取得 ${stA.docDownloads}→${stB.docDownloads} 回、省略 ${stA.docCacheHits}→${stB.docCacheHits} 回)`);
+
     console.log('== 78. 同期の状況が見える・変更がなければ保存し直さない・古い既読も引き継ぐ ==');
     // 変更がないときの同期は、サーバーへ保存し直さない(ゴミ箱に溜まらない)
     await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
