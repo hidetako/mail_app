@@ -86,10 +86,10 @@ async function version() {
     return pkg.version;
   };
   const uiRequest = () => fetch(`http://127.0.0.1:${PORT}/api/drafts`).then((r) => r.json()).catch(() => null); // 画面からの操作に相当
-  const startSupervisor = (hours, idleMs = 20 * 1000) => {
+  const startSupervisor = (hours, idleMs = 20 * 1000, extraEnv = {}) => {
     const sup = spawn(process.execPath, [path.join(app, 'scripts', 'start.js')], {
       cwd: app,
-      env: { ...baseEnv, MAILAPP_UPDATE_HOURS: hours, MAILAPP_IDLE_UPDATE_MS: String(idleMs) },
+      env: { ...baseEnv, MAILAPP_UPDATE_HOURS: hours, MAILAPP_IDLE_UPDATE_MS: String(idleMs), ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     sup.log = '';
@@ -243,7 +243,10 @@ async function version() {
   }
 
   console.log('== 起動しっぱなしのPCが深夜に新しい版へ更新される ==');
-  sup = startSupervisor('0-24', 60 * 60 * 1000); // いつでも取り込んでよい(放置判定は効かせない)
+  // (画面を開こうとした回数を記録する。自動更新の立ち上げ直しで窓が増えないことを確かめるため)
+  const openLog = path.join(tmp, 'open.log');
+  const opens = () => (fs.existsSync(openLog) ? fs.readFileSync(openLog, 'utf8').split('\n').filter(Boolean).length : 0);
+  sup = startSupervisor('0-24', 60 * 60 * 1000, { NO_BROWSER: '', MAILAPP_OPEN_LOG: openLog }); // いつでも取り込んでよい(放置判定は効かせない)
   try {
     let v0 = null;
     for (let i = 0; i < 60 && !v0; i++) {
@@ -259,12 +262,39 @@ async function version() {
     assert(st && st.appliedAt > 0 && st.available === false, '更新を取り込んだ時刻が記録される');
     assert(st.startup && st.startup.result === 'updated' && st.startup.from && st.startup.version === newVersion, `深夜の更新も「v○→v○ に更新」として記録される (実際: ${JSON.stringify(st.startup)})`);
     assert(sup.log.includes('更新を反映するため立ち上げ直します'), '立ち上げ直しの記録が残る');
+    assert(opens() === 1, `画面を開くのは最初の起動の 1 回だけ。自動更新の立ち上げ直しでは新しい窓を開かない (開いた回数: ${opens()})`);
   } finally {
     logs.push(sup.log);
     await stopSupervisor(sup);
     if (failures || process.env.DEBUG_LOG) console.log(logs.map((l) => l.split('\n').slice(-30).join('\n')).join('\n----\n'));
-    fs.rmSync(tmp, { recursive: true, force: true });
   }
+  console.log('== 動き続けている古い監視役が立ち上げ直しても、本体の側で窓の有無を見て二つ目を開かない ==');
+  {
+    const runServer = async (fakeWindows, appliedAgoMs) => {
+      const log = path.join(tmp, `open-${fakeWindows}-${appliedAgoMs}.log`);
+      const d = path.join(tmp, `data-${fakeWindows}-${appliedAgoMs}`);
+      fs.mkdirSync(d, { recursive: true });
+      if (appliedAgoMs !== null) fs.writeFileSync(path.join(app, 'mailapp-update.json'), JSON.stringify({ appliedAt: Date.now() - appliedAgoMs }));
+      const env = { ...baseEnv, PORT: '3976', DATA_DIR: d, NO_BROWSER: '', MAILAPP_OPEN_LOG: log, MAILAPP_SUPERVISOR: '' }; // 古い監視役は印を付けない
+      if (fakeWindows !== null) env.MAILAPP_FAKE_OS_WINDOWS = String(fakeWindows);
+      const proc = spawn(process.execPath, [path.join(app, 'server.js')], { cwd: app, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      proc.stdout.on('data', (x) => (out += x));
+      for (let i = 0; i < 40 && !out.includes('起動しました'); i++) await sleep(500);
+      await sleep(1500);
+      proc.kill();
+      await sleep(800);
+      return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0;
+    };
+    assert((await runServer(1, null)) === 0, '窓がすでに開いていれば(Windows の窓の一覧)、本体は起動時に窓を開かない');
+    assert((await runServer(0, null)) === 1, '窓が無ければ、本体は起動時に窓を開く');
+    if (process.platform !== 'win32') {
+      assert((await runServer(null, 5000)) === 0, '窓の一覧を見られない環境では、更新を取り込んだ直後の起動なら窓を開かない');
+      assert((await runServer(null, 10 * 60 * 1000)) === 1, 'ふつうの起動(更新の直後でない)なら窓を開く');
+    }
+  }
+
+  fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n結果: 失敗 ${failures}`);
   process.exit(failures ? 1 : 0);
 })();

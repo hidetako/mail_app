@@ -371,13 +371,19 @@ function supervise() {
   let recentCrashes = [];
   let child = null;
   let restartingForUpdate = false;
+  let launchedOnce = false;
   const launch = () => {
     if (!stillMine()) process.exit(0); // MailApp-Stop で止められた
     child = spawn(process.execPath, [path.join(root, 'server.js')], {
       cwd: root,
       stdio: 'inherit',
-      env: process.env, // prepareLan で設定した HOST / LAN_PIN も引き継ぐ
+      // prepareLan で設定した HOST / LAN_PIN も引き継ぐ。
+      // 画面を開くのは最初の起動のときだけ。更新や異常終了のあとの立ち上げ直しでは開かない
+      // (開いていた画面がそのままつなぎ直す。ここで開くと、自動更新のたびに窓が増える)
+      // MAILAPP_SUPERVISOR は「画面を開くかどうかは監視役が決めている」という本体への印
+      env: { ...process.env, MAILAPP_SUPERVISOR: '2', ...(launchedOnce ? { NO_BROWSER: '1' } : {}) },
     });
+    launchedOnce = true;
     child.on('exit', (code, signal) => {
       if (restartingForUpdate) {
         // 深夜の自動更新: 新しい版で立ち上げ直す
