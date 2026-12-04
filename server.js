@@ -88,7 +88,8 @@ const PRESENCE_STARTED_AT = Date.now();
 const PRESENCE_WARMUP_MS = Number(process.env.PRESENCE_WARMUP_MS) || 25 * 1000;
 const presenceSettled = () => Date.now() - PRESENCE_STARTED_AT >= PRESENCE_WARMUP_MS;
 const presencePurge = () => {
-  for (const [k, t] of presence) if (Date.now() - t > 60 * 1000) presence.delete(k);
+  // (裏に回った窓はブラウザが処理を間引き、合図が 1 分に 1 回ほどに減る。早く忘れすぎないよう長めに持つ)
+  for (const [k, t] of presence) if (Date.now() - t > 150 * 1000) presence.delete(k);
 };
 app.post('/api/presence', (req, res) => {
   const id = String(req.body?.id || '').slice(0, 80);

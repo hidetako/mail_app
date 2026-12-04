@@ -33,6 +33,40 @@ jobs:
             exit 1
           }
           exit 0
+      - name: 窓が開いていれば Windows の窓の一覧から見つけ、二つ目を開かない(最小化していても)
+        shell: pwsh
+        run: |
+          function Count-Windows([string]$focus) {
+            $n = node -e "const n = require('./lib/find-window').findAppWindows({ focus: $focus }); console.log(n === null ? 'null' : n)"
+            return "$n".Trim()
+          }
+          $n0 = Count-Windows 'false'
+          Write-Host "before: $n0"
+          if ($n0 -ne '0') { Write-Error "窓を開く前の数が 0 ではありません: $n0"; exit 1 }
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          if (-not (Test-Path $edge)) { $edge = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe" }
+          $edgeProfile = Join-Path $env:RUNNER_TEMP 'edge-profile'
+          Start-Process $edge -ArgumentList '--app=http://localhost:3000','--no-first-run','--no-default-browser-check',"--user-data-dir=$edgeProfile"
+          $n1 = '0'
+          foreach ($i in 1..30) { Start-Sleep -Seconds 2; $n1 = Count-Windows 'false'; if ($n1 -ne '0' -and $n1 -ne 'null') { break } }
+          Write-Host "opened: $n1"
+          if ($n1 -ne '1') { Write-Error "開いた窓を見つけられません: $n1"; exit 1 }
+          # 最小化(= ブラウザが窓の中の処理を間引く状態)しても見つかり、前面に戻せる
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Sleep -Seconds 2
+          $n2 = Count-Windows 'true'
+          Write-Host "minimized: $n2"
+          if ($n2 -ne '1') { Write-Error "最小化した窓を見つけられません: $n2"; exit 1 }
+          # アイコンの押し直しに相当: 二つ目を開かない
+          $env:NO_UPDATE = '1'
+          $env:NO_BROWSER = $null
+          node scripts/open-window.js | Out-Null
+          Start-Sleep -Seconds 6
+          $n3 = Count-Windows 'false'
+          Write-Host "after open-window: $n3"
+          Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if ($n3 -ne '1') { Write-Error "アイコンの押し直しで窓が増えました: $n3"; exit 1 }
+          exit 0
       - name: 二度目の起動は静かに終わる
         shell: pwsh
         run: |

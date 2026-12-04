@@ -196,7 +196,7 @@ async function installerUpdate({ manual }) {
     const exe = await inst.download(c.channel, c.manifest, { log: console.log });
     // 画面が開いていれば、入れ直しのあとは画面を開かずに起動する(開いている画面がつなぎ直す)。
     // アイコンの押し直しで来た依頼で画面が無ければ、入れ直しのあとに画面を開く
-    const windows = await hasOpenWindow(port);
+    const windows = await hasOpenWindow(port, { focus: false }); // 数えるだけ(放置中の自動更新で窓を前面に出さない)
     const relaunchArgs = [manual && !windows ? '' : 'quiet', lan ? 'lan' : ''].filter(Boolean).join(' ');
     record('installing');
     inst.launch(exe, root, { relaunchArgs });
