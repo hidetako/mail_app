@@ -6743,6 +6743,75 @@ async function imapCheck(fn) {
       await page.click('#import-dialog .cancel');
     }
 
+    console.log('== 99. 以前の版が「すべてのメール」に残した古い同期データを片付ける(Gmail) ==');
+    {
+      // Gmail と同じ形: フォルダから消したメールが「すべてのメール」に残っている
+      const U99 = 'cleanup99@example.com';
+      const legacy99 = (n) => ({
+        raw: `From: ${U99}\r\nTo: ${U99}\r\nSubject: simple-sync-mail-settings-v1\r\nDate: Sun, 27 Sep 2026 14:3${n}:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n` + JSON.stringify({ type: 'simple-sync-mail-settings', version: 1, contacts: [] }),
+      });
+      const imapServer99 = hoodiecrow({
+        plugins: ['ID', 'SASL-IR', 'ENABLE', 'IDLE', 'SPECIAL-USE', 'NAMESPACE', 'MOVE'],
+        storage: {
+          INBOX: { messages: [] },
+          '': {
+            separator: '/',
+            folders: {
+              Trash: { 'special-use': '\\Trash' },
+              'All Mail': {
+                'special-use': '\\All',
+                messages: [
+                  legacy99(0), legacy99(1), legacy99(2),
+                  // 似ているが別物: 件名が違う / 差出人が別人 / ふつうのメール。これらは動かさない
+                  { raw: `From: ${U99}\r\nTo: ${U99}\r\nSubject: Re: simple-sync-mail-settings-v1\r\nDate: Sun, 27 Sep 2026 15:00:00 +0000\r\n\r\nreply` },
+                  { raw: `From: someone@example.org\r\nTo: ${U99}\r\nSubject: simple-sync-mail-settings-v1\r\nDate: Sun, 27 Sep 2026 15:01:00 +0000\r\n\r\nfrom another person` },
+                  { raw: `From: friend@example.org\r\nTo: ${U99}\r\nSubject: Lunch\r\nDate: Sun, 27 Sep 2026 15:02:00 +0000\r\n\r\nhello` },
+                ],
+              },
+            },
+          },
+        },
+        users: { [U99]: { password: 'pass99' } },
+      });
+      await new Promise((r) => imapServer99.listen(3152, '127.0.0.1', () => r()));
+      const dir99 = path.join(tmp, 'pc99');
+      fs.mkdirSync(path.join(dir99, 'home'), { recursive: true });
+      const app99 = await startApp({ PORT: '3975', DATA_DIR: dir99, HOME: path.join(dir99, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+      await httpJson(3975, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: '片付け', email: U99, user: U99, pass: 'pass99', imap: { host: '127.0.0.1', port: 3152, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }) });
+      const count99 = async () => {
+        const c = new ImapFlow({ host: '127.0.0.1', port: 3152, secure: false, auth: { user: U99, pass: 'pass99' }, logger: false });
+        await c.connect();
+        const out = {};
+        for (const box of ['All Mail', 'Trash']) {
+          const lock = await c.getMailboxLock(box);
+          try {
+            out[box] = [];
+            for await (const msg of c.fetch('1:*', { envelope: true })) out[box].push(`${msg.envelope.from?.[0]?.address}|${msg.envelope.subject}`);
+          } catch {
+            out[box] = out[box] || [];
+          } finally {
+            lock.release();
+          }
+        }
+        await c.logout().catch(() => {});
+        return out;
+      };
+      const before99 = await count99();
+      await httpJson(3975, '/api/sync/now', { method: 'POST' });
+      const after99 = await count99();
+      const st99 = await httpJson(3975, '/api/sync/status');
+      assert(before99['All Mail'].length === 6 && after99['All Mail'].length === 3 && after99.Trash.filter((x) => x === `${U99}|simple-sync-mail-settings-v1`).length === 3,
+        `「すべてのメール」に残っていた古い同期データ 3 通をゴミ箱へ移す (すべてのメール ${before99['All Mail'].length}→${after99['All Mail'].length} 通、ゴミ箱 ${after99.Trash.length} 通)`);
+      assert(after99['All Mail'].includes(`${U99}|Re: simple-sync-mail-settings-v1`) && after99['All Mail'].includes('someone@example.org|simple-sync-mail-settings-v1') && after99['All Mail'].includes('friend@example.org|Lunch'),
+        `似た件名のメール・別の人からの同じ件名のメール・ふつうのメールは動かさない (残り: ${after99['All Mail'].join(' / ')})`);
+      assert((st99.legacyCleanups || []).some((c) => c.account === U99 && c.moved === 3), '片付けた件数が「同期の状況」に出る');
+      await httpJson(3975, '/api/sync/now', { method: 'POST' });
+      const again99 = await count99();
+      assert(again99['All Mail'].length === 3, '片付けは 1 回だけ。2 回目以降は何も動かさない');
+      app99.kill();
+      imapServer99.close();
+    }
+
     console.log('== 96. 情報量(メールの大きさ)で並べ替える ==');
     // 古い日付の大きなメール(添付つき)を入れておく。日付順なら下の方、サイズ順なら先頭に来るはず
     await imapCheck(async (client) => {

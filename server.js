@@ -2681,7 +2681,16 @@ async function syncPull() {
         // 途中で止まったまま返ってこない(接続が固まった等)場合は、どこで止まったかを残して打ち切る
         let timer;
         const changed = await Promise.race([
-          withImapAccount(account, (client) => pullFromClient(client, account), 'sync'),
+          withImapAccount(
+            account,
+            async (client) => {
+              const r = await pullFromClient(client, account);
+              // 以前の版が「すべてのメール」に残した古い同期データを片付ける(アカウントごとに 1 回だけ)
+              await cleanupSyncAllMail(client, account).catch((e) => console.log(`古い同期データの片付けに失敗: ${e.message}`));
+              return r;
+            },
+            'sync'
+          ),
           new Promise((_, reject) => {
             timer = setTimeout(
               () =>
@@ -3451,6 +3460,68 @@ async function cleanupSyncSpam(client, account) {
   } finally {
     lock.release();
   }
+}
+
+// Gmail では、フォルダ(ラベル)から消したメールは「すべてのメール」に残る。以前の版(v1.14.11 まで)は古い同期データを
+// フォルダから消すだけだったので、「すべてのメール」に何百通も残っていることがある。それをゴミ箱へ移す。
+// 利用者のメールを誤って動かさないよう、対象は次を全部満たすものだけ:
+//   件名が同期データの件名と完全に一致 / 差出人も宛先も自分自身 / いま同期用フォルダに入っていない
+// ゴミ箱へ移すだけ(Gmail では 30 日後に自動で消える。それまでは戻せる)。アカウントごと・PC ごとに 1 回だけ行う
+const syncAllMailCleaned = new Set();
+async function cleanupSyncAllMail(client, account) {
+  if (syncAllMailCleaned.has(account.id)) return 0;
+  syncAllMailCleaned.add(account.id);
+  if (loadConfig().accounts.find((a) => a.id === account.id)?.legacySyncCleanup) return 0;
+  const all = await findSpecialBox(client, '\\All');
+  const trash = await findSpecialBox(client, '\\Trash');
+  let moved = 0;
+  if (all && trash) {
+    const self = String(account.email || account.user || '').toLowerCase();
+    const syncBox = client.syncMailbox || SYNC_MAILBOX;
+    const gmail = Boolean(client.capabilities?.has?.('X-GM-EXT-1'));
+    const lock = await client.getMailboxLock(all);
+    try {
+      const found = new Set();
+      // (今の件名のものは、同期用フォルダに入っているかを見分けられる Gmail でだけ対象にする)
+      for (const subj of gmail ? [SYNC_SUBJECT_LEGACY, SYNC_SUBJECT] : [SYNC_SUBJECT_LEGACY]) {
+        const uids = await client.search({ header: { subject: subj } }, { uid: true }).catch(() => []);
+        for (const u of uids || []) found.add(u);
+      }
+      const uids = [...found];
+      const targets = [];
+      for (let i = 0; i < uids.length; i += 200) {
+        const query = { uid: true, envelope: true, ...(gmail ? { labels: true } : {}) };
+        for await (const msg of client.fetch(uids.slice(i, i + 200).join(','), query, { uid: true })) {
+          const env = msg.envelope || {};
+          const subject = String(env.subject || '').trim();
+          if (subject !== SYNC_SUBJECT_LEGACY && subject !== SYNC_SUBJECT) continue; // 件名が完全に一致するものだけ
+          const from = String(env.from?.[0]?.address || '').toLowerCase();
+          const to = String(env.to?.[0]?.address || '').toLowerCase();
+          if (!self || from !== self || to !== self || (env.to || []).length !== 1) continue; // 自分から自分あてだけ
+          if (msg.labels && [...msg.labels].some((l) => l === syncBox)) continue; // いま使っている同期データには触らない
+          targets.push(msg.uid);
+        }
+      }
+      for (let i = 0; i < targets.length; i += 100) {
+        const chunk = targets.slice(i, i + 100);
+        await client.messageMove(chunk.join(','), trash, { uid: true });
+        moved += chunk.length;
+      }
+    } finally {
+      lock.release();
+    }
+  }
+  const config = loadConfig();
+  const cur = config.accounts.find((a) => a.id === account.id);
+  if (cur) {
+    cur.legacySyncCleanup = { at: Date.now(), moved };
+    saveConfig(config);
+  }
+  if (moved) {
+    console.log(`古い同期データを「すべてのメール」からゴミ箱へ移動: ${account.email || account.user} ${moved}件`);
+    syncStatus.legacyCleanups = [...(syncStatus.legacyCleanups || []), { account: account.email || account.user, moved, at: Date.now() }];
+  }
+  return moved;
 }
 
 // 同期機能より前に作られたデータにタイムスタンプを付けてサーバーへ載せる
