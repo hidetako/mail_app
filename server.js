@@ -1238,6 +1238,73 @@ function parseVCard(vcard) {
   return contacts;
 }
 
+// 姓と名から表示名を作る。日本語などは「姓 名」、英字だけなら「名 姓」
+function joinPersonName(last, first) {
+  const l = String(last || '').trim();
+  const f = String(first || '').trim();
+  if (!l || !f) return l || f;
+  return /[^\x00-\x7f]/.test(l + f) ? `${l} ${f}` : `${f} ${l}`;
+}
+
+// vCard ファイル(.vcf)。Google コンタクトや iPhone の連絡先から書き出したもの(1 ファイルに何人も入っている)。
+// 1 人に複数のメールアドレスがあれば、それぞれを連絡先にする。グループ(CATEGORIES)とメモ(NOTE)も取り込む
+function parseVCards(text) {
+  const contacts = [];
+  const unescape = (v) => v.replace(/\\n/gi, ' ').replace(/\\([,;\\])/g, '$1').trim();
+  const decodeQp = (v, charset) => {
+    const bytes = [];
+    const str = v.replace(/=\r?\n/g, '');
+    for (let i = 0; i < str.length; i++) {
+      if (str[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(str.slice(i + 1, i + 3))) {
+        bytes.push(parseInt(str.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else bytes.push(...Buffer.from(str[i], 'utf8'));
+    }
+    try {
+      return new TextDecoder(/shift|sjis|932/i.test(charset || '') ? 'shift_jis' : 'utf-8').decode(Buffer.from(bytes));
+    } catch {
+      return Buffer.from(bytes).toString('utf8');
+    }
+  };
+  // 折り返し(次の行が空白で始まる)と、quoted-printable の行末 = による継続をつなぐ
+  const lines = unfoldLines(text).replace(/=\n(?=\S)/g, '').split('\n');
+  let card = null;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^BEGIN:VCARD$/i.test(line)) {
+      card = { fn: '', n: '', org: '', emails: [], tags: [], memo: '' };
+      continue;
+    }
+    if (/^END:VCARD$/i.test(line)) {
+      if (card) {
+        const name = card.fn || card.n || card.org;
+        for (const email of card.emails) contacts.push({ name, email, tags: card.tags, memo: card.memo });
+      }
+      card = null;
+      continue;
+    }
+    if (!card) continue;
+    // 例: item1.EMAIL;TYPE=INTERNET:taro@example.com(「item1.」のようなまとまりの名前が付くことがある)
+    const m = line.match(/^(?:[\w-]+\.)?([A-Za-z-]+)((?:;[^:]*)?):(.*)$/);
+    if (!m) continue;
+    const prop = m[1].toUpperCase();
+    const params = m[2] || '';
+    let value = m[3];
+    if (/QUOTED-PRINTABLE/i.test(params)) value = decodeQp(value, (params.match(/CHARSET=([^;:]+)/i) || [])[1]);
+    if (prop === 'FN') card.fn = unescape(value);
+    else if (prop === 'N') {
+      const [family, given] = value.split(';').map(unescape);
+      card.n = joinPersonName(family, given);
+    } else if (prop === 'ORG') card.org = unescape(value.split(';')[0] || '');
+    else if (prop === 'EMAIL') {
+      const email = unescape(value);
+      if (email.includes('@')) card.emails.push(email);
+    } else if (prop === 'CATEGORIES') card.tags.push(...value.split(',').map(unescape).filter((t) => t && !/^\*?\s*mycontacts$/i.test(t)));
+    else if (prop === 'NOTE') card.memo = unescape(value).slice(0, 2000);
+  }
+  return contacts;
+}
+
 // Thunderbird 78+ の abook.sqlite / history.sqlite(properties テーブル)
 async function parseAbookSqlite(buffer) {
   const SQL = await getSqlJs();
@@ -1353,15 +1420,28 @@ function parseCsv(text) {
   if (!rows.length) return [];
 
   const headers = rows[0].map((h) => h.trim().toLowerCase());
-  let emailCol = headers.findIndex((h) => /primary e-?mail|^e-?mail|メール/.test(h));
-  const nameCol = headers.findIndex((h) => /display name|表示名/.test(h));
-  const firstCol = headers.findIndex((h) => /^first name$|^名$/.test(h));
-  const lastCol = headers.findIndex((h) => /^last name$|^姓$/.test(h));
+  const col = (re) => headers.findIndex((h) => re.test(h));
+  const cols = (re) => headers.map((h, i) => (re.test(h) ? i : -1)).filter((i) => i !== -1);
+  // メールアドレスの列。1 人に何個もあることがある:
+  //   Google コンタクト: 「E-mail 1 - Value」「E-mail 2 - Value」…(隣の「E-mail 1 - Label」は種類なので読まない)
+  //   Outlook 形式:      「E-mail Address」「E-mail 2 Address」…
+  let emailCols = cols(/^e-?mail \d+ - value$/);
+  if (!emailCols.length) emailCols = cols(/^e-?mail( \d+)? address$/);
+  if (!emailCols.length) {
+    const one = col(/primary e-?mail|^e-?mail|メール/);
+    if (one !== -1) emailCols = [one, ...cols(/^secondary e-?mail$/)];
+  }
+  const nameCol = col(/^name$|display name|表示名/);
+  const firstCol = col(/^first name$|^given name$|^名$/);
+  const lastCol = col(/^last name$|^family name$|^姓$/);
+  const orgCol = col(/^organization name$|^organization 1 - name$|^company$|^会社名?$/);
+  const labelCol = col(/^labels$|^group membership$|^categories$/); // Google のラベル(グループ)
+  const noteCol = col(/^notes$|^メモ$/);
 
   // 見出しから見つからないとき(想定外の言語・文字化けなど)は
   // 「@ を含むセルが最も多い列」をメールアドレス列とみなす
   let dataRows = rows.slice(1);
-  if (emailCol === -1) {
+  if (!emailCols.length) {
     const counts = new Map();
     for (const row of rows) {
       row.forEach((cell, i) => {
@@ -1369,26 +1449,28 @@ function parseCsv(text) {
       });
     }
     if (!counts.size) return [];
-    emailCol = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    emailCols = [[...counts.entries()].sort((a, b) => b[1] - a[1])[0][0]];
     // 見出し行自体がデータ(見出しなしCSV)の場合は取り込み対象に含める
-    if ((rows[0][emailCol] || '').includes('@')) dataRows = rows;
+    if ((rows[0][emailCols[0]] || '').includes('@')) dataRows = rows;
   }
 
+  const cell = (cells, i) => (i !== -1 ? (cells[i] || '').trim() : '');
   const contacts = [];
   for (const cells of dataRows) {
-    const email = (cells[emailCol] || '').trim();
-    if (!email.includes('@')) continue;
-    let name = nameCol !== -1 ? (cells[nameCol] || '').trim() : '';
-    if (!name) {
-      name = [
-        lastCol !== -1 ? cells[lastCol] : '',
-        firstCol !== -1 ? cells[firstCol] : '',
-      ]
-        .map((s) => (s || '').trim())
-        .filter(Boolean)
-        .join(' ');
-    }
-    contacts.push({ name, email });
+    // 1 つのセルに複数入っていることもある(Google は「 ::: 」で区切る)
+    const emails = emailCols
+      .flatMap((i) => (cells[i] || '').split(/\s*:::\s*/))
+      .map((e) => e.trim())
+      .filter((e) => e.includes('@'));
+    if (!emails.length) continue;
+    const name = cell(cells, nameCol) || joinPersonName(cell(cells, lastCol), cell(cells, firstCol)) || cell(cells, orgCol);
+    // ラベルのうち「* myContacts」のような Google の決まりもの(* で始まる)は取り込まない
+    const tags = cell(cells, labelCol)
+      .split(/\s*:::\s*|\s*;\s*/)
+      .map((t) => t.trim())
+      .filter((t) => t && !t.startsWith('*'));
+    const memo = cell(cells, noteCol).slice(0, 2000);
+    for (const email of emails) contacts.push({ name, email, tags, memo });
   }
   return contacts;
 }
@@ -1495,27 +1577,53 @@ function importAccounts(parsedAccounts) {
   return added;
 }
 
-function importContacts(parsedContacts) {
+// 取り込んだ連絡先をアドレス帳に足す。戻り値は新しく足した件数。
+// すでにある連絡先(同じメールアドレス)は重ねて作らず、グループ(タグ)だけ足す。名前が空だった(アドレスのまま)なら
+// 名前も入れる。stats.updated に、そうして書き足した件数を入れる
+function importContacts(parsedContacts, stats = {}) {
   const contacts = loadContacts();
-  const seen = new Set(contacts.map((c) => c.email.toLowerCase()));
+  const byEmail = new Map(contacts.map((c) => [c.email.toLowerCase(), c]));
   let added = 0;
+  const updated = new Set();
   for (const c of parsedContacts) {
     const email = (c.email || '').trim();
     if (!email || !email.includes('@')) continue;
     const key = email.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    contacts.push({
-      id: crypto.randomUUID(),
-      name: (c.name || '').trim() || email,
-      email,
-      updatedAt: Date.now(),
-    });
+    const name = (c.name || '').trim();
+    const tags = normalizeTags(c.tags);
+    const memo = String(c.memo || '').trim();
+    const existing = byEmail.get(key);
+    if (existing) {
+      let changed = false;
+      const merged = normalizeTags([...(existing.tags || []), ...tags]);
+      if (merged.length !== (existing.tags || []).length) {
+        existing.tags = merged;
+        changed = true;
+      }
+      if (name && (!existing.name || existing.name === existing.email)) {
+        existing.name = name;
+        changed = true;
+      }
+      if (memo && !existing.memo) {
+        existing.memo = memo;
+        changed = true;
+      }
+      if (changed) {
+        existing.updatedAt = Date.now();
+        if (!existing.importedNow) updated.add(key);
+      }
+      continue;
+    }
+    const contact = { id: crypto.randomUUID(), name: name || email, email, tags, memo, updatedAt: Date.now(), importedNow: true };
+    contacts.push(contact);
+    byEmail.set(key, contact);
     added++;
   }
+  for (const c of contacts) delete c.importedNow;
+  stats.updated = updated.size;
   contacts.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
   saveContacts(contacts);
-  if (added > 0) markSync('contacts');
+  if (added > 0 || updated.size > 0) markSync('contacts');
   return added;
 }
 
@@ -4090,6 +4198,8 @@ app.post('/api/import/files', async (req, res, next) => {
           found = await parseAbookSqlite(Buffer.from(book.data, 'base64'));
         } else if (book.type === 'ldif') {
           found = parseLdif(bookText());
+        } else if (book.type === 'vcf' || /^\s*BEGIN:VCARD/i.test(bookText().slice(0, 200))) {
+          found = parseVCards(bookText()); // Google コンタクト・iPhone などの vCard
         } else if (book.type === 'csv') {
           found = parseCsv(bookText());
         }
@@ -4102,8 +4212,9 @@ app.post('/api/import/files', async (req, res, next) => {
         warnings.push(`「${book.name}」の解析に失敗しました: ${err.message}`);
       }
     }
-    const contactsAdded = importContacts(parsedContacts);
-    res.json({ ok: true, accountsAdded, contactsAdded, skippedPop3: skipped, warnings });
+    const stats = {};
+    const contactsAdded = importContacts(parsedContacts, stats);
+    res.json({ ok: true, accountsAdded, contactsAdded, contactsUpdated: stats.updated || 0, contactsFound: parsedContacts.length, skippedPop3: skipped, warnings });
   } catch (err) {
     next(err);
   }

@@ -5561,7 +5561,37 @@ $('#import-btn').onclick = () => {
   $('#import-result').textContent = '';
   $('#file-prefs').value = '';
   $('#file-abook').value = '';
+  $('#file-gcontacts').value = '';
   $('#import-dialog').showModal();
+};
+
+// 取り込むファイルを、サーバーに渡す形にする(種類は拡張子で決める。文字コードの判定はサーバー側)
+async function importBookPayload(f) {
+  const ext = f.name.split('.').pop().toLowerCase();
+  if (ext === 'sqlite') return { name: f.name, type: 'sqlite', data: await readFileBase64(f) };
+  const type = ext === 'ldif' ? 'ldif' : ext === 'vcf' ? 'vcf' : 'csv';
+  return { name: f.name, type, data: await readFileBase64(f), encoding: 'base64' };
+}
+
+// Gmail のアドレス帳(Google コンタクトから書き出したファイル)を取り込む
+$('#import-gcontacts-btn').onclick = async () => {
+  const files = [...$('#file-gcontacts').files];
+  const resultEl = $('#import-result');
+  if (!files.length) {
+    resultEl.className = 'error';
+    resultEl.textContent = 'Google コンタクトから書き出したファイル(contacts.csv)を選んでください';
+    return;
+  }
+  resultEl.className = '';
+  resultEl.textContent = '取り込んでいます…';
+  try {
+    const books = [];
+    for (const f of files) books.push(await importBookPayload(f));
+    await afterImport(await api('/api/import/files', { method: 'POST', body: JSON.stringify({ books }) }), { contactsOnly: true });
+  } catch (err) {
+    resultEl.className = 'error';
+    resultEl.textContent = err.message;
+  }
 };
 
 $('#detect-btn').onclick = async () => {
@@ -5644,28 +5674,7 @@ $('#import-files-btn').onclick = async () => {
     const body = {};
     if (prefsFile) body.prefs = await readFileText(prefsFile);
     body.books = [];
-    for (const f of bookFiles) {
-      const ext = f.name.split('.').pop().toLowerCase();
-      if (ext === 'sqlite') {
-        body.books.push({ name: f.name, type: 'sqlite', data: await readFileBase64(f) });
-      } else if (ext === 'ldif') {
-        body.books.push({
-          name: f.name,
-          type: 'ldif',
-          data: await readFileBase64(f),
-          encoding: 'base64',
-        });
-      } else {
-        // .csv のほか、Thunderbird の「タブ区切り」(.tab/.txt) にも対応。
-        // 文字コード(UTF-8 / Shift_JIS)判定はサーバー側で行うため base64 のまま送る
-        body.books.push({
-          name: f.name,
-          type: 'csv',
-          data: await readFileBase64(f),
-          encoding: 'base64',
-        });
-      }
-    }
+    for (const f of bookFiles) body.books.push(await importBookPayload(f));
     const r = await api('/api/import/files', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -5677,10 +5686,15 @@ $('#import-files-btn').onclick = async () => {
   }
 };
 
-async function afterImport(r) {
+async function afterImport(r, { contactsOnly = false } = {}) {
   const resultEl = $('#import-result');
   resultEl.className = r.warnings?.length ? 'error' : 'ok';
-  let text = `✅ アカウント ${r.accountsAdded} 件、連絡先 ${r.contactsAdded} 件をインポートしました。`;
+  let text = contactsOnly
+    ? `✅ 連絡先 ${r.contactsAdded} 件を取り込みました。`
+    : `✅ アカウント ${r.accountsAdded} 件、連絡先 ${r.contactsAdded} 件をインポートしました。`;
+  if (r.contactsUpdated) text += ` すでにあった ${r.contactsUpdated} 件には、グループなどを書き足しました。`;
+  const dup = (r.contactsFound || 0) - (r.contactsAdded || 0) - (r.contactsUpdated || 0);
+  if (contactsOnly && dup > 0) text += ` (${dup} 件は、すでに同じ内容で入っているため変えていません)`;
   if (r.skippedPop3) text += ` (POP3 アカウント ${r.skippedPop3} 件は IMAP 非対応のためスキップ)`;
   if (r.warnings?.length) text += `\n⚠️ ${r.warnings.join(' / ')}`;
   resultEl.textContent = text;

@@ -842,6 +842,9 @@ dialog .row label.narrow { flex: 0 0 100px; }
 }
 
 /* インポートダイアログ */
+.import-steps { margin: 4px 0 10px; padding-left: 22px; font-size: 13px; line-height: 1.8; }
+#import-google { border-color: var(--accent); }
+#import-google .hint { margin-top: 8px; }
 .import-section {
   border: 1px solid var(--border-light);
   border-radius: 8px;

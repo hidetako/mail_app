@@ -6684,6 +6684,65 @@ async function imapCheck(fn) {
     }
     await page94.close();
 
+    console.log('== 98. Gmail のアドレス帳(Google コンタクトの書き出し)を取り込む ==');
+    {
+      // Google コンタクトの「Google CSV」。メールアドレスは「E-mail N - Value」の列(隣の Label は種類)、
+      // 1 人に複数・1 つのセルに「 ::: 」区切りで複数、ラベルは「* myContacts ::: 医師会」のような形
+      const googleCsv = [
+        'First Name,Middle Name,Last Name,Phonetic First Name,Nickname,Organization Name,Notes,Labels,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Label,E-mail 2 - Value,Phone 1 - Label,Phone 1 - Value',
+        '太郎,,山田,タロウ,,山田医院,"紹介元, 内科",* myContacts ::: 医師会 ::: 紹介元,* Work,taro.g@gcontacts.example,Home,taro.home@gcontacts.example,Mobile,090-0000-0000',
+        'Hanako,,Suzuki,,,,,* myContacts,* ,hanako.g@gcontacts.example ::: hanako2.g@gcontacts.example,,,,',
+        ',,,,,○○薬品,,* myContacts ::: 業者,Work,sales.g@gcontacts.example,,,,',
+        '電話だけ,,の人,,,,,* myContacts,,,,,Mobile,080-1111-2222',
+      ].join('\r\n');
+      const before98 = (await httpJson(APP_PORT, '/api/contacts')).length;
+      await page.click('#import-btn');
+      await page.waitForSelector('#import-dialog[open] #import-google');
+      const guide98 = await page.textContent('#import-google');
+      assert(/contacts\.google\.com/.test(guide98) && /エクスポート/.test(guide98) && /Google CSV/.test(guide98), '取り込み画面に、Google コンタクトからの書き出し方が出ている');
+      await page.click('#import-gcontacts-btn');
+      assert(/ファイル.*選んでください/.test(await page.textContent('#import-result')), 'ファイルを選ばずに押すと、選ぶよう案内する');
+      await page.setInputFiles('#file-gcontacts', { name: 'contacts.csv', mimeType: 'text/csv', buffer: Buffer.from(googleCsv, 'utf8') });
+      await page.click('#import-gcontacts-btn');
+      await page.waitForFunction(() => /取り込みました/.test(document.querySelector('#import-result')?.textContent || ''), null, { timeout: 10000 });
+      const res98 = await page.textContent('#import-result');
+      const all98 = await httpJson(APP_PORT, '/api/contacts');
+      const g98 = (e) => all98.find((c) => c.email === e);
+      assert(/連絡先 5 件/.test(res98) && all98.length === before98 + 5, `Google CSV から、メールアドレスのある連絡先を全部取り込む(電話だけの人は除く) (実際: ${res98.trim()})`);
+      assert(g98('taro.g@gcontacts.example')?.name === '山田 太郎' && g98('taro.home@gcontacts.example')?.name === '山田 太郎', `1 人に複数あるアドレスはそれぞれ取り込み、名前は「姓 名」 (実際: ${g98('taro.g@gcontacts.example')?.name})`);
+      assert(g98('hanako.g@gcontacts.example')?.name === 'Hanako Suzuki' && Boolean(g98('hanako2.g@gcontacts.example')), `英字の名前は「名 姓」。1 つの欄に複数並んだアドレスも分けて取り込む (実際: ${g98('hanako.g@gcontacts.example')?.name})`);
+      assert(g98('sales.g@gcontacts.example')?.name === '○○薬品', '名前が無い連絡先は、会社名を名前にする');
+      const tags98 = g98('taro.g@gcontacts.example')?.tags || [];
+      assert(tags98.includes('医師会') && tags98.includes('紹介元') && !tags98.some((t) => /myContacts/.test(t)) && g98('taro.g@gcontacts.example').memo === '紹介元, 内科', `ラベルはグループに、メモはメモに入る(Google の決まりものの「* myContacts」は除く) (実際: ${tags98.join(',')})`);
+      // 同じファイルをもう一度取り込んでも増えない。ラベルが増えていれば、グループだけ書き足す
+      await page.setInputFiles('#file-gcontacts', { name: 'contacts.csv', mimeType: 'text/csv', buffer: Buffer.from(googleCsv.replace('* myContacts ::: 業者', '* myContacts ::: 業者 ::: 取引先'), 'utf8') });
+      await page.click('#import-gcontacts-btn');
+      await page.waitForFunction(() => /連絡先 0 件/.test(document.querySelector('#import-result')?.textContent || ''), null, { timeout: 10000 });
+      const res98b = await page.textContent('#import-result');
+      const all98b = await httpJson(APP_PORT, '/api/contacts');
+      assert(all98b.length === before98 + 5 && /すでにあった 1 件/.test(res98b) && all98b.find((c) => c.email === 'sales.g@gcontacts.example').tags.includes('取引先'), `取り込み直しても重複せず、増えたラベルだけ書き足す (実際: ${res98b.trim()})`);
+      // vCard(.vcf。iPhone 向けの書き出し)と Outlook CSV も読める
+      const vcf = [
+        'BEGIN:VCARD', 'VERSION:3.0', 'FN:佐藤 次郎', 'N:佐藤;次郎;;;', 'item1.EMAIL;TYPE=INTERNET:jiro.v@gcontacts.example', 'EMAIL;TYPE=INTERNET;TYPE=HOME:jiro.home.v@gcontacts.example', 'CATEGORIES:myContacts,同窓会', 'NOTE:学会で名刺交換', 'END:VCARD',
+        'BEGIN:VCARD', 'VERSION:3.0', 'N:田中;;;;', 'ORG:田中商店;', 'EMAIL;TYPE=INTERNET:tanaka.v@gcontacts.example', 'END:VCARD',
+        'BEGIN:VCARD', 'VERSION:2.1', 'N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E9=AB=98=E6=A9=8B;=E4=B8=89=E9=83=8E;;;', 'EMAIL;INTERNET:saburo.v@gcontacts.example', 'END:VCARD',
+      ].join('\r\n');
+      const outlookCsv = 'First Name,Last Name,E-mail Address,E-mail 2 Address,Company\r\n四郎,伊藤,shiro.o@gcontacts.example,shiro2.o@gcontacts.example,伊藤クリニック\r\n';
+      await page.setInputFiles('#file-gcontacts', [
+        { name: 'contacts.vcf', mimeType: 'text/vcard', buffer: Buffer.from(vcf, 'utf8') },
+        { name: 'outlook.csv', mimeType: 'text/csv', buffer: Buffer.from(outlookCsv, 'utf8') },
+      ]);
+      await page.click('#import-gcontacts-btn');
+      await page.waitForFunction(() => /連絡先 6 件/.test(document.querySelector('#import-result')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      const all98c = await httpJson(APP_PORT, '/api/contacts');
+      const v98 = (e) => all98c.find((c) => c.email === e);
+      assert(v98('jiro.v@gcontacts.example')?.name === '佐藤 次郎' && Boolean(v98('jiro.home.v@gcontacts.example')) && v98('jiro.v@gcontacts.example').tags.join() === '同窓会' && v98('jiro.v@gcontacts.example').memo === '学会で名刺交換',
+        `vCard(複数人入り)から、名前・複数のアドレス・グループ・メモを取り込む (実際: ${JSON.stringify(v98('jiro.v@gcontacts.example') && { name: v98('jiro.v@gcontacts.example').name, tags: v98('jiro.v@gcontacts.example').tags })})`);
+      assert(v98('tanaka.v@gcontacts.example')?.name === '田中' && v98('saburo.v@gcontacts.example')?.name === '高橋 三郎', `vCard の名前は姓・名から組み立て、古い形式(quoted-printable)も読める (実際: ${v98('tanaka.v@gcontacts.example')?.name} / ${v98('saburo.v@gcontacts.example')?.name})`);
+      assert(v98('shiro.o@gcontacts.example')?.name === '伊藤 四郎' && Boolean(v98('shiro2.o@gcontacts.example')), `Outlook CSV(E-mail Address / E-mail 2 Address)も読める (実際: ${v98('shiro.o@gcontacts.example')?.name})`);
+      await page.click('#import-dialog .cancel');
+    }
+
     console.log('== 96. 情報量(メールの大きさ)で並べ替える ==');
     // 古い日付の大きなメール(添付つき)を入れておく。日付順なら下の方、サイズ順なら先頭に来るはず
     await imapCheck(async (client) => {
