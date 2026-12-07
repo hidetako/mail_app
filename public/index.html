@@ -70,6 +70,7 @@
   <!-- 接続できないアカウントの自動診断(失敗中だけ表示) -->
   <div id="update-banner" hidden></div>
   <div id="join-banner" hidden></div>
+  <div id="outbox-banner" hidden></div>
   <div id="health-banner" hidden></div>
 
   <!-- メールビュー(3ペイン) -->
@@ -452,9 +453,6 @@
         <label>📎 添付ファイル
           <input type="file" id="compose-files" multiple>
         </label>
-        <label class="narrow" style="flex:0 0 220px">⏰ 予約送信(任意)
-          <input type="datetime-local" id="compose-sendat">
-        </label>
       </div>
       <div id="compose-file-list"></div>
       <div class="dialog-actions">
@@ -606,10 +604,13 @@
 
   <!-- 送信予約一覧ダイアログ -->
   <dialog id="outbox-dialog">
-    <h2>⏰ 送信予約</h2>
+    <h2>⏰ 送られていない予約メール</h2>
+    <p class="hint" id="outbox-note">予約送信の機能は取りやめました。予約したメールを送れるのは、その時刻に PC とアプリが動いていて、
+      ネットワークにもつながっているときだけで、送られなかったことに気づけない危険があるためです。
+      下のメールは <b>まだ送られていません</b>。1 通ずつ「今すぐ送る」か「取り消す」を選んでください(自動では送りません)。</p>
     <table id="outbox-table">
       <thead>
-        <tr><th>宛先</th><th>件名</th><th>送信予定</th><th>状態</th><th></th></tr>
+        <tr><th>宛先</th><th>件名</th><th>予約していた日時</th><th>状態</th><th></th></tr>
       </thead>
       <tbody id="outbox-items"></tbody>
     </table>

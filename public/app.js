@@ -697,11 +697,11 @@ function renderFolderPane() {
       pane.appendChild(nr);
     }
 
-    // 送信予約があれば表示
+    // 取りやめる前に予約されていて、まだ送られていないメールがあれば表示
     if (state.outbox.length) {
       const ob = document.createElement('div');
       ob.className = 'account-row outbox-row' + (hasUnified ? ' smart-child' : '');
-      ob.innerHTML = `${smartAvatarHtml('予', '#5b7a99')}<span class="label">送信予約</span><span class="badge badge-outbox">${state.outbox.length}</span>`;
+      ob.innerHTML = `${smartAvatarHtml('予', '#c0392b')}<span class="label">送られていない予約</span><span class="badge badge-outbox">${state.outbox.length}</span>`;
       ob.onclick = () => openOutboxDialog();
       pane.appendChild(ob);
     }
@@ -2677,6 +2677,7 @@ async function refreshBadges() {
     notifyNewMail(state.unreadCounts, counts);
     state.unreadCounts = counts;
     state.outbox = outbox;
+    renderOutboxBanner();
     state.drafts = drafts;
     renderFolderPane();
   } catch {}
@@ -2956,27 +2957,58 @@ function notifyNewMail(prevCounts, newCounts) {
   }
 }
 
+// 予約送信は取りやめた。以前に予約されていて送られていないメールがあれば、画面の上に出して気づけるようにする
+function renderOutboxBanner() {
+  const el = $('#outbox-banner');
+  if (!el) return;
+  el.hidden = !state.outbox.length;
+  if (!state.outbox.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = `<span>⏰</span><strong>予約していたメールが ${state.outbox.length} 通、まだ送られていません</strong>
+    <span>予約送信の機能は取りやめました。自動では送りません。</span>
+    <button type="button">内容を見て、送るか取り消すか選ぶ</button>`;
+  el.querySelector('button').onclick = () => openOutboxDialog();
+}
+
 function openOutboxDialog() {
   const tbody = $('#outbox-items');
   tbody.innerHTML = '';
   if (!state.outbox.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="dim">送信予約はありません</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" class="dim">送られていない予約メールはありません</td></tr>';
   }
   for (const it of state.outbox) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${escapeHtml(it.to)}</td>
+      <td>${escapeHtml(it.to)}<div class="dim">${escapeHtml(it.accountEmail || '')} から</div></td>
       <td>${escapeHtml(it.subject || '(件名なし)')}${
         it.attachmentCount ? ` 📎${it.attachmentCount}` : ''
       }</td>
       <td>${new Date(it.sendAt).toLocaleString('ja-JP')}</td>
-      <td class="dim">${it.lastError ? `⚠️ ${escapeHtml(it.lastError)}` : '待機中'}</td>
-      <td><button type="button">キャンセル</button></td>`;
-    tr.querySelector('button').onclick = async () => {
-      await api(`/api/outbox/${it.id}`, { method: 'DELETE' });
+      <td class="dim">${it.lastError ? `⚠️ ${escapeHtml(it.lastError)}` : '送られていません'}</td>
+      <td class="outbox-actions"><button type="button" class="outbox-send">今すぐ送る</button> <button type="button" class="outbox-cancel">取り消す</button></td>`;
+    const refresh = async () => {
       await refreshBadges();
       openOutboxDialog();
-      toast('予約をキャンセルしました');
+    };
+    tr.querySelector('.outbox-send').onclick = async (e) => {
+      if (!confirm(`${it.to} あてのメール「${it.subject || '(件名なし)'}」を、いま送ります。よろしいですか?`)) return;
+      e.currentTarget.disabled = true;
+      try {
+        await api(`/api/outbox/${it.id}/send-now`, { method: 'POST' });
+        toast('送信しました');
+        notifyOtherWindows('sent');
+      } catch (err) {
+        toast(`⚠️ 送れませんでした: ${err.message}`, { ms: 8000 });
+      }
+      await refresh();
+    };
+    tr.querySelector('.outbox-cancel').onclick = async () => {
+      if (!confirm(`${it.to} あてのメール「${it.subject || '(件名なし)'}」の予約を取り消します(メールは送られず、内容も消えます)。よろしいですか?`)) return;
+      await api(`/api/outbox/${it.id}`, { method: 'DELETE' });
+      toast('予約を取り消しました');
+      await refresh();
     };
     tbody.appendChild(tr);
   }
@@ -3276,7 +3308,6 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   $('#compose-bcc-self').checked = state.ui.bccSelf !== false;
   $('#compose-files').value = '';
   $('#compose-file-list').innerHTML = '';
-  $('#compose-sendat').value = '';
   $('#compose-error').textContent = '';
   $('#ai-instructions').value = '';
   $('#ai-compose-error').textContent = '';
@@ -3725,13 +3756,10 @@ $('#compose-form').onsubmit = async (e) => {
   const sendBtn = $('#compose-form button.primary');
   sendBtn.disabled = true;
   const errEl = $('#compose-error');
-  const sendAtValue = $('#compose-sendat').value;
   const attCount = $('#compose-files').files.length;
-  errEl.textContent = sendAtValue
-    ? '予約中…'
-    : attCount
-      ? `送信中…(添付 ${attCount} 件をアップロードしています。回線によっては時間がかかります)`
-      : '送信中…';
+  errEl.textContent = attCount
+    ? `送信中…(添付 ${attCount} 件をアップロードしています。回線によっては時間がかかります)`
+    : '送信中…';
   try {
     const bccSelf = $('#compose-bcc-self').checked;
     state.ui.bccSelf = bccSelf; // 次回のデフォルトとして記憶
@@ -3749,27 +3777,11 @@ $('#compose-form').onsubmit = async (e) => {
       sendId: composeSendId,
     };
     if (!payload.to) throw new Error('宛先を入力してください');
-    if (sendAtValue) {
-      const when = new Date(sendAtValue);
-      if (isNaN(when) || when.getTime() < Date.now() - 60000) {
-        throw new Error('予約日時は未来の日時を指定してください');
-      }
-      await api('/api/outbox', {
-        method: 'POST',
-        body: JSON.stringify({ ...payload, sendAt: when.toISOString() }),
-      });
-      composeSent = true;
-      $('#compose-dialog').close();
-      toast(`${when.toLocaleString('ja-JP')} に送信を予約しました`);
-      refreshBadges();
-      notifyOtherWindows('outbox');
-    } else {
-      const sent = await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
-      composeSent = true;
-      $('#compose-dialog').close();
-      toast(sent.duplicate ? '送信済みでした(同じメールを二重に送らないようにしました)' : '送信しました');
-      notifyOtherWindows('sent');
-    }
+    const sent = await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
+    composeSent = true;
+    $('#compose-dialog').close();
+    toast(sent.duplicate ? '送信済みでした(同じメールを二重に送らないようにしました)' : '送信しました');
+    notifyOtherWindows('sent');
     // サーバー上の下書き(Gmailなど)から送信した場合は、その下書きを消す
     if (state.serverDraft) {
       const d = state.serverDraft;

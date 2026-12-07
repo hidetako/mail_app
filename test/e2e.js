@@ -1392,7 +1392,7 @@ async function imapCheck(fn) {
     assert(true, 'アイコン背景色が反映される (実際: rgb(204, 0, 0))');
     await page.screenshot({ path: path.join(SHOT_DIR, '6-marks-unified.png') });
 
-    console.log('== 17. 検索・未読・添付・PDF・予約送信・バッジ・写真・タブ ==');
+    console.log('== 17. 検索・未読・添付・PDF・予約送信の取りやめ・バッジ・写真・タブ ==');
     // 検索(件名)
     await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
     await page.waitForSelector('#list-items tr:has-text("Weekly digest")', { timeout: 10000 });
@@ -1610,54 +1610,41 @@ async function imapCheck(fn) {
     const singleZipBtn = await page.$('#preview-pane .zip-all');
     assert(!singleZipBtn, '添付1件のときは一括ボタンを出さない');
 
-    // 予約送信: 未来の予約 → 一覧に出る → キャンセル
+    // 予約送信は取りやめた(PC が動いていない時刻には送れず、送れなかったことに気づけないため)
     const cw17b = await composeWin(() => page.click('#compose-btn'));
-    await cw17b.fill('#compose-to', 'future@example.com');
-    await cw17b.fill('#compose-text', '予約送信テスト');
-    const future = new Date(Date.now() + 3 * 60000);
-    const pad = (n) => String(n).padStart(2, '0');
-    await cw17b.fill(
-      '#compose-sendat',
-      `${future.getFullYear()}-${pad(future.getMonth() + 1)}-${pad(future.getDate())}T${pad(future.getHours())}:${pad(future.getMinutes())}`
-    );
-    await closeWin(cw17b, () => cw17b.click('#compose-form button.primary'));
-    await page.evaluate(() => refreshBadges());
-    await page.waitForSelector('#folder-pane .outbox-row', { timeout: 10000 });
-    assert(true, '予約するとフォルダペインに「送信予約」が表示される');
-    await page.click('#folder-pane .outbox-row');
-    await page.waitForSelector('#outbox-dialog[open]');
-    const outboxRow = await page.textContent('#outbox-items');
-    assert(outboxRow.includes('future@example.com'), '予約一覧に宛先と日時が表示される');
-    await page.click('#outbox-items button');
-    await page.waitForFunction(
-      () => !document.querySelector('#outbox-items tr td:first-child') ||
-        document.querySelector('#outbox-items').textContent.includes('ありません'),
-      { timeout: 5000 }
-    );
-    assert(true, '予約をキャンセルできる');
-    await page.click('#outbox-dialog .cancel');
-
-    // 予約送信: 期限が来たら自動送信される(APIで過去時刻を登録 → ワーカーが送信)
+    assert(!(await cw17b.$('#compose-sendat')) && !/予約/.test(await cw17b.textContent('#compose-form')), '作成画面に予約送信の欄は無い');
+    await closeWin(cw17b, () => cw17b.click('#compose-dialog .cancel'));
     const preCount = smtpReceived.length;
     const acctList = await fetch(`http://localhost:${APP_PORT}/api/config`).then((r) => r.json());
     const mainAcc = acctList.accounts.find((a) => a.email === USER);
-    await fetch(`http://localhost:${APP_PORT}/api/outbox`, {
+    const sched17 = await fetch(`http://localhost:${APP_PORT}/api/outbox`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        account: mainAcc.id,
-        to: 'scheduled@example.com',
-        subject: '予約送信(自動)',
-        text: '時間になったので送信',
-        sendAt: new Date(Date.now() - 1000).toISOString(),
-      }),
+      body: JSON.stringify({ account: mainAcc.id, to: 'scheduled@example.com', subject: '予約送信', text: '予約', sendAt: new Date(Date.now() + 60000).toISOString() }),
     });
-    await new Promise((r) => setTimeout(r, 2000)); // ワーカー(500ms間隔)を待つ
-    assert(
-      smtpReceived.length === preCount + 1 &&
-        smtpReceived[smtpReceived.length - 1].to.includes('scheduled@example.com'),
-      '予約時刻になると自動送信される'
-    );
+    assert(sched17.status === 410 && /取りやめ/.test((await sched17.json()).error), `新しい予約は受け付けない (実際: ${sched17.status})`);
+    // 取りやめる前に予約されていたメール(この PC に残っているもの)は、勝手に送らず・消さず、利用者に選んでもらう
+    const outboxPath17 = path.join(dataDir, 'outbox.json');
+    const left17 = (id, to, when) => ({ id, accountId: mainAcc.id, to, cc: '', bcc: '', subject: `残っていた予約 ${id}`, text: '以前に予約したメール', bccSelf: false, attachments: [], sendAt: new Date(when).toISOString(), createdAt: new Date(Date.now() - 86400000).toISOString(), attempts: 0, lastError: null });
+    fs.writeFileSync(outboxPath17, JSON.stringify([left17('old-a', 'past@example.com', Date.now() - 3600000), left17('old-b', 'future@example.com', Date.now() + 3600000)]));
+    await new Promise((r) => setTimeout(r, 2500));
+    assert(smtpReceived.length === preCount && JSON.parse(fs.readFileSync(outboxPath17, 'utf8')).length === 2, '以前の予約は、時刻を過ぎていても自動では送らない(消しもしない)');
+    await page.evaluate(() => refreshBadges());
+    await page.waitForFunction(() => !document.querySelector('#outbox-banner').hidden, null, { timeout: 10000 });
+    const banner17 = await page.textContent('#outbox-banner');
+    assert(/2 通/.test(banner17) && /まだ送られていません/.test(banner17) && (await page.$('#folder-pane .outbox-row')), `送られていない予約があることを、画面の上の帯と左の一覧で知らせる (実際: ${banner17.replace(/\s+/g, ' ').trim().slice(0, 60)})`);
+    await page.click('#outbox-banner button');
+    await page.waitForSelector('#outbox-dialog[open]');
+    const outboxText = await page.textContent('#outbox-dialog');
+    assert(/取りやめました/.test(outboxText) && outboxText.includes('past@example.com') && outboxText.includes('future@example.com') && /送られていません/.test(outboxText), '一覧に、取りやめた理由と、送られていないメールの宛先が出る');
+    await page.click('#outbox-items tr:has-text("past@example.com") .outbox-send'); // 確認の問いは、テスト全体の設定で「はい」になる
+    await page.waitForFunction(() => !document.querySelector('#outbox-items').textContent.includes('past@example.com'), null, { timeout: 10000 });
+    assert(smtpReceived.length === preCount + 1 && smtpReceived[smtpReceived.length - 1].to.includes('past@example.com'), '「今すぐ送る」で、その 1 通だけを送る');
+    await page.click('#outbox-items tr:has-text("future@example.com") .outbox-cancel');
+    await page.waitForFunction(() => document.querySelector('#outbox-items').textContent.includes('ありません'), null, { timeout: 10000 });
+    assert(smtpReceived.length === preCount + 1 && JSON.parse(fs.readFileSync(outboxPath17, 'utf8')).length === 0, '「取り消す」で、送らずに予約を消す');
+    await page.click('#outbox-dialog .cancel');
+    assert((await page.$eval('#outbox-banner', (el) => el.hidden)) && !(await page.$('#folder-pane .outbox-row')), '片付くと、帯も左の一覧の表示も消える');
 
     // 差出人の写真: アドレス帳に写真を登録すると表示に使われる
     const tinyPng =

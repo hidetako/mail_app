@@ -5932,10 +5932,9 @@ app.post('/api/messages/:uid/move', async (req, res, next) => {
   }
 });
 
-// ---- 予約送信 ----
+// ---- 予約送信(取りやめ。以前の予約の後始末だけ残す) ----
 
 const OUTBOX_PATH = path.join(DATA_DIR, 'outbox.json');
-const OUTBOX_INTERVAL_MS = Number(process.env.OUTBOX_INTERVAL_MS) || 30000;
 
 function loadOutbox() {
   try {
@@ -5949,41 +5948,12 @@ function saveOutbox(items) {
   fs.writeFileSync(OUTBOX_PATH, JSON.stringify(items));
 }
 
-app.post('/api/outbox', async (req, res, next) => {
-  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, sendAt, forwardFrom } =
-    req.body || {};
-  if (!to || !text) return res.status(400).json({ error: '宛先と本文は必須です' });
-  const when = new Date(sendAt);
-  if (!sendAt || isNaN(when)) {
-    return res.status(400).json({ error: '予約日時が正しくありません' });
-  }
-  try {
-    getAccount(accountId); // アカウント・パスワードの存在確認
-    const allAttachments = [
-      ...(attachments || []),
-      ...(await resolveForwardAttachments(forwardFrom)),
-    ];
-    const items = loadOutbox();
-    items.push({
-      id: crypto.randomUUID(),
-      accountId,
-      to,
-      cc: cc || '',
-      bcc: bcc || '',
-      subject: subject || '',
-      text,
-      bccSelf: Boolean(bccSelf),
-      attachments: allAttachments,
-      sendAt: when.toISOString(),
-      createdAt: new Date().toISOString(),
-      attempts: 0,
-      lastError: null,
-    });
-    saveOutbox(items);
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
+// 予約送信は取りやめた。予約したメールを送れるのは「その時刻に、その PC でアプリが動いていて、ネットワークにも
+// つながっている」ときだけで、常に動いているサーバーが無い以上、送られなかったことに気づけない危険が大きいため。
+// 新しい予約は受け付けない。取りやめる前に予約されていたメールは、勝手に送ったり消したりせず、一覧に残して
+// 「今すぐ送る」か「取り消す」かを利用者に選んでもらう
+app.post('/api/outbox', (req, res) => {
+  res.status(410).json({ error: '予約送信の機能は取りやめました(PC が動いていない時刻には送れず、送れなかったことに気づけないため)。すぐ送る場合は、もう一度「送信」を押してください' });
 });
 
 app.get('/api/outbox', (req, res) => {
@@ -5994,6 +5964,7 @@ app.get('/api/outbox', (req, res) => {
       to: it.to,
       subject: it.subject,
       sendAt: it.sendAt,
+      createdAt: it.createdAt || '',
       lastError: it.lastError,
       attachmentCount: (it.attachments || []).length,
       accountEmail:
@@ -6012,30 +5983,31 @@ app.delete('/api/outbox/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-async function processOutbox() {
-  const items = loadOutbox();
-  const now = Date.now();
-  let changed = false;
-  const remaining = [];
-  for (const it of items) {
-    if (new Date(it.sendAt).getTime() > now || it.attempts >= 5) {
-      remaining.push(it);
-      continue;
+// 取りやめる前に予約されていたメールを、いま送る(利用者が一覧で「今すぐ送る」を押したとき)
+const outboxSending = new Set();
+app.post('/api/outbox/:id/send-now', async (req, res, next) => {
+  const id = String(req.params.id);
+  if (outboxSending.has(id)) return res.status(409).json({ error: '送信中です' });
+  const it = loadOutbox().find((x) => x.id === id);
+  if (!it) return res.status(404).json({ error: '予約が見つかりません(すでに送ったか、取り消されています)' });
+  outboxSending.add(id);
+  try {
+    await deliverMail(getAccount(it.accountId), it);
+    saveOutbox(loadOutbox().filter((x) => x.id !== id));
+    console.log(`予約されていたメールを送信しました: ${it.to}`);
+    res.json({ ok: true });
+  } catch (err) {
+    const items = loadOutbox();
+    const cur = items.find((x) => x.id === id);
+    if (cur) {
+      cur.lastError = err.message;
+      saveOutbox(items);
     }
-    changed = true;
-    try {
-      const account = getAccount(it.accountId);
-      await deliverMail(account, it);
-      console.log(`予約送信: ${it.to} 宛のメールを送信しました`);
-    } catch (err) {
-      it.attempts += 1;
-      it.lastError = err.message;
-      remaining.push(it);
-      console.log(`予約送信に失敗 (${it.attempts}回目): ${err.message}`);
-    }
+    next(err);
+  } finally {
+    outboxSending.delete(id);
   }
-  if (changed) saveOutbox(remaining);
-}
+});
 
 // ---- スマートビュー(全アカウント横断: 要返信・重要・未読・送信済み) ----
 
@@ -6374,8 +6346,6 @@ server.listen(PORT, HOST, () => {
   }
   if (openAtStart) openBrowser(url);
 
-  // 予約送信ワーカー
-  setInterval(() => processOutbox().catch(() => {}), OUTBOX_INTERVAL_MS);
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {
