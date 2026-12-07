@@ -56,7 +56,7 @@
     </button>
     <input type="search" id="contact-search" class="abook-only" placeholder="連絡先を検索…">
     <div class="spacer"></div>
-    <button id="import-btn" class="tool" title="Thunderbirdからアカウントとアドレス帳を取り込む">
+    <button id="import-btn" class="tool" title="Gmail(Google コンタクト)のアドレス帳や、Thunderbird のアカウントとアドレス帳を取り込む">
       <span class="icon">📦</span>インポート
     </button>
     <button id="ai-settings-btn" class="tool" title="Claude APIによる返信アシストの設定">
@@ -648,20 +648,35 @@
 
   <!-- インポートダイアログ -->
   <dialog id="import-dialog">
-    <h2>📦 Thunderbird からインポート</h2>
+    <h2>📦 インポート(取り込み)</h2>
+    <section class="import-section" id="import-google">
+      <h3>📇 Gmail のアドレス帳(Google コンタクト)</h3>
+      <ol class="import-steps">
+        <li><a href="https://contacts.google.com/" target="_blank" rel="noopener">Google コンタクト(contacts.google.com)</a> を開き、
+          左のメニューの <b>「エクスポート」</b> を押します。</li>
+        <li>形式は <b>「Google CSV」</b> のまま <b>「エクスポート」</b> を押すと、<code>contacts.csv</code> がダウンロードされます。</li>
+        <li>下でそのファイルを選んで <b>「アドレス帳に取り込む」</b> を押します。</li>
+      </ol>
+      <label>書き出したファイル(<code>contacts.csv</code>。Outlook CSV・vCard(<code>.vcf</code>)でも可)
+        <input type="file" id="file-gcontacts" multiple accept=".csv,.vcf,.txt">
+      </label>
+      <button id="import-gcontacts-btn" class="primary">📥 アドレス帳に取り込む</button>
+      <p class="hint">名前・メールアドレス(1 人に複数あれば全部)・ラベル(グループになります)・メモを取り込みます。
+        すでにあるアドレスは重ねて作らず、グループだけ足します。取り込んだアドレス帳は、ほかの PC にも自動で届きます。</p>
+    </section>
     <section class="import-section">
-      <h3>このPCのプロファイルから</h3>
+      <h3>Thunderbird: このPCのプロファイルから</h3>
       <button id="detect-btn">🔍 Thunderbird プロファイルを検索</button>
       <div id="profiles-result"></div>
     </section>
     <section class="import-section">
-      <h3>ファイルを指定して</h3>
+      <h3>Thunderbird: ファイルを指定して</h3>
       <label>アカウント設定 (プロファイル内の <code>prefs.js</code>)
         <input type="file" id="file-prefs" accept=".js">
       </label>
       <label>アドレス帳 (<code>abook.sqlite</code> / エクスポートした <code>.ldif</code> <code>.csv</code> <code>.tab</code>。
         文字コードは UTF-8 / Shift_JIS どちらでも可)
-        <input type="file" id="file-abook" multiple accept=".sqlite,.ldif,.csv,.tab,.txt">
+        <input type="file" id="file-abook" multiple accept=".sqlite,.ldif,.csv,.tab,.txt,.vcf">
       </label>
       <button id="import-files-btn" class="primary">ファイルからインポート</button>
     </section>
