@@ -4374,6 +4374,9 @@ function renderSyncStatus(st) {
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
   installerUpdateSupported = !!st.installerUpdate;
+  for (const c of st.legacyCleanups || []) {
+    lines.push(`🧹 ${c.account}: 以前の版が残していた古い同期データ ${c.moved} 通を、ゴミ箱へ移しました(${fmtSyncTime(c.at)})`);
+  }
   // POP3 のアカウント(病院のメールなど)が、PC 間の同期に使えているか
   for (const p of st.pop3Sync || []) {
     if (p.ok) lines.push(`🔗 ${p.email}: このメールサーバーは IMAP にも対応しているので、PC 間の同期に使っています(${p.host}:${p.port})`);
