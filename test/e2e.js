@@ -6979,6 +6979,65 @@ async function imapCheck(fn) {
       else fs.rmSync(updPath95, { force: true });
     }
 
+    // ---- 100. 二重に開いたメインの窓は、新しい側が自分で閉じる ----
+    // (起動する側の確認をすり抜けて二つ目の窓が開いても、画面の側で片付ける)
+    console.log('== 100. 二重に開いたメインの窓は、新しい側が自分で閉じる ==');
+    {
+      const count100 = async () => (await httpJson(APP_PORT, '/api/presence')).windows;
+      const before100 = await count100();
+      // 同じブラウザの中に、メインの窓をもう一つ開く
+      const openSame = async (url) => {
+        const [p] = await Promise.all([page.waitForEvent('popup'), page.evaluate((u) => void window.open(u, '_blank'), url)]);
+        return p;
+      };
+      const dupErrors = [];
+      const origin100 = await page.evaluate(() => location.origin); // (アドレスが違うと別のアプリ扱いになる。実際の窓はいつも同じアドレスで開く)
+      const dup = await openSame(`${origin100}/`);
+      dup.on('pageerror', (e) => dupErrors.push(e.message));
+      const closed100 = dup.isClosed() ? Promise.resolve(true) : new Promise((r) => dup.on('close', () => r(true)));
+      const didClose = await Promise.race([closed100, new Promise((r) => setTimeout(() => r(false), 8000))]);
+      // 自分で閉じられない画面(ふつうのタブなど)では、案内を出して数に入らない
+      const notice = didClose ? false : await dup.$('#duplicate-notice').then(Boolean).catch(() => false);
+      assert(didClose || notice, `二つ目のメインの窓は自分で閉じる(閉じられない画面では案内を出す) (閉じた: ${didClose} / 案内: ${notice})`);
+      await page.waitForFunction(() => [...document.querySelectorAll('.toast, #toast')].some((t) => /二重に開いた窓を閉じました/.test(t.textContent)), null, { timeout: 5000 }).catch(() => {});
+      const toast100 = await page.evaluate(() => /二重に開いた窓を閉じました/.test(document.body.textContent));
+      assert(toast100, '先に開いていた窓に「二重に開いた窓を閉じました」と出る');
+      await page.waitForTimeout(800);
+      assert((await count100()) === before100, `開いている画面の数は増えない (前: ${before100} / 後: ${await count100()})`);
+      const st100 = await httpJson(APP_PORT, '/api/sync/status');
+      assert((st100.windowLog || []).some((l) => /二重に開いた窓が自分で閉じた/.test(l)), '二重に開いた窓を閉じたことが記録に残る');
+      if (!didClose) await dup.close().catch(() => {});
+      assert(dupErrors.length === 0, `二つ目の窓で JS エラーなし (${dupErrors.join(' / ') || 'なし'})`);
+      // 先に開いていた窓はそのまま使える(閉じない・案内も出ない)
+      assert(!page.isClosed() && !(await page.$('#duplicate-notice')), '先に開いていた窓はそのまま使える');
+      // 別ウィンドウ(作成・メッセージ)は対象外: 開いても閉じられない
+      const sa = await openSame(`${origin100}/?standalone=compose`);
+      await page.waitForTimeout(1500);
+      assert(!sa.isClosed() && !(await sa.$('#duplicate-notice')), '作成などの別ウィンドウは、二重の窓として閉じられない');
+      await sa.close().catch(() => {});
+      // 自分で閉じられない画面(ふつうのブラウザのタブなど)では、案内を出し、開いている画面の数には入れない。
+      // 「それでもこの窓を使う」で使い続けられる(使えなくなることはない)
+      const blocked = await openSame('about:blank');
+      await blocked.addInitScript(() => {
+        window.close = () => {};
+      });
+      await blocked.goto(`${origin100}/`);
+      await blocked.waitForSelector('#duplicate-notice[open]', { timeout: 8000 }).catch(() => {});
+      const notice100 = await blocked.$('#duplicate-notice[open]').then(Boolean);
+      await page.waitForTimeout(500);
+      assert(notice100 && (await count100()) === before100, `閉じられない画面では案内を出し、開いている画面の数に入れない (案内: ${notice100} / 数: ${await count100()})`);
+      await blocked.click('#duplicate-keep');
+      await page.waitForTimeout(800);
+      assert(!(await blocked.$('#duplicate-notice')) && (await count100()) === before100 + 1, `「それでもこの窓を使う」で使い続けられる (数: ${await count100()})`);
+      await blocked.close().catch(() => {});
+      await page.waitForTimeout(500);
+      // 画面を読み込み直しても(更新のあとの読み込み直し)、自分を二重と見誤らない
+      await page.reload();
+      await page.waitForSelector('#folder-pane, #folders, .folder', { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(1500);
+      assert(!page.isClosed() && !(await page.$('#duplicate-notice')), '読み込み直しても、自分を二重の窓と見誤らない');
+    }
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

@@ -316,8 +316,86 @@ function ask(question) {
   }));
 }
 
+// ---- 起動口が二つ同時に走らないようにする ----
+// アイコンを押してから画面が出るまでには、更新の確認などで数秒〜数十秒かかる。そのあいだにもう一度
+// アイコンを押すと、本体がまだ応答していないので二つ目の起動口も「動いていない」と判断して起動を始め、
+// 窓が二つ開いていた(二つ目の本体は「ポートが使用中」で終わるが、その前に窓を開く)。
+// 起動を始める前に控え(mailapp-starting.lock)を取り、先に起動を始めた起動口がいれば、
+// 二つ目は起動せずに本体が立ち上がるのを待つ
+const startingLock = path.join(root, 'mailapp-starting.lock');
+const STARTING_MS = 5 * 60 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function pidAlive(pid) {
+  if (!pid || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+// 起動の途中の別の起動口(控えが新しく、その処理が生きている)
+function otherStarting() {
+  try {
+    const l = JSON.parse(fs.readFileSync(startingLock, 'utf8'));
+    return Date.now() - (l.at || 0) < STARTING_MS && pidAlive(Number(l.pid));
+  } catch {
+    return false;
+  }
+}
+// 動いている監視役(本体を立ち上げ直している最中かもしれない)
+function otherSupervisor() {
+  try {
+    return pidAlive(Number(fs.readFileSync(path.join(root, 'mailapp-supervisor.pid'), 'utf8').trim()));
+  } catch {
+    return false;
+  }
+}
+// 控えを取る(取れたら true)。「無ければ作る」で取るので、同時に走っても取れるのは一つ
+function claimStarting() {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(startingLock, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err.code !== 'EEXIST') return true; // 控えを書けない環境では、起動を止めない
+      if (otherStarting()) return false;
+      try {
+        fs.rmSync(startingLock, { force: true }); // 古い控え(前回の起動の残り)は片付けて取り直す
+      } catch {}
+    }
+  }
+  return !otherStarting();
+}
+function releaseStarting() {
+  try {
+    if (JSON.parse(fs.readFileSync(startingLock, 'utf8')).pid === process.pid) fs.rmSync(startingLock, { force: true });
+  } catch {}
+}
+process.on('exit', releaseStarting);
+// 別の起動口が本体を立ち上げるのを待つ。立ち上がったら true。
+// 待っても立ち上がらなければ false(控えが残っていただけ等。その場合はこちらで起動する = 起動できなくなることはない)
+async function waitForOtherLauncher() {
+  const limit = otherStarting() ? 3 * 60 * 1000 : otherSupervisor() ? 30 * 1000 : 0;
+  if (!limit) return false;
+  console.log('別の起動口が起動の途中です。立ち上がるのを待ちます…');
+  const t0 = Date.now();
+  while (Date.now() - t0 < limit) {
+    if (await isRunning()) return true;
+    if (!otherStarting() && !otherSupervisor()) return isRunning();
+    await sleep(700);
+  }
+  return isRunning();
+}
+
 (async () => {
-  if (await isRunning()) {
+  let running = await isRunning();
+  if (!running) running = await waitForOtherLauncher();
+  // 控えを取れなかった = ほぼ同時にもう一つの起動口が起動を始めた。そちらに任せて待つ
+  if (!running && !claimStarting()) running = await waitForOtherLauncher();
+  if (running) {
     // 裏で動いている監視役に「いま更新して」と頼み、新しい版で立ち上がってから画面を開く
     // (そうしないと「立ち上げ直したのに版が変わらない」ように見える)
     // 画面が開いているかは、更新を頼む前に確かめる(更新で本体が立ち上げ直されると、しばらく分からなくなる)
@@ -333,7 +411,8 @@ function ask(question) {
       return;
     }
     console.log(`すでに起動しています → ${url} を開きます`);
-    openBrowser(url);
+    // (更新を待っているあいだに窓が開いたかもしれないので、開く側でもう一度確かめる)
+    openBrowser(url, { who: 'second-launch' });
     setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
     return;
   }
@@ -406,6 +485,17 @@ function supervise() {
     });
   };
   launch();
+  // 本体が応答を始めたら、起動の途中の控えを外す(以後は「動いている」ことが本体の応答で分かる)
+  const lockTimer = setInterval(async () => {
+    if (await isRunning()) {
+      releaseStarting();
+      clearInterval(lockTimer);
+    }
+  }, 1000);
+  setTimeout(() => {
+    releaseStarting();
+    clearInterval(lockTimer);
+  }, STARTING_MS).unref();
 
   // 実行中の更新確認(起動直後は起動時の更新が済んでいるので、少し待ってから)
   writeUpdateStatus({ available: null, error: '', checkedAt: 0, startedAt: Date.now() }); // まだ確認していない

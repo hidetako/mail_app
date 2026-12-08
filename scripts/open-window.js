@@ -22,10 +22,13 @@ const url = `http://localhost:${port}`;
     console.log('すでに画面が開いています(その画面を使ってください。新しい窓は開きません)');
     return;
   }
-  const how = openBrowser(url);
+  // (更新を待っているあいだに窓が開いたかもしれないので、開く側でもう一度確かめる)
+  const how = openBrowser(url, { who: 'icon' });
   console.log(
     how === 'skipped'
       ? 'すでに起動しています(画面は開きません)'
-      : `すでに起動しています。画面を開きました: ${url}`
+      : how === 'already-open' || how === 'opening'
+        ? 'すでに起動しています(画面はすでに開いている・開いている最中なので、新しい窓は開きません)'
+        : `すでに起動しています。画面を開きました: ${url}`
   );
 })();

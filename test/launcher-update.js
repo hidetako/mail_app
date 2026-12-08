@@ -275,7 +275,8 @@ async function version() {
       const d = path.join(tmp, `data-${fakeWindows}-${appliedAgoMs}`);
       fs.mkdirSync(d, { recursive: true });
       if (appliedAgoMs !== null) fs.writeFileSync(path.join(app, 'mailapp-update.json'), JSON.stringify({ appliedAt: Date.now() - appliedAgoMs }));
-      const env = { ...baseEnv, PORT: '3976', DATA_DIR: d, NO_BROWSER: '', MAILAPP_OPEN_LOG: log, MAILAPP_SUPERVISOR: '' }; // 古い監視役は印を付けない
+      // (同じポートで続けて起動するので、「ほかの起動口が開いている最中」の見張りは切っておく。見張り自体は下の場面で確かめる)
+      const env = { ...baseEnv, PORT: '3976', DATA_DIR: d, NO_BROWSER: '', MAILAPP_OPEN_LOG: log, MAILAPP_SUPERVISOR: '', MAILAPP_OPENING_MS: '0' }; // 古い監視役は印を付けない
       if (fakeWindows !== null) env.MAILAPP_FAKE_OS_WINDOWS = String(fakeWindows);
       const proc = spawn(process.execPath, [path.join(app, 'server.js')], { cwd: app, env, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
@@ -292,6 +293,104 @@ async function version() {
       assert((await runServer(null, 5000)) === 0, '窓の一覧を見られない環境では、更新を取り込んだ直後の起動なら窓を開かない');
       assert((await runServer(null, 10 * 60 * 1000)) === 1, 'ふつうの起動(更新の直後でない)なら窓を開く');
     }
+  }
+
+  console.log('== 起動の途中でアイコンを押し直しても(起動口が二つ同時に走っても)、窓は一つしか開かない ==');
+  {
+    const P2 = 3975;
+    const d2 = path.join(tmp, 'data-double');
+    fs.mkdirSync(d2, { recursive: true });
+    const log2 = path.join(tmp, 'open-double.log');
+    const opens2 = () => (fs.existsSync(log2) ? fs.readFileSync(log2, 'utf8').split('\n').filter(Boolean).length : 0);
+    // 窓の有無は「開こうとした回数の記録」で代用する(開いた窓はそのまま開いている、という想定)
+    const env2 = { ...baseEnv, PORT: String(P2), DATA_DIR: d2, NO_BROWSER: '', MAILAPP_OPEN_LOG: log2, MAILAPP_FAKE_OS_WINDOWS: 'log', MAILAPP_UPDATE_HOURS: '25-25' };
+    const up2 = async () => {
+      try {
+        return (await (await fetch(`http://127.0.0.1:${P2}/api/version`, { headers: { Connection: 'close' } })).json()).version;
+      } catch {
+        return null;
+      }
+    };
+    const launchOne = () => {
+      const p = spawn(process.execPath, [path.join(app, 'scripts', 'start.js')], { cwd: app, env: env2, stdio: ['ignore', 'pipe', 'pipe'] });
+      p.log = '';
+      p.stdout.on('data', (x) => (p.log += x));
+      p.stderr.on('data', (x) => (p.log += x));
+      p.exited = false;
+      p.on('exit', () => (p.exited = true));
+      return p;
+    };
+    // アイコンの連打: 二つの起動口がほぼ同時に走る
+    const a = launchOne();
+    const b = launchOne();
+    let v = null;
+    for (let i = 0; i < 60 && !v; i++) {
+      await sleep(1000);
+      v = await up2();
+    }
+    // 二つ目の起動口は、本体が立ち上がるのを待ってから「すでに開いている」と判断して終わる
+    for (let i = 0; i < 90 && !(a.exited || b.exited); i++) await sleep(1000);
+    await sleep(1500);
+    const waited = /別の起動口が起動の途中です/.test(a.log + b.log);
+    assert(Boolean(v) && opens2() === 1, `起動口が二つ同時に走っても、窓を開くのは 1 回だけ (開いた回数: ${opens2()})`);
+    assert(waited && a.exited !== b.exited, `二つ目の起動口は自分では起動せず、先の起動口が立ち上げるのを待って終わる (待った: ${waited} / 終わった数: ${Number(a.exited) + Number(b.exited)})`);
+    const supPid = Number(fs.readFileSync(path.join(app, 'mailapp-supervisor.pid'), 'utf8').trim());
+    const survivor = a.exited ? b : a;
+    assert(supPid === survivor.pid && !fs.existsSync(path.join(app, 'mailapp-starting.lock')), '監視役の控えは先の起動口のまま(二つ目に書き換えられない)。起動の途中の控えは外れている');
+
+    // 起動口をすり抜けて本体が二つ目として起動されても(ポートが使用中)、窓が開いていれば開かない
+    const second = async (extra) => {
+      const p = spawn(process.execPath, [path.join(app, 'server.js')], { cwd: app, env: { ...env2, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      p.stdout.on('data', (x) => (out += x));
+      await new Promise((r) => p.on('exit', r));
+      return out;
+    };
+    const before = opens2();
+    const out1 = await second({});
+    assert(/すでに起動しています/.test(out1) && opens2() === before, `本体が二つ目として起動されても、窓が開いていれば開かない (開いた回数: ${opens2()})`);
+    // 窓がまだ一覧に出ていなくても、ほかの起動口が開いた直後なら開かない(開いている最中)
+    fs.rmSync(log2, { force: true });
+    execFileSync(process.execPath, ['-e', "require('./lib/find-window').markWindowOpening()"], { cwd: app, env: env2 });
+    await second({});
+    assert(opens2() === 0, `ほかの起動口が窓を開いた直後は、まだ窓が見えなくても二つ目を開かない (開いた回数: ${opens2()})`);
+    // 窓が無く、開いている最中でもなければ、従来どおり開く(開けなくなることはない)
+    await second({ MAILAPP_OPENING_MS: '0' });
+    assert(opens2() === 1, `窓が無ければ従来どおり開く (開いた回数: ${opens2()})`);
+    // 開く処理が同時に二つ走っても、開くのは一つだけ(控えは「無ければ作る」で取る)
+    fs.rmSync(log2, { force: true });
+    fs.rmSync(path.join(os.tmpdir(), `mailapp-window-opening-${P2}.json`), { force: true });
+    const racers = [0, 1, 2].map(
+      () =>
+        new Promise((r) => {
+          const p = spawn(process.execPath, ['-e', "console.log(require('./lib/open-browser').openBrowser('http://x', { checked: true, who: 'race' }))"], {
+            cwd: app,
+            env: { ...env2, MAILAPP_FAKE_OS_WINDOWS: '0' },
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          let out = '';
+          p.stdout.on('data', (x) => (out += x));
+          p.on('exit', () => r(out.trim()));
+        })
+    );
+    const results = await Promise.all(racers);
+    assert(opens2() === 1 && results.filter((x) => x === 'logged').length === 1 && results.filter((x) => x === 'opening').length === 2,
+      `開く処理が同時に三つ走っても、開くのは一つだけ (結果: ${results.join(', ')})`);
+    const wlog = fs.existsSync(path.join(app, 'mailapp-window.log')) ? fs.readFileSync(path.join(app, 'mailapp-window.log'), 'utf8') : '';
+    assert(/server-start[^\n]*開いた/.test(wlog) && /port-in-use[^\n]*開かない/.test(wlog), '窓を開いた・開かなかった判断が記録に残る(mailapp-window.log)');
+    logs.push(a.log, b.log);
+    try {
+      fs.rmSync(path.join(app, 'mailapp-supervisor.pid'), { force: true });
+    } catch {}
+    survivor.kill();
+    for (let i = 0; i < 10; i++) {
+      try {
+        execFileSync('pkill', ['-f', path.join(app, 'server.js')]);
+      } catch {}
+      await sleep(500);
+      if (!(await up2())) break;
+    }
+    if (failures) console.log(`${a.log}\n----\n${b.log}\n----\n${wlog}`);
   }
 
   fs.rmSync(tmp, { recursive: true, force: true });

@@ -115,6 +115,25 @@ app.post('/api/presence/focus', (req, res) => {
   res.json({ ok: true, windows: presence.size, settled: presenceSettled() });
 });
 
+// 二重に開いたメインの窓から: 「先に開いていた画面を使ってもらうので、この窓は閉じる」という知らせ。
+// (同じ PC・同じブラウザで二つ目のメインの窓が開くと、新しい側が先に開いていた側を見つけて自分で閉じる。public/app.js)
+// 閉じ終わるのを少し待ってから、残った窓を前面に出す(Windows の窓の一覧から。本体を待たせないよう別の処理で行う)
+app.post('/api/presence/takeover', (req, res) => {
+  const fw = require('./lib/find-window');
+  fw.windowLog('duplicate', `二重に開いた窓が自分で閉じた(理由: ${String(req.query.why || req.body?.why || '').slice(0, 40) || '先に開いていた画面がある'})`);
+  focusRequestAt = Date.now();
+  if (process.platform === 'win32' && isLoopbackRequest(req)) {
+    setTimeout(() => {
+      try {
+        require('child_process')
+          .spawn(process.execPath, ['-e', "require('./lib/find-window').findAppWindows({ focus: true })"], { cwd: __dirname, stdio: 'ignore', windowsHide: true })
+          .unref();
+      } catch {}
+    }, 900);
+  }
+  res.json({ ok: true });
+});
+
 // LAN公開時(HOST=0.0.0.0)の認証。LAN_PIN 設定時のみ有効。
 // ログイン画面+セッションCookie方式(curl等向けにBasic認証も併用可)
 const SESSIONS_PATH = () => path.join(DATA_DIR, 'sessions.json');
@@ -3590,6 +3609,8 @@ app.get('/api/sync/status', (req, res) => {
     update: readUpdateStatus(),
     // 通常の更新(git)ができなくても、インストーラーを自動で取ってきて入れ直せる PC か
     installerUpdate: require('./lib/installer-update').supported(__dirname),
+    // 窓を開いた・開かなかった判断の記録(二重に開く不具合を後から確かめるため)
+    windowLog: require('./lib/find-window').readWindowLog(12),
     // 同期の置き場に使っているアカウントと、POP3 のアカウントが同期に使えるかどうか
     syncVia: getSyncAccounts().map((a) => a.email || a.user),
     pop3Sync: loadConfig()
@@ -6339,12 +6360,19 @@ server.listen(PORT, HOST, () => {
     // 新しい監視役の下では、ここへ来るのは最初の起動だけ(立ち上げ直しには NO_BROWSER が付く)。
     // 前に開いた窓が残っていれば、それを前面に出して使う
     const byNewSupervisor = Boolean(process.env.MAILAPP_SUPERVISOR);
-    const windows = require('./lib/find-window').findAppWindows({ focus: byNewSupervisor });
+    const fw = require('./lib/find-window');
+    const windows = fw.findAppWindows({ focus: byNewSupervisor });
     if (windows !== null) openAtStart = windows === 0;
     else if (!byNewSupervisor) openAtStart = !(Date.now() - (readUpdateStatus()?.appliedAt || 0) < 2 * 60 * 1000);
-    if (!openAtStart) console.log('画面はすでに開いているので、新しい窓は開きません');
+    if (!openAtStart) {
+      console.log('画面はすでに開いているので、新しい窓は開きません');
+      fw.windowLog('server-start', `開かない: ${windows === null ? '更新を取り込んだ直後の立ち上げ直し' : `すでに画面が ${windows} 個開いている`}`);
+    }
+    // (窓の数を数えた直後なので、開く側ではもう一度数えない。ほかの起動口が開いている最中かどうかは開く側で見る)
+    if (openAtStart) openBrowser(url, { checked: windows === 0, who: 'server-start' });
+  } else if (process.env.MAILAPP_SUPERVISOR) {
+    require('./lib/find-window').windowLog('server-start', '開かない: 立ち上げ直し、または画面を開かない起動(NO_BROWSER)');
   }
-  if (openAtStart) openBrowser(url);
 
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
@@ -6368,8 +6396,10 @@ server.listen(PORT, HOST, () => {
 // 画面を開くだけにして静かに終わる
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
+    // (ここへ来るのは、起動口が二つ同時に走ったときなど。以前はここで確かめずに窓を開いていたため、
+    //  先に起動した側が開いた窓と合わせて二つになっていた。いまは開く側で、開いている窓・開いている最中を確かめる)
     console.log(`すでに起動しています → http://localhost:${PORT} を開きます`);
-    openBrowser(`http://localhost:${PORT}`);
+    openBrowser(`http://localhost:${PORT}`, { who: 'port-in-use' });
     setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
     return;
   }

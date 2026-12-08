@@ -4386,6 +4386,15 @@ function renderSyncStatus(st) {
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
   installerUpdateSupported = !!st.installerUpdate;
+  // 窓を開いた・開かなかった判断の記録(二重に開く不具合が起きたときに、原因を確かめるため)
+  const winLog = (st.windowLog || []).slice(-6);
+  if (winLog.length) {
+    lines.push('🪟 画面を開いた記録(新しいものが下):');
+    for (const l of winLog) {
+      const m = l.match(/^(\S+) \[(\S+)[^\]]*\] (.*)$/);
+      lines.push(m ? `　${fmtSyncTime(Date.parse(m[1]))} ${m[2]}: ${m[3]}` : `　${l}`);
+    }
+  }
   for (const c of st.legacyCleanups || []) {
     lines.push(`🧹 ${c.account}: 以前の版が残していた古い同期データ ${c.moved} 通を、ゴミ箱へ移しました(${fmtSyncTime(c.at)})`);
   }
@@ -5986,9 +5995,11 @@ init();
 // ---- この画面が開いていることを本体に知らせる ----
 // アイコンを押し直したとき、本体は画面が開いていれば新しい窓を開かず、この画面に前面へ出るよう頼む
 const windowId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+let closingAsDuplicate = false; // 二重に開いたメインの窓として、自分を閉じる途中(下の「二重に開いたメインの窓を片付ける」)
 let presenceSince = 0;
 async function presencePing() {
   if (state.standalone) return; // 別ウィンドウ(作成・メッセージ)は数えない
+  if (closingAsDuplicate) return; // 二重に開いたので閉じる途中の窓は数えない
   try {
     const r = await api('/api/presence', { method: 'POST', body: JSON.stringify({ id: windowId, since: presenceSince }) });
     if (r.focus) {
@@ -6011,6 +6022,81 @@ window.addEventListener('pagehide', () => {
     navigator.sendBeacon(`/api/presence/${encodeURIComponent(windowId)}/close`);
   } catch {}
 });
+
+// ---- 二重に開いたメインの窓を片付ける ----
+// 起動する側では、窓がすでに開いていれば二つ目を開かないようにしている。それでも何かの拍子に
+// 二つ目が開いたときのために、画面の側でも片付ける: 新しく開いたメインの窓は、同じブラウザの中に
+// 先に開いていたメインの窓がいないか声をかけ、いればその窓に前面へ出てもらって、自分は閉じる。
+// (声かけは窓どうしで直接行うので、閉じたあとに合図だけ残っている窓に惑わされない。
+//  別ウィンドウ(作成・メッセージ)と、アプリとして入れるための案内の画面は対象外)
+const mainWindowOpenedAt = Date.now();
+function closeAsDuplicate() {
+  if (closingAsDuplicate) return;
+  closingAsDuplicate = true;
+  try {
+    navigator.sendBeacon(`/api/presence/${encodeURIComponent(windowId)}/close`);
+    navigator.sendBeacon('/api/presence/takeover?why=duplicate-window');
+  } catch {}
+  // 自分では閉じられない画面(ふつうのブラウザのタブなど)では、案内を出す
+  setTimeout(showDuplicateNotice, 700);
+  try {
+    window.close();
+  } catch {}
+}
+function showDuplicateNotice() {
+  if (document.getElementById('duplicate-notice')) return;
+  // (ほかのダイアログが開いていても上に出るよう、ダイアログとして出す)
+  const box = document.createElement('dialog');
+  box.id = 'duplicate-notice';
+  box.style.cssText = 'max-width:440px;padding:24px;text-align:center;font-size:16px;line-height:1.7';
+  box.innerHTML =
+    '<div style="font-size:20px;font-weight:bold;margin-bottom:12px">この画面は二重に開いています</div>' +
+    '<div style="margin-bottom:18px">メールの画面は、先に開いていた窓をそのまま使ってください。<br>この窓は閉じて構いません。</div>' +
+    '<div style="display:flex;gap:12px;justify-content:center"><button id="duplicate-close" class="primary">この窓を閉じる</button>' +
+    '<button id="duplicate-keep">それでもこの窓を使う</button></div>';
+  document.body.appendChild(box);
+  box.addEventListener('cancel', (e) => e.preventDefault()); // Esc では消さない(どちらかを選んでもらう)
+  box.querySelector('#duplicate-close').addEventListener('click', () => window.close());
+  box.querySelector('#duplicate-keep').addEventListener('click', () => {
+    box.close();
+    box.remove();
+    closingAsDuplicate = false;
+    presencePing();
+  });
+  try {
+    box.showModal();
+  } catch {
+    box.setAttribute('open', '');
+  }
+}
+const mainWindowChannel = (() => {
+  const params = new URLSearchParams(location.search);
+  if (params.get('standalone') || params.get('install') === '1') return null;
+  try {
+    return new BroadcastChannel('mailapp-main-window');
+  } catch {
+    return null;
+  }
+})();
+if (mainWindowChannel) {
+  mainWindowChannel.onmessage = (ev) => {
+    const m = ev.data || {};
+    if (closingAsDuplicate || !m.id || m.id === windowId) return;
+    if (m.type === 'hello') {
+      // 先に開いていた側だけが名乗る(同時に開いたときに、両方が閉じてしまわないように)
+      const older = mainWindowOpenedAt < m.openedAt || (mainWindowOpenedAt === m.openedAt && windowId < m.id);
+      if (!older) return;
+      mainWindowChannel.postMessage({ type: 'here', id: windowId, to: m.id });
+      try {
+        window.focus();
+      } catch {}
+      toast('二重に開いた窓を閉じました。この画面をそのまま使ってください', { ms: 6000 });
+    } else if (m.type === 'here' && m.to === windowId) {
+      closeAsDuplicate();
+    }
+  };
+  mainWindowChannel.postMessage({ type: 'hello', id: windowId, openedAt: mainWindowOpenedAt });
+}
 
 // 3分ごとに自動更新(他のPCでのメール・設定・アドレス帳の変更を取り込む)
 setInterval(() => {

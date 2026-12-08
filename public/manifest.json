@@ -6,6 +6,7 @@
   "description": "複数のPCとiPadで使える同期メールアプリ",
   "start_url": "/",
   "display": "standalone",
+  "launch_handler": { "client_mode": ["focus-existing", "auto"] },
   "background_color": "#ffffff",
   "theme_color": "#1373d9",
   "icons": [
