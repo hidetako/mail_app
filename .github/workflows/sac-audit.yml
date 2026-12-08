@@ -60,6 +60,11 @@ jobs:
           $un = @($tools | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -eq 'NotSigned' })
           Write-Host "同梱の実行ファイル・DLL: $($tools.Count) 個 / 署名なし: $($un.Count) 個"
           if ($un.Count) { $bad += $un | Select-Object -First 5 | ForEach-Object { $_.Name } }
+          # 実行ファイル・DLL 以外(スクリプトなど)には署名しない(中身が書き換わり、署名の回数も無駄に使う)
+          $extra = @(Get-ChildItem dist/stage/app -Recurse -File -Include *.ps1, *.vbs, *.cmd | Where-Object { (Get-AuthenticodeSignature $_.FullName).SignerCertificate.Subject -match 'MailApp Test Signing' })
+          $js = @(Get-ChildItem dist/stage/app/tools -Recurse -File -Filter *.js | Select-String -Pattern 'SIG // Begin signature block' -List)
+          Write-Host "署名してはいけないものへの署名: スクリプト $($extra.Count) 個 / .js $($js.Count) 個"
+          if ($extra.Count -or $js.Count) { Write-Error "実行ファイル・DLL 以外に署名しています: $((@($extra | ForEach-Object { $_.Name }) + @($js | ForEach-Object { $_.Filename }) | Select-Object -First 5) -join ', ')"; exit 1 }
           if ($bad.Count) { Write-Error "署名が無いものがあります: $($bad -join ', ')"; exit 1 }
       - name: 保護機能の監査のもとで、入れて・動かして・消す(署名付き)
         shell: pwsh

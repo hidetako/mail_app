@@ -116,7 +116,10 @@ function unsignedBinaries(dir) {
   // 調べられなかったときに「署名の無いものは 0 個」と取り違えないよう、失敗はそのまま失敗にする
   const ps =
     `$ErrorActionPreference = 'Stop'; ` +
-    `Get-ChildItem -LiteralPath '${dir.replace(/'/g, "''")}' -Recurse -File -Include *.exe,*.dll | ` +
+    `Get-ChildItem -LiteralPath '${dir.replace(/'/g, "''")}' -Recurse -File | ` +
+    // 拡張子はここで絞る(Windows PowerShell では -LiteralPath と -Include を併せると絞り込みが効かず、
+    // .js や .ps1 まで署名の対象になってしまう)
+    `Where-Object { $_.Extension -in '.exe', '.dll' } | ` +
     `Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'NotSigned' } | ForEach-Object { $_.FullName }`;
   // PowerShell 7 から呼ばれると、その部品置き場(PSModulePath)を引き継いで Windows PowerShell の部品を読めなくなる。外しておく
   const env = { ...process.env };
