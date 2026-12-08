@@ -330,14 +330,17 @@ function startPop3(messages) {
           user = args[0];
           socket.write('+OK\r\n');
           break;
-        case 'PASS':
+        case 'PASS': {
           pop3Auth.attempts++;
-          socket.write(
+          const reply =
             !pop3Auth.reject && user === POP_USER && args[0] === (pop3Auth.pass || POP_PASS)
               ? '+OK\r\n'
-              : '-ERR [AUTH] Authentication failed.\r\n'
-          );
+              : '-ERR [AUTH] Authentication failed.\r\n';
+          // 応答の遅いメールサーバーの再現(delayMs)
+          if (pop3Auth.delayMs) setTimeout(() => socket.write(reply), pop3Auth.delayMs);
+          else socket.write(reply);
           break;
+        }
         case 'STAT':
           socket.write(`+OK ${messages.length - deleted.size} 1000\r\n`);
           break;
@@ -501,6 +504,8 @@ async function imapCheck(fn) {
     NO_BROWSER: '1',
     OUTBOX_INTERVAL_MS: '500',
     POP3_AUTH_BACKOFF_MS: '3000', // 認証失敗後の休止(本番15分)を短くして確かめる
+    POP3_FRESH_MS: '2000', // 「少し前に新着を見に行ったばかり」と見なす時間(本番 60 秒)を短くして確かめる
+    SLOW_REQUEST_MS: '700', // 「時間のかかった処理」として記録する長さ(本番 2 秒)
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${CLAUDE_PORT}`,
   });
 
@@ -1083,6 +1088,9 @@ async function imapCheck(fn) {
 
     console.log('== 14. 設定の自動同期(2台目のPCとの共有) ==');
     const httpJson = async (port, p, opts = {}) => {
+      // テストから一覧を直接読むときは、「受信」ボタンと同じ扱いにする(メールサーバーへ新着を見に行き、結果を待つ)。
+      // ふだんの一覧(取り込み済みをすぐ返し、新着は裏で確かめる)の動きは、opts.cached を付けて確かめる
+      if ((!opts.method || opts.method === 'GET') && /^\/api\/(messages|unified)\?/.test(p) && !/[?&]refresh=/.test(p) && !opts.cached) p += '&refresh=1';
       const r = await fetch(`http://localhost:${port}${p}`, {
         headers: { 'Content-Type': 'application/json' },
         ...opts,
@@ -7036,6 +7044,88 @@ async function imapCheck(fn) {
       await page.waitForSelector('#folder-pane, #folders, .folder', { timeout: 15000 }).catch(() => {});
       await page.waitForTimeout(1500);
       assert(!page.isClosed() && !(await page.$('#duplicate-notice')), '読み込み直しても、自分を二重の窓と見誤らない');
+    }
+
+    // ---- 101. メールサーバーの応答が遅くても、一覧は待たせない / 同期のたびに鍵を計算し直さない ----
+    console.log('== 101. メールサーバーの応答が遅くても一覧は待たせない / 同期のたびに鍵を計算し直さない ==');
+    {
+      const pop101 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === POP_USER);
+      const listUrl = `/api/messages?account=${pop101.id}&mailbox=INBOX`;
+      const cachedList = async () => {
+        const t = Date.now();
+        const r = await httpJson(APP_PORT, listUrl, { cached: true });
+        return { ...r, ms: Date.now() - t };
+      };
+      pop3Auth.reject = false;
+      await httpJson(APP_PORT, listUrl); // 「受信」相当: メールサーバーへ見に行く
+      const a0 = pop3Auth.attempts;
+      const c1 = await cachedList();
+      const c2 = await cachedList();
+      assert(c1.refreshing === false && c2.refreshing === false && pop3Auth.attempts === a0 && c1.messages.length > 0,
+        `新着を見に行ったばかりなら、一覧のたびにメールサーバーへ接続しない (接続: ${pop3Auth.attempts - a0} 回)`);
+      // メールサーバーの応答が遅い(1.5 秒)ところへ新着が届く
+      pop3Auth.delayMs = 1500;
+      pop3Messages.push({
+        uid: 'gmo-cache-first-01',
+        raw: 'From: jimu@example-hosp.jp\r\nTo: popuser@example.com\r\nSubject: Pop3 cache first\r\nDate: Tue, 08 Dec 2026 10:00:00 +0900\r\n\r\nbody',
+      });
+      await page.waitForTimeout(2300); // 「見に行ったばかり」の時間が過ぎる
+      const c3 = await cachedList();
+      assert(c3.ms < 700 && c3.refreshing === true && !c3.messages.some((m) => m.subject === 'Pop3 cache first'),
+        `メールサーバーの応答が遅くても、一覧は取り込み済みのメールですぐ返る(新着は裏で確かめる) (${c3.ms}ms / 確認中: ${c3.refreshing})`);
+      let got101 = false;
+      let worst101 = 0;
+      for (let i = 0; i < 20 && !got101; i++) {
+        await page.waitForTimeout(400);
+        const c = await cachedList();
+        worst101 = Math.max(worst101, c.ms);
+        got101 = c.messages.some((m) => m.subject === 'Pop3 cache first');
+      }
+      assert(got101 && worst101 < 700, `裏で確かめた新着は、「受信」を押さなくても次の一覧に出る (一覧の待ち 最大 ${worst101}ms)`);
+      assert(pop3Auth.attempts === a0 + 1, `そのあいだ、メールサーバーへの接続は 1 回だけ (実際: ${pop3Auth.attempts - a0} 回)`);
+      // 「受信」ボタン(メールサーバーの応答を待つ)は従来どおり待ち、時間のかかった処理として記録される
+      await page.waitForTimeout(2300);
+      const t101 = Date.now();
+      await httpJson(APP_PORT, listUrl);
+      const forcedMs = Date.now() - t101;
+      const st101 = await httpJson(APP_PORT, '/api/sync/status');
+      const slow101 = (st101.slow || []).filter((x) => x.kind === 'request' && /GET \/api\/messages .*POP3 INBOX/.test(x.what));
+      assert(forcedMs >= 1400 && slow101.length > 0 && slow101[slow101.length - 1].ms >= 1400,
+        `「受信」はメールサーバーの応答を待つ。時間のかかった処理は記録に残る (${forcedMs}ms / 記録: ${slow101.map((x) => `${x.what} ${x.ms}ms`).slice(-1)[0] || 'なし'})`);
+      // 画面でも: フォルダを開くと取り込み済みの一覧がすぐ出て、新着は少しして自動で出る(「受信」を押さない)
+      pop3Messages.push({
+        uid: 'gmo-cache-first-02',
+        raw: 'From: jimu@example-hosp.jp\r\nTo: popuser@example.com\r\nSubject: Pop3 follow up\r\nDate: Tue, 08 Dec 2026 11:00:00 +0900\r\n\r\nbody',
+      });
+      await page.waitForTimeout(2300);
+      await page.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close()));
+      const tUi = Date.now();
+      await page.evaluate(async (id) => {
+        await selectAccount(id);
+      }, pop101.id);
+      await page.waitForFunction(() => [...document.querySelectorAll('#list-items tr')].some((tr) => /Pop3 cache first/.test(tr.textContent)), null, { timeout: 5000 }).catch(() => {});
+      const shownMs = Date.now() - tUi;
+      const info101 = await page.textContent('#page-info');
+      await page.waitForFunction(() => [...document.querySelectorAll('#list-items tr')].some((tr) => /Pop3 follow up/.test(tr.textContent)), null, { timeout: 15000 }).catch(() => {});
+      const follow101 = await page.evaluate(() => [...document.querySelectorAll('#list-items tr')].some((tr) => /Pop3 follow up/.test(tr.textContent)));
+      assert(shownMs < 1400 && follow101, `画面でも、一覧はすぐ出て(${shownMs}ms)、新着は「受信」を押さなくても少しして自動で出る (途中の表示: ${info101})`);
+      pop3Auth.delayMs = 0;
+      // 設定画面の「同期の状況」に、時間のかかった処理が出る
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings-dialog[open]');
+      await page.waitForFunction(() => /時間のかかった処理/.test(document.querySelector('#sync-status')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      const ss101 = await page.textContent('#sync-status');
+      assert(/🐢 時間のかかった処理/.test(ss101) && /秒: GET \/api\/messages/.test(ss101), '設定画面の「同期の状況」に、時間のかかった処理が出る');
+      await page.click('#settings-dialog .cancel');
+
+      // 同期のたびに、暗号の鍵を計算し直さない(同じパスワード・同じ塩なら覚えておいたものを使う)
+      await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+      const k1 = (await httpJson(APP_PORT, '/api/sync/status')).keyDerivations;
+      await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+      await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+      const k2 = (await httpJson(APP_PORT, '/api/sync/status')).keyDerivations;
+      assert(k2.computed === k1.computed && k1.calls > k1.computed,
+        `同期を繰り返しても、暗号の鍵は計算し直さない (頼まれた回数 ${k1.calls}→${k2.calls} / 実際に計算した回数 ${k1.computed}→${k2.computed})`);
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);

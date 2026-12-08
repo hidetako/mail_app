@@ -2000,9 +2000,16 @@ function showCachedList() {
 // 先に始まった古い読み込みの結果が後から届いて新しい表示を上書きしないようにする
 let loadSeq = 0;
 
-async function loadMessages(append = false) {
+// opts.refresh: 「受信」ボタン。メールサーバーへ新着を見に行き、その結果を待ってから表示する
+// (それ以外は、この PC に取り込み済みのメールをすぐ表示し、新着の確認は裏で行う)
+let listFollowUpTimer = null;
+let listFollowUps = 0;
+async function loadMessages(append = false, opts = {}) {
   if (!state.accountId && !state.unified && !state.special) return;
   if (append && state.loadingMore) return;
+  clearTimeout(listFollowUpTimer);
+  if (!opts.followUp) listFollowUps = 0;
+  const force = opts.refresh ? '&refresh=1' : '';
   // 追加読み込み(スクロール)は番号を進めない: 進行中の本体の読み込みを邪魔しない
   const reqId = append ? loadSeq : ++loadSeq;
   const tbody = $('#list-items');
@@ -2029,10 +2036,10 @@ async function loadMessages(append = false) {
       : state.special
       ? await api(`/api/smart/${encodeURIComponent(state.special)}`)
       : state.unified
-        ? await api(`/api/unified?dummy=1${listQueryParams()}`)
+        ? await api(`/api/unified?dummy=1${listQueryParams()}${force}`)
         : await api(
             `/api/messages?account=${encodeURIComponent(state.accountId)}` +
-              `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}`
+              `&mailbox=${encodeURIComponent(state.mailbox)}${listQueryParams()}${force}`
           );
     if (reqId !== loadSeq) return; // その後に別の読み込みが始まっている(古い結果は捨てる)
     reconcileFlagOverrides(data.messages); // サーバーが追いついた操作は忘れる
@@ -2060,7 +2067,21 @@ async function loadMessages(append = false) {
       (state.loadedCount < state.total
         ? `${state.loadedCount} / ${state.total} 件(スクロールで続きを読み込み)`
         : `全 ${state.total} 件`) +
-      (data.refreshing ? ' — 受信を裏で続けています(しばらくして「受信」を押すと反映)' : '');
+      (data.refreshing ? ' — 新着を確認中…' : '');
+    // 新着の確認が裏で続いているあいだは、少ししてから読み直す(届いていれば一覧に出る)。
+    // 続きを読み込んだあと・メールを選んでいるあいだ・ダイアログを開いているあいだは、画面を動かさない
+    if (data.refreshing && !append && listFollowUps < 40) {
+      const view = `${state.accountId}|${state.mailbox}|${state.unified}|${state.special}|${state.searchQ}`;
+      listFollowUpTimer = setTimeout(
+        () => {
+          const same = view === `${state.accountId}|${state.mailbox}|${state.unified}|${state.special}|${state.searchQ}`;
+          if (!same || reqId !== loadSeq || state.page > 1 || state.selectedMsgs.size || document.querySelector('dialog[open]') || mailBulkBusy) return;
+          listFollowUps++;
+          loadMessages(false, { followUp: true });
+        },
+        listFollowUps < 2 ? 3000 : 8000
+      );
+    }
     const viewLabel = scopeAll
       ? '全アカウントから検索'
       : state.special
@@ -4386,6 +4407,18 @@ function renderSyncStatus(st) {
   for (const e of st.lastPullErrors || []) lines.push(`⚠️ 取り込みに失敗: ${e}`);
   if (st.lastPushError) lines.push(`⚠️ 送信に失敗: ${st.lastPushError}`);
   installerUpdateSupported = !!st.installerUpdate;
+  // 時間のかかった処理の記録(動きが重いときに、どこで時間がかかっているかを確かめるため)
+  const slow = (st.slow || []).slice(-8);
+  if (slow.length) {
+    lines.push('🐢 時間のかかった処理(新しいものが下):');
+    for (const x of slow) {
+      lines.push(
+        x.kind === 'stall'
+          ? `　${fmtSyncTime(x.at)} アプリが ${(x.ms / 1000).toFixed(1)} 秒応答できませんでした${x.what ? `: ${x.what}` : ''}`
+          : `　${fmtSyncTime(x.at)} ${(x.ms / 1000).toFixed(1)} 秒: ${x.what}`
+      );
+    }
+  }
   // 窓を開いた・開かなかった判断の記録(二重に開く不具合が起きたときに、原因を確かめるため)
   const winLog = (st.windowLog || []).slice(-6);
   if (winLog.length) {
@@ -5760,7 +5793,7 @@ function syncNowQuietly() {
 
 $('#refresh-btn').onclick = async () => {
   const p = syncNowQuietly();
-  await loadMessages();
+  await loadMessages(false, { refresh: true }); // メールサーバーへ新着を見に行く
   const synced = await p;
   refreshBadges();
   if (synced) loadMessages(); // 同期で変わった既読などを反映
