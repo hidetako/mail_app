@@ -46,7 +46,7 @@ if (-not $Installer) {
 }
 if (-not (Test-Path $Installer)) { Say 'インストーラーを取れませんでした'; exit 0 }
 $sig = Get-AuthenticodeSignature $Installer
-Say "- インストーラー: $([IO.Path]::GetFileName($Installer)) / 署名: $($sig.Status)"
+Say "- インストーラー: $([IO.Path]::GetFileName($Installer)) / 署名: $($sig.Status) $($sig.SignerCertificate.Subject)"
 
 # ---- 2. 監査用のポリシーを入れる
 Section '監査用のポリシー'
@@ -127,17 +127,18 @@ $rows = foreach ($f in $files) {
   [pscustomobject]@{ Path = $f.FullName.Substring($Dir.Length + 1); Ext = $f.Extension.ToLower(); Status = "$($s.Status)"; Signer = $s.SignerCertificate.Subject }
 }
 foreach ($g in $rows | Group-Object Ext, Status | Sort-Object Name) { Say "- $($g.Name): $($g.Count) 個" }
-$unsigned = @($rows | Where-Object { $_.Status -ne 'Valid' })
-Say "- 署名が無い(または無効)もの: $($unsigned.Count) 個"
+$unsigned = @($rows | Where-Object { $_.Status -eq 'NotSigned' })
+Say "- 署名が無いもの: $($unsigned.Count) 個 (うち実行ファイル・DLL: $(@($unsigned | Where-Object { $_.Ext -in '.exe', '.dll' }).Count) 個)"
 foreach ($g in $unsigned | Group-Object { ($_.Path -split '\\')[0..1] -join '\' } | Sort-Object Count -Descending | Select-Object -First 25) {
   Say "  - $($g.Name): $($g.Count) 個 (例: $(($g.Group | Select-Object -First 3 | ForEach-Object { [IO.Path]::GetFileName($_.Path) }) -join ', '))"
 }
-$signers = $rows | Where-Object { $_.Status -eq 'Valid' } | Group-Object { ($_.Signer -split ',')[0] } | Sort-Object Count -Descending | Select-Object -First 8
+$signers = $rows | Where-Object { $_.Status -ne 'NotSigned' } | Group-Object { "$(($_.Signer -split ',')[0]) [$($_.Status)]" } | Sort-Object Count -Descending | Select-Object -First 8
 foreach ($g in $signers) { Say "- 署名あり: $($g.Name) … $($g.Count) 個" }
 
 $unins = Get-ChildItem $Dir -Filter 'unins*.exe' | Select-Object -First 1
 if ($unins) {
-  Say "- アンインストーラー($($unins.Name))の署名: $((Get-AuthenticodeSignature $unins.FullName).Status)"
+  $us = Get-AuthenticodeSignature $unins.FullName
+  Say "- アンインストーラー($($unins.Name))の署名: $($us.Status) $($us.SignerCertificate.Subject)"
   Start-Process -Wait -FilePath $unins.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
   Say "- アンインストール: $(if (Test-Path (Join-Path $Dir 'server.js')) { '残っています' } else { '完了' })"
 }
