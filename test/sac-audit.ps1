@@ -86,7 +86,7 @@ Section '動かしてみる'
 Start-Process -Wait -FilePath $Installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$Dir", '/TASKS='
 Say "- インストール: $(if (Test-Path (Join-Path $Dir 'server.js')) { '完了' } else { '失敗' })"
 
-$env:NO_UPDATE = '1'
+# 自動更新(同梱の git で取りに行く)も動かす。同梱の git には署名の無い部品が多いので、使われるものを記録に出す
 $env:SYNC_DISABLED = '1'
 Start-Process (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList "`"$(Join-Path $Dir 'MailApp-App.vbs')`""
 $ver = $null
@@ -103,6 +103,17 @@ if (Test-Path $node) {
   $n = & $node -e "const n = require('./lib/find-window').findAppWindows({ focus: false }); console.log(n === null ? 'null(調べられない)' : n)"
   Pop-Location
   Say "- 窓の確認(PowerShell で Windows に問い合わせる部品): $n"
+}
+$git = Join-Path $Dir 'tools\git\cmd\git.exe'
+if (Test-Path $git) {
+  & $git -C $Dir fetch --quiet origin 2>&1 | Out-Null
+  Say "- 同梱の git で更新を取りに行く(fetch): $(if ($LASTEXITCODE -eq 0) { '成功' } else { "失敗($LASTEXITCODE)" })"
+  & $git -C $Dir pull --ff-only --quiet 2>&1 | Out-Null
+  Say "- 同梱の git で更新を取り込む(pull): $(if ($LASTEXITCODE -eq 0) { '成功' } else { "失敗($LASTEXITCODE)" })"
+  & $git -C $Dir status --porcelain --untracked-files=no 2>&1 | Out-Null
+  $npm = & (Join-Path $Dir 'tools\node\npm.cmd') --version 2>&1 | Select-Object -First 1
+  Say "- 同梱の npm: $npm"
+  if (Test-Path (Join-Path $Dir 'mailapp-update.json')) { Say "- 更新の記録: $((Get-Content (Join-Path $Dir 'mailapp-update.json') -Raw) -replace '\s+', ' ')" }
 }
 $stop = Join-Path $Dir 'MailApp-Stop.bat'
 if (Test-Path $stop) { cmd /c "`"$stop`"" | Out-Null }
