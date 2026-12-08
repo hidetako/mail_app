@@ -1,0 +1,90 @@
+# スマート アプリ コントロール(Windows 11 の保護機能)で、このアプリの何が止められるかを洗い出す。
+# インストーラーを、Microsoft が配っている監査用のポリシー(止めずに記録だけする)のもとで
+# 入れて・動かして・消し、署名の無いファイルと「止めるはずだったもの」を一覧にする(test/sac-audit.ps1)。
+# 結果は実行結果の Summary とログに出る。
+#   published … 公開中のインストーラー(署名なし)。調べるためのもので、合否は付けない
+#   signed    … 署名付きで組み立てたインストーラー。署名の仕組み(scripts/build-installer.js)の確認。
+#               本物の証明書は使わず、その場で作った仮の証明書で署名する(Windows からは信頼されないので、
+#               監査の記録は残る。見るのは「署名が漏れなく付くこと」と「署名しても入れ直し・自動更新が動くこと」)
+name: sac-audit
+on:
+  push:
+    paths: ['test/sac-audit.ps1', '.github/workflows/sac-audit.yml', 'scripts/build-installer.js', 'installer/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  published:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 保護機能の監査のもとで、入れて・動かして・消す
+        shell: pwsh
+        run: pwsh -NoProfile -File test/sac-audit.ps1
+  signed:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 仮の証明書を作り、署名付きでインストーラーを組み立てる
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=MailApp Test Signing' -CertStoreLocation Cert:\CurrentUser\My
+          $pfx = Join-Path $env:RUNNER_TEMP 'test-sign.pfx'
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString 'testpass' -AsPlainText -Force) | Out-Null
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $signtool) { Write-Error 'signtool.exe が見つかりません'; exit 1 }
+          Write-Host "signtool: $($signtool.FullName)"
+          $env:MAILAPP_SIGN_CMD = "`"$($signtool.FullName)`" sign /fd SHA256 /f `"$pfx`" /p testpass {file}"
+          node scripts/build-installer.js
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: 署名が漏れなく付いていることを確認
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($f in Get-ChildItem dist/*.exe) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            Write-Host "$($f.Name): $($s.Status) $($s.SignerCertificate.Subject)"
+            if ($s.Status -eq 'NotSigned') { $bad += $f.Name }
+          }
+          $tools = Get-ChildItem dist/stage/app/tools -Recurse -File -Include *.exe, *.dll
+          $un = @($tools | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -eq 'NotSigned' })
+          Write-Host "同梱の実行ファイル・DLL: $($tools.Count) 個 / 署名なし: $($un.Count) 個"
+          if ($un.Count) { $bad += $un | Select-Object -First 5 | ForEach-Object { $_.Name } }
+          # 実行ファイル・DLL 以外(スクリプトなど)には署名しない(中身が書き換わり、署名の回数も無駄に使う)
+          $extra = @(Get-ChildItem dist/stage/app -Recurse -File -Include *.ps1, *.vbs, *.cmd | Where-Object { (Get-AuthenticodeSignature $_.FullName).SignerCertificate.Subject -match 'MailApp Test Signing' })
+          $js = @(Get-ChildItem dist/stage/app/tools -Recurse -File -Filter *.js | Select-String -Pattern 'SIG // Begin signature block' -List)
+          Write-Host "署名してはいけないものへの署名: スクリプト $($extra.Count) 個 / .js $($js.Count) 個"
+          if ($extra.Count -or $js.Count) { Write-Error "実行ファイル・DLL 以外に署名しています: $((@($extra | ForEach-Object { $_.Name }) + @($js | ForEach-Object { $_.Filename }) | Select-Object -First 5) -join ', ')"; exit 1 }
+          if ($bad.Count) { Write-Error "署名が無いものがあります: $($bad -join ', ')"; exit 1 }
+      - name: 保護機能の監査のもとで、入れて・動かして・消す(署名付き)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+          pwsh -NoProfile -File test/sac-audit.ps1 -Installer $exe.FullName
+      - name: 署名付きでも、入れた直後から自動更新の準備ができている
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist/MailApp-Setup-*.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'mailapp-install-test'
+          Start-Process -Wait -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir",'/TASKS='
+          if (-not (Test-Path (Join-Path $dir '.git/HEAD'))) { Write-Error 'インストール先に .git がありません(自動更新できない)'; exit 1 }
+          $s = Get-AuthenticodeSignature (Join-Path $dir 'unins000.exe')
+          Write-Host "unins000.exe: $($s.Status) $($s.SignerCertificate.Subject)"
+          if ($s.Status -eq 'NotSigned') { Write-Error 'アンインストーラーに署名がありません'; exit 1 }
+          $git = Join-Path $dir 'tools/git/cmd/git.exe'
+          $changed = & $git -C $dir status --porcelain --untracked-files=no
+          if ($LASTEXITCODE -ne 0) { Write-Error '同梱の git で更新元を読めません'; exit 1 }
+          if ($changed) { Write-Error "インストール直後に変更扱いのファイルがあります(更新を取り込めない): $changed"; exit 1 }
+      - name: 署名付きでも、アプリ内の更新だけで入れ直せる
+        shell: pwsh
+        run: pwsh -NoProfile -File test/installer-selfupdate.ps1 -Dir (Join-Path $env:RUNNER_TEMP 'mailapp-install-test') -Dist dist

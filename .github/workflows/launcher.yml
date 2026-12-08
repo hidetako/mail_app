@@ -84,8 +84,22 @@ jobs:
           Start-Sleep -Seconds 6
           $n3 = Count-Windows 'false'
           Write-Host "after open-window: $n3"
+          if ($n3 -ne '1') { Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Error "アイコンの押し直しで窓が増えました: $n3"; exit 1 }
+          # 起動する側の確認をすり抜けて二つ目の窓が開いても(ここでは無理に開く)、新しい側が先の窓を見つけて自分で閉じ、一つに戻る
+          Start-Process $edge -ArgumentList '--app=http://localhost:3000','--no-first-run','--no-default-browser-check',"--user-data-dir=$edgeProfile"
+          $n4 = '?'; $sawTwo = $false
+          foreach ($i in 1..20) {
+            Start-Sleep -Seconds 2
+            $n4 = Count-Windows 'false'
+            if ($n4 -eq '2') { $sawTwo = $true }
+            if ($i -ge 4 -and $n4 -eq '1') { break }
+          }
+          $wl = @(Get-Content mailapp-window.log -Encoding utf8 -ErrorAction SilentlyContinue)
+          Write-Host "after forced second window: $n4 (二つに見えた瞬間があった: $sawTwo)"
+          $wl | Select-Object -Last 8 | ForEach-Object { Write-Host "  log: $_" }
           Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          if ($n3 -ne '1') { Write-Error "アイコンの押し直しで窓が増えました: $n3"; exit 1 }
+          if ($n4 -ne '1') { Write-Error "二重に開いた窓が片付きません: $n4"; exit 1 }
+          if (-not ($wl | Where-Object { $_ -match '二重に開いた窓が自分で閉じた' })) { Write-Error '二重に開いた窓を閉じた記録がありません'; exit 1 }
           exit 0
       - name: 二度目の起動は静かに終わる
         shell: pwsh

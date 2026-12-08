@@ -29,6 +29,13 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
+; 電子署名(scripts/build-installer.js が MAILAPP_SIGN_CMD のあるときだけ指定する)。
+; インストーラー本体だけでなく、アンインストーラーと、実行中に作られる一時コピーにも署名される
+; (Windows 11 の保護機能は、この 3 つのどれに署名が無くても止める)
+#ifdef SignToolName
+SignTool={#SignToolName}
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"

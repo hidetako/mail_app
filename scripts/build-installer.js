@@ -9,6 +9,13 @@
 // 使い方: node scripts/build-installer.js [--stage-only] [--no-runtime]
 //   --stage-only  配布用フォルダを作るだけ(ISCC を実行しない)
 //   --no-runtime  Node.js / MinGit を同梱しない(動作確認用)
+//
+// 電子署名(任意): 環境変数 MAILAPP_SIGN_CMD に署名のコマンドを入れると、署名付きで組み立てる。
+//   例: "C:\...\signtool.exe" sign /fd SHA256 /tr http://... /td SHA256 /dlib "...dll" /dmdf "...json" {file}
+//   ({file} が署名するファイルに置き換わる。無ければこれまでどおり署名なし)
+//   Windows 11 の保護機能(スマート アプリ コントロール)は、署名の無いインストーラーを止める。
+//   止められるのは「インストーラー本体・その一時コピー・アンインストーラー」と、
+//   同梱の Git のうち署名の無い DLL(自動更新で使う)なので、その両方に署名する(test/sac-audit.ps1 で洗い出した)
 
 const fs = require('fs');
 const os = require('os');
@@ -101,6 +108,53 @@ function bundleRuntime() {
   log(`同梱: Node.js v${NODE_VERSION}, MinGit ${MINGIT_VERSION}`);
 }
 
+// ---- 電子署名
+const SIGN_CMD = (process.env.MAILAPP_SIGN_CMD || '').trim();
+
+// 署名の無い実行ファイル・DLL の一覧(Windows に聞く)
+function unsignedBinaries(dir) {
+  // 調べられなかったときに「署名の無いものは 0 個」と取り違えないよう、失敗はそのまま失敗にする
+  const ps =
+    `$ErrorActionPreference = 'Stop'; ` +
+    `Get-ChildItem -LiteralPath '${dir.replace(/'/g, "''")}' -Recurse -File | ` +
+    // 拡張子はここで絞る(Windows PowerShell では -LiteralPath と -Include を併せると絞り込みが効かず、
+    // .js や .ps1 まで署名の対象になってしまう)
+    `Where-Object { $_.Extension -in '.exe', '.dll' } | ` +
+    `Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'NotSigned' } | ForEach-Object { $_.FullName }`;
+  // PowerShell 7 から呼ばれると、その部品置き場(PSModulePath)を引き継いで Windows PowerShell の部品を読めなくなる。外しておく
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.toLowerCase() === 'psmodulepath') delete env[k];
+  const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env });
+  return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+
+// 同梱の Node.js / Git のうち、署名の無い実行ファイル・DLL に署名する
+// (配布元の署名があるものはそのまま。tools/ は git の管理外なので、自動更新の妨げにならない)
+function signBundledBinaries() {
+  if (!SIGN_CMD || process.platform !== 'win32') return;
+  const tools = path.join(app, 'tools');
+  if (!fs.existsSync(tools)) return;
+  const files = unsignedBinaries(tools);
+  log(`署名: 同梱の部品のうち署名の無いもの ${files.length} 個に署名します`);
+  // コマンドの長さの上限(約 8000 文字)に収まるよう、少しずつまとめて渡す
+  for (let i = 0; i < files.length; i += 15) {
+    const batch = files.slice(i, i + 15).map((f) => `"${f}"`).join(' ');
+    const r = spawnSync(SIGN_CMD.replace('{file}', () => batch), { stdio: ['ignore', 'ignore', 'inherit'], shell: true });
+    if (r.status !== 0) throw new Error(`同梱の部品に署名できませんでした (${r.status})`);
+  }
+  const left = unsignedBinaries(tools);
+  if (left.length) throw new Error(`署名したはずの部品に署名がありません: ${left.slice(0, 5).join(', ')}`);
+}
+
+// Inno Setup に渡す署名の指定。インストーラー本体・アンインストーラー・一時コピーに署名される
+// (Inno Setup の書き方: $f = 対象ファイル、$q = 引用符、$$ = $)
+function isccSignArgs() {
+  if (!SIGN_CMD) return [];
+  if (!SIGN_CMD.includes('{file}')) throw new Error('MAILAPP_SIGN_CMD に {file} がありません');
+  const cmd = SIGN_CMD.replace(/\$/g, '$$$$').replace(/"/g, '$q').replace('{file}', () => '$f');
+  return [`/Smailappsign=${cmd}`, '/DSignToolName=mailappsign'];
+}
+
 function findIscc() {
   const candidates = [
     process.env.ISCC,
@@ -117,7 +171,9 @@ function buildInstaller() {
     log('Windows で Inno Setup 6 を入れてから、もう一度このスクリプトを実行してください');
     return null;
   }
-  run(iscc, [`/DAppVersion=${version}`, `/DStageDir=${app}`, `/O${dist}`, path.join(root, 'installer', 'MailApp.iss')], { shell: false });
+  signBundledBinaries();
+  if (SIGN_CMD) log('署名: インストーラー・アンインストーラーに署名します');
+  run(iscc, [...isccSignArgs(), `/DAppVersion=${version}`, `/DStageDir=${app}`, `/O${dist}`, path.join(root, 'installer', 'MailApp.iss')], { shell: false });
   const out = path.join(dist, `MailApp-Setup-${version}.exe`);
   if (!fs.existsSync(out)) throw new Error('インストーラーが作られませんでした');
   log(`完成: ${out} (${Math.round(fs.statSync(out).size / 1024 / 1024)} MB)`);

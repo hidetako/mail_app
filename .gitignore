@@ -18,3 +18,5 @@ dist/
 tools/
 opened/
 mailapp-update-request
+mailapp-window.log
+mailapp-starting.lock
