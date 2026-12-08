@@ -73,6 +73,41 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/') && req.path !== '/api/idle' && req.path !== '/api/config' && req.path !== '/api/version' && !req.path.startsWith('/api/presence')) lastUiRequestAt = Date.now();
   next();
 });
+// ---- 時間のかかった処理の記録 ----
+// 「動きが重い」とき、どの操作に何秒かかったのか・本体が固まっていたのかを後から確かめられるようにする
+// (設定画面の「同期の状況」に直近の分が出る)。記録するのは操作の種類とかかった時間だけで、メールの中身は含まない
+const slowLog = [];
+function noteSlow(kind, what, ms) {
+  slowLog.push({ at: Date.now(), kind, what: String(what).slice(0, 80), ms: Math.round(ms) });
+  if (slowLog.length > 40) slowLog.splice(0, slowLog.length - 40);
+}
+const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 2000;
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/')) return next();
+  const t0 = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - t0;
+    if (ms < SLOW_REQUEST_MS) return;
+    // どのアカウントの一覧・本文だったか(名前と種類だけ)
+    let which = '';
+    try {
+      const a = req.query.account && loadConfig().accounts.find((x) => x.id === req.query.account);
+      if (a) which = ` (${a.name || a.email || ''} ${isPop3(a) ? 'POP3' : 'IMAP'}${req.query.mailbox ? ` ${req.query.mailbox}` : ''})`;
+    } catch {}
+    noteSlow('request', `${req.method} ${req.path.replace(/\/[0-9a-f-]{16,}|\/\d+(?=\/|$)/gi, '/…')}${which}`, ms);
+  });
+  next();
+});
+// 本体が固まっていた時間(ほかの依頼に応えられなかった時間)。1 秒ごとの目盛りが遅れた分を見る。
+// PC のスリープ明けは大きく遅れるので、1 分を超えるものは数えない
+let slowTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const lag = now - slowTick - 1000;
+  slowTick = now;
+  if (lag >= 700 && lag < 60 * 1000) noteSlow('stall', syncStatus.pullRunning ? `同期中(${syncStatus.pullStage || '?'})` : '', lag);
+}, 1000).unref();
+
 app.get('/api/idle', (req, res) => res.json({ idleMs: Date.now() - lastUiRequestAt, lastUiRequestAt }));
 app.get('/api/version', (req, res) => res.json({ version: require('./package.json').version }));
 
@@ -878,10 +913,34 @@ function describeConnError(err, account) {
   return msg;
 }
 
-// 受信が長引くとき(作り直し後の取り直し・大きな添付など)は、画面を待たせずに
-// 取り込み済みの一覧を返し、受信は裏で続ける。次の「受信」や自動更新で反映される
+// 一覧は、取り込み済みのメール(この PC に保存してあるもの)からすぐ返す。メールサーバーへ新着を見に行くのは裏で行う。
+//
+// 以前は一覧を出すたび(フォルダを開く・続きを読み込む・検索・絞り込み・操作のあとの描き直し)にメールサーバーへ
+// 接続し、その応答を待ってから返していた。サーバーの応答に 2 秒かかれば、どの操作にも 2 秒かかる。同じ受信箱を
+// 何台もの PC が見に行くと応答はさらに遅くなり(POP3 は同時に 1 台しか入れない)、画面全体が重くなっていた。
+//   - 少し前(POP3_FRESH_MS 以内)に見に行ったばかりなら、サーバーへは行かない
+//   - それより古ければ、取り込み済みの一覧をすぐ返し、裏で新着を見に行く(refreshing: true。画面が少しして読み直す)
+//   - 「受信」ボタン(force)と、まだ 1 通も取り込んでいないときだけ、サーバーの応答を待つ
+// 受信が長引くとき(作り直し後の取り直し・大きな添付など)は、待つ場合でも POP3_LIST_WAIT_MS で切り上げ、裏で続ける
 const POP3_LIST_WAIT_MS = Number(process.env.POP3_LIST_WAIT_MS) || 20 * 1000;
-function pop3RefreshOrCache(account) {
+const POP3_FRESH_MS = process.env.POP3_FRESH_MS !== undefined ? Number(process.env.POP3_FRESH_MS) : 60 * 1000;
+const pop3CheckedAt = new Map(); // accountId → 最後に新着を見に行き終えた時刻(成功・失敗とも)
+const pop3Backlog = new Map(); // accountId → まだ取り込んでいない通数(初回の取り込みなど。残っているあいだは裏で取り込み続ける)
+function pop3RefreshOrCache(account, { force = false } = {}) {
+  if (!force) {
+    const index = loadPop3Index(account.id);
+    if (Object.keys(index).length) {
+      if (pop3RefreshInflight.has(account.id)) return Promise.resolve({ index, refreshing: true }); // 見に行っている最中
+      if (pop3BackfillRunning.has(account.id)) return Promise.resolve({ index, refreshing: true }); // 積み残しを取り込んでいる最中
+      if (pop3Backlog.get(account.id) > 0) {
+        schedulePop3Backfill(account); // 積み残しがあれば、続きを取り込む
+        return Promise.resolve({ index, refreshing: true });
+      }
+      if (Date.now() - (pop3CheckedAt.get(account.id) || 0) < POP3_FRESH_MS) return Promise.resolve({ index, refreshing: false });
+      pop3Refresh(account).catch((err) => console.log(`POP3受信に失敗(取り込み済みのメールで表示): ${err.message}`));
+      return Promise.resolve({ index, refreshing: pop3RefreshInflight.has(account.id) });
+    }
+  }
   let timer;
   const refresh = pop3Refresh(account);
   refresh.catch(() => {});
@@ -899,6 +958,7 @@ function pop3RefreshOrCache(account) {
 function pop3Refresh(account) {
   const failedAt = pop3AuthFailedAt.get(account.id) || 0;
   if (failedAt && Date.now() - failedAt < POP3_AUTH_BACKOFF_MS) {
+    pop3CheckedAt.set(account.id, Date.now()); // 休止中も「見に行った」扱いにして、一覧のたびに試さない
     const min = Math.ceil((POP3_AUTH_BACKOFF_MS - (Date.now() - failedAt)) / 60000);
     return Promise.reject(
       new Error(
@@ -916,6 +976,7 @@ function pop3Refresh(account) {
   const p = withPop3Index(account.id, async (index) => {
     try {
       const { remaining, deduped } = await pop3RefreshInto(account, dir, index, POP3_FOREGROUND_BATCH);
+      pop3Backlog.set(account.id, remaining);
       pop3AuthFailedAt.delete(account.id);
       noteAccountOk(account);
       if (remaining > 0) schedulePop3Backfill(account);
@@ -933,7 +994,10 @@ function pop3Refresh(account) {
       throw err;
     }
     return index;
-  }).finally(() => pop3RefreshInflight.delete(account.id));
+  }).finally(() => {
+    pop3RefreshInflight.delete(account.id);
+    pop3CheckedAt.set(account.id, Date.now());
+  });
   pop3RefreshInflight.set(account.id, p);
   return p;
 }
@@ -951,6 +1015,7 @@ function schedulePop3Backfill(account) {
         pop3RefreshInto(account, dir, index, 50)
       );
       imported += r.imported;
+      pop3Backlog.set(account.id, r.imported === 0 ? 0 : r.remaining); // (1 通も取れなければ、次の受信まで待つ)
       if (r.imported === 0 || r.remaining === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 300));
     }
@@ -2208,9 +2273,47 @@ function mergeContactLists(a, b, tombsIn) {
 // 鍵にして AES-256-GCM で暗号化した束を、経由アカウントごとに置く。
 // 同期文書を盗み見られても、経由アカウントのパスワードが無ければ解読できない
 
+// パスワードから暗号の鍵を作る計算(scrypt)は、わざと重くしてある(1 回あたり数十〜百数十ミリ秒)。
+// そのあいだ本体はほかの依頼に応えられない。以前は同期のたびに、同期に使うアカウントの数 × 束の数だけ
+// 同じ計算をやり直していたため、アカウントや PC が増えるほど、同期のたびに画面が数秒固まるようになっていた。
+// 同じパスワード・同じ塩(salt)なら答えは同じなので、一度計算した鍵は覚えておく(この処理の中だけ。保存はしない)
+const scryptKeys = new Map(); // パスワードの指紋 + 塩 → 鍵
+const scryptStats = { calls: 0, computed: 0, ms: 0 };
+const secretPrint = (password) => crypto.createHash('sha256').update(String(password)).digest('base64');
+function deriveKey(password, salt) {
+  scryptStats.calls++;
+  const id = `${secretPrint(password)}:${salt.toString('base64')}`;
+  let key = scryptKeys.get(id);
+  if (key) {
+    scryptKeys.delete(id); // 最近使ったものを後ろへ(古いものから捨てる)
+    scryptKeys.set(id, key);
+    return key;
+  }
+  const t0 = Date.now();
+  key = crypto.scryptSync(String(password), salt, 32);
+  scryptStats.computed++;
+  scryptStats.ms += Date.now() - t0;
+  scryptKeys.set(id, key);
+  if (scryptKeys.size > 400) scryptKeys.delete(scryptKeys.keys().next().value);
+  return key;
+}
+// 暗号化に使う塩は、パスワードごとに(この処理が動いているあいだ)同じものを使い回す。
+// 塩は秘密ではなく、文ごとに変えるべきなのは iv のほう(下で毎回作り直している)
+const encryptSalts = new Map(); // パスワードの指紋 → 塩
+function saltFor(password) {
+  const id = secretPrint(password);
+  let salt = encryptSalts.get(id);
+  if (!salt) {
+    salt = crypto.randomBytes(16);
+    encryptSalts.set(id, salt);
+    if (encryptSalts.size > 200) encryptSalts.delete(encryptSalts.keys().next().value);
+  }
+  return salt;
+}
+
 function encryptJson(obj, password) {
-  const salt = crypto.randomBytes(16);
-  const key = crypto.scryptSync(String(password), salt, 32);
+  const salt = saltFor(password);
+  const key = deriveKey(password, salt);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const data = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
@@ -2223,7 +2326,7 @@ function encryptJson(obj, password) {
 }
 
 function decryptJson(entry, password) {
-  const key = crypto.scryptSync(String(password), Buffer.from(entry.salt, 'base64'), 32);
+  const key = deriveKey(password, Buffer.from(entry.salt, 'base64'));
   const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(entry.iv, 'base64'));
   d.setAuthTag(Buffer.from(entry.tag, 'base64'));
   const out = Buffer.concat([d.update(Buffer.from(entry.data, 'base64')), d.final()]);
@@ -3611,6 +3714,10 @@ app.get('/api/sync/status', (req, res) => {
     installerUpdate: require('./lib/installer-update').supported(__dirname),
     // 窓を開いた・開かなかった判断の記録(二重に開く不具合を後から確かめるため)
     windowLog: require('./lib/find-window').readWindowLog(12),
+    // 時間のかかった処理の記録(直近)
+    slow: slowLog.slice(-12),
+    // 暗号の鍵の計算: 頼まれた回数と、実際に計算した回数(覚えていたものを使えば計算しない)
+    keyDerivations: { ...scryptStats },
     // 同期の置き場に使っているアカウントと、POP3 のアカウントが同期に使えるかどうか
     syncVia: getSyncAccounts().map((a) => a.email || a.user),
     pop3Sync: loadConfig()
@@ -4797,7 +4904,7 @@ app.get('/api/messages', async (req, res, next) => {
       let refreshing = false;
       if (mailbox === 'INBOX') {
         try {
-          ({ index, refreshing } = await pop3RefreshOrCache(account));
+          ({ index, refreshing } = await pop3RefreshOrCache(account, { force: req.query.refresh === '1' }));
         } catch (err) {
           // サーバーに到達できなければ取り込み済みのメールで対応(2段構え)
           index = loadPop3Index(account.id);
@@ -5472,12 +5579,12 @@ app.post('/api/mailboxes/mark-read', async (req, res, next) => {
 // (スクロールで続きを読むとき、limit を増やして呼び直す)
 const IMAP_LIST_WAIT_MS = Number(process.env.IMAP_LIST_WAIT_MS) || 45 * 1000;
 
-async function listInboxMessages(account, limit = 50, q = '', listFilter = null, listSort = null) {
+async function listInboxMessages(account, limit = 50, q = '', listFilter = null, listSort = null, force = false) {
   if (isPop3(account)) {
     let index;
     let refreshing = false;
     try {
-      ({ index, refreshing } = await pop3RefreshOrCache(account));
+      ({ index, refreshing } = await pop3RefreshOrCache(account, { force }));
     } catch {
       index = loadPop3Index(account.id);
     }
@@ -5555,7 +5662,7 @@ app.get('/api/unified', async (req, res, next) => {
     const results = await Promise.all(
       targets.map(async (a) => {
         try {
-          const r = await listInboxMessages(a, depth, q, listFilter, listSort);
+          const r = await listInboxMessages(a, depth, q, listFilter, listSort, req.query.refresh === '1');
           return {
             total: r.total,
             messages: r.messages.map((m) => ({
