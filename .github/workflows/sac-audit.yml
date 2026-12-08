@@ -1,0 +1,22 @@
+# スマート アプリ コントロール(Windows 11 の保護機能)で、このアプリの何が止められるかを洗い出す。
+# 公開中のインストーラーを、Microsoft が配っている監査用のポリシー(止めずに記録だけする)のもとで
+# 入れて・動かして・消し、署名の無いファイルと「止めるはずだったもの」を一覧にする(test/sac-audit.ps1)。
+# 調べるためのもので、合否は付けない。結果は実行結果の Summary とログに出る
+name: sac-audit
+on:
+  push:
+    paths: ['test/sac-audit.ps1', '.github/workflows/sac-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 保護機能の監査のもとで、入れて・動かして・消す
+        shell: pwsh
+        run: pwsh -NoProfile -File test/sac-audit.ps1
