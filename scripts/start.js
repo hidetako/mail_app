@@ -325,24 +325,9 @@ function ask(question) {
 const startingLock = path.join(root, 'mailapp-starting.lock');
 const STARTING_MS = 5 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function pidAlive(pid) {
-  if (!pid || pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === 'EPERM';
-  }
-}
+const { pidAlive, lockHeld, claimLock, releaseLock } = require('../lib/lock-file');
 // 起動の途中の別の起動口(控えが新しく、その処理が生きている)
-function otherStarting() {
-  try {
-    const l = JSON.parse(fs.readFileSync(startingLock, 'utf8'));
-    return Date.now() - (l.at || 0) < STARTING_MS && pidAlive(Number(l.pid));
-  } catch {
-    return false;
-  }
-}
+const otherStarting = () => lockHeld(startingLock, STARTING_MS, { checkPid: true });
 // 動いている監視役(本体を立ち上げ直している最中かもしれない)
 function otherSupervisor() {
   try {
@@ -352,28 +337,8 @@ function otherSupervisor() {
   }
 }
 // 控えを取る(取れたら true)。「無ければ作る」で取るので、同時に走っても取れるのは一つ
-function claimStarting() {
-  for (let i = 0; i < 2; i++) {
-    try {
-      const fd = fs.openSync(startingLock, 'wx');
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      fs.closeSync(fd);
-      return true;
-    } catch (err) {
-      if (err.code !== 'EEXIST') return true; // 控えを書けない環境では、起動を止めない
-      if (otherStarting()) return false;
-      try {
-        fs.rmSync(startingLock, { force: true }); // 古い控え(前回の起動の残り)は片付けて取り直す
-      } catch {}
-    }
-  }
-  return !otherStarting();
-}
-function releaseStarting() {
-  try {
-    if (JSON.parse(fs.readFileSync(startingLock, 'utf8')).pid === process.pid) fs.rmSync(startingLock, { force: true });
-  } catch {}
-}
+const claimStarting = () => claimLock(startingLock, STARTING_MS, { checkPid: true });
+const releaseStarting = () => releaseLock(startingLock);
 process.on('exit', releaseStarting);
 // 別の起動口が本体を立ち上げるのを待つ。立ち上がったら true。
 // 待っても立ち上がらなければ false(控えが残っていただけ等。その場合はこちらで起動する = 起動できなくなることはない)
