@@ -2701,19 +2701,23 @@ async function openMoveDialog(accId, mailbox, uid) {
 // ---- 未読件数・送信予約の更新 ----
 
 async function refreshBadges() {
+  // 下書き・予約の数はこの PC の中だけで分かるので、先に出す
+  // (未読の数はメールサーバーに数えてもらうため時間がかかることがあり、それを待たせない)
+  const local = Promise.all([api('/api/outbox'), api('/api/drafts')])
+    .then(([outbox, drafts]) => {
+      state.outbox = outbox;
+      renderOutboxBanner();
+      state.drafts = drafts;
+      renderFolderPane();
+    })
+    .catch(() => {});
   try {
-    const [counts, outbox, drafts] = await Promise.all([
-      api('/api/unread-counts'),
-      api('/api/outbox'),
-      api('/api/drafts'),
-    ]);
+    const counts = await api('/api/unread-counts');
     notifyNewMail(state.unreadCounts, counts);
     state.unreadCounts = counts;
-    state.outbox = outbox;
-    renderOutboxBanner();
-    state.drafts = drafts;
     renderFolderPane();
   } catch {}
+  await local;
   refreshHealth().catch(() => {});
 }
 

@@ -441,7 +441,9 @@ function state81AccId() {
 
 function startApp(env) {
   const proc = spawn('node', [path.join(ROOT, 'server.js')], {
-    env: { ...process.env, ...env },
+    // (本文の先読みと未読の数の覚えは、既定では切っておく。開いた直後に既読の印や数を確かめる場面が多く、
+    //  裏の処理と競り合うと結果が揺れるため。これらの動きは専用の場面で、有効にして確かめる)
+    env: { ...process.env, IMAP_PREFETCH: '0', UNREAD_TTL_MS: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', (d) => process.stderr.write(`[app] ${d}`));
@@ -7196,6 +7198,105 @@ async function imapCheck(fn) {
       await page.waitForTimeout(500);
       const f5 = await folders102();
       assert(f5.n === f0.n, `畳んだアカウントの名前を押して戻ると、受信トレイを開いて広がる (フォルダ ${f5.n})`);
+    }
+
+    // ---- 103. IMAP のメールは、控えと先読みですぐ開ける / 未読の数を何度も数えに行かない ----
+    console.log('== 103. IMAP のメールは控えと先読みですぐ開ける / 未読の数を何度も数えに行かない ==');
+    {
+      // メールサーバーとのやり取り 1 回ごとに 0.25 秒かかる回線を再現する(中継)
+      let cmds103 = 0;
+      const slowProxy = net.createServer((client) => {
+        const up = net.connect(IMAP_PORT, '127.0.0.1');
+        let q = Promise.resolve();
+        client.on('data', (d) => {
+          cmds103++;
+          q = q.then(() => new Promise((r) => setTimeout(() => (up.write(d), r()), 250)));
+        });
+        up.on('data', (d) => client.write(d));
+        up.on('end', () => client.end());
+        client.on('end', () => up.end());
+        client.on('error', () => {});
+        up.on('error', () => {});
+      });
+      await new Promise((r) => slowProxy.listen(3959, '127.0.0.1', r));
+      const dir103 = path.join(tmp, 'data103');
+      fs.mkdirSync(dir103, { recursive: true });
+      const app103 = await startApp({ PORT: '3958', DATA_DIR: dir103, HOME: dir103, NO_BROWSER: '1', SYNC_DISABLED: '1', IMAP_PREFETCH: '2', UNREAD_TTL_MS: '20000' });
+      try {
+        const timed = async (p, opts) => {
+          const t = Date.now();
+          const r = await httpJson(3958, p, opts);
+          return { r, ms: Date.now() - t };
+        };
+        const flagOf = (uid) =>
+          imapCheck(async (client) => {
+            const lock = await client.getMailboxLock('INBOX');
+            try {
+              const m = await client.fetchOne(String(uid), { flags: true }, { uid: true });
+              return m.flags.has('\\Seen');
+            } finally {
+              lock.release();
+            }
+          });
+        const add103 = await httpJson(3958, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: '遅い回線', email: USER, user: USER, pass: PASS, imap: { host: '127.0.0.1', port: 3959, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }),
+        });
+        const id103 = add103.account.id;
+        const list103 = await httpJson(3958, `/api/messages?account=${id103}&mailbox=INBOX`);
+        const uids = list103.messages.map((m) => m.uid);
+        const [u0, u1] = uids;
+        const uOld = uids[Math.min(uids.length - 1, 5)];
+        // 新しい 2 通を未読に戻しておく(別の PC から)
+        await imapCheck(async (client) => {
+          const lock = await client.getMailboxLock('INBOX');
+          try {
+            await client.messageFlagsRemove(`${u0},${u1}`, ['\\Seen'], { uid: true });
+          } finally {
+            lock.release();
+          }
+        });
+        // 一覧に出た新しい 2 通の本文が、開く前に裏で取り込まれる(先読み)
+        const bodyDir = path.join(dir103, 'cache', 'body');
+        const cachedFiles = () => {
+          try {
+            return fs.readdirSync(bodyDir).flatMap((a) => fs.readdirSync(path.join(bodyDir, a)));
+          } catch {
+            return [];
+          }
+        };
+        for (let i = 0; i < 60 && cachedFiles().length < 2; i++) await page.waitForTimeout(300);
+        const pre = cachedFiles();
+        assert(uids.length >= 4 && pre.length === 2 && pre.some((f) => f.endsWith(`-${u0}.json`)) && pre.some((f) => f.endsWith(`-${u1}.json`)),
+          `一覧に出た新しいメールの本文が、開く前に裏で取り込まれる(先読み) (控え: ${pre.length} 通)`);
+        await page.waitForTimeout(600);
+        // 未読の数: 数えたばかりなら、もう一度メールサーバーへ数えに行かない
+        const n1 = await timed('/api/unread-counts');
+        const cmdsA = cmds103;
+        const n2 = await timed('/api/unread-counts');
+        assert(n1.r[id103] >= 2 && n2.r[id103] === n1.r[id103] && n2.ms < 150 && cmds103 === cmdsA,
+          `未読の数は、数えたばかりならメールサーバーへ数えに行かない (${n1.ms}ms → ${n2.ms}ms / やり取り ${cmds103 - cmdsA} 回)`);
+        // 先読み済みのメールは、メールサーバーを待たずに開ける
+        const cmdsB = cmds103;
+        const o0 = await timed(`/api/messages/${u0}?account=${id103}&mailbox=INBOX`);
+        assert(o0.ms < 200 && o0.r.uid === u0 && Boolean(o0.r.subject) && (o0.r.text || o0.r.html) !== undefined && cmds103 === cmdsB,
+          `先読み済みのメールは、メールサーバーを待たずに開ける (${o0.ms}ms / 開くまでのやり取り ${cmds103 - cmdsB} 回)`);
+        // 開いたメールは裏で既読になり(他の PC にも反映)、未読の数も 1 つ減る
+        const n3 = await httpJson(3958, '/api/unread-counts');
+        const seen0 = await flagOf(u0);
+        assert(seen0 === true && n3[id103] === n1.r[id103] - 1, `控えから開いたメールも既読になり、未読の数が 1 つ減る (既読: ${seen0} / 未読 ${n1.r[id103]}→${n3[id103]})`);
+        // 先読みしていないメールは、従来どおりメールサーバーから取る(今回の版でやり取りは減らしている)。2 回目からはすぐ開く
+        const o1 = await timed(`/api/messages/${uOld}?account=${id103}&mailbox=INBOX`);
+        const o2 = await timed(`/api/messages/${uOld}?account=${id103}&mailbox=INBOX`);
+        assert(o1.ms >= 450 && o2.ms < 200 && o2.r.subject === o1.r.subject && o2.r.text === o1.r.text && o2.r.html === o1.r.html,
+          `初めて開くメールはメールサーバーから取り、2 回目からはすぐ開く(中身は同じ) (${o1.ms}ms → ${o2.ms}ms)`);
+        // アカウントを消すと、本文の控えも消える
+        await httpJson(3958, `/api/accounts/${id103}`, { method: 'DELETE' });
+        assert(cachedFiles().length === 0, 'アカウントを消すと、本文の控えも消える');
+      } finally {
+        app103.kill();
+        slowProxy.close();
+      }
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
