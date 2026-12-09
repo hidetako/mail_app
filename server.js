@@ -4149,8 +4149,13 @@ app.post('/api/accounts/:id/auth-method', (req, res) => {
   res.json({ ok: true, account: accountSummary(account) });
 });
 
-app.get('/api/open-with', (req, res) => {
-  res.json({ openWith: loadConfig().openWith || {}, localClient: isLoopbackRequest(req) });
+// (apps: この PC に入っている、その種類のファイルを開けるアプリの一覧。chooser: Windows の「プログラムから開く」を使えるか)
+app.get('/api/open-with', async (req, res) => {
+  const local = isLoopbackRequest(req);
+  const openApps = require('./lib/open-apps');
+  const apps = {};
+  if (local) for (const ext of OPEN_WITH_EXTS) apps[ext] = await openApps.listOpenApps(ext).catch(() => []);
+  res.json({ openWith: loadConfig().openWith || {}, localClient: local, apps, chooser: local && openApps.chooserAvailable() });
 });
 
 app.post('/api/open-with', (req, res) => {
@@ -4184,10 +4189,14 @@ function safeFileName(name) {
 }
 
 // ファイルを OS の既定のアプリ、または指定したアプリで開く
+// (app が 'chooser' なら、Windows の「プログラムから開く」= アプリを選ぶ画面を出す)
 function openFileWithApp(file, app) {
   const { spawn } = require('child_process');
   let child;
-  if (app && app !== 'default') {
+  if (app === 'chooser') {
+    // (ファイルの場所は引用符で囲まずにそのまま渡す。囲むと「見つかりません」になる)
+    child = spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', file], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true });
+  } else if (app && app !== 'default') {
     child = spawn(app, [file], { detached: true, stdio: 'ignore' });
   } else if (process.platform === 'win32') {
     child = spawn('cmd', ['/c', 'start', '', file], { detached: true, stdio: 'ignore', windowsHide: true });
@@ -4206,7 +4215,9 @@ function openFileWithApp(file, app) {
 }
 
 app.post('/api/attachments/open', async (req, res, next) => {
-  const { account: accountId, mailbox = 'INBOX', uid, idx } = req.body || {};
+  // app: 今回だけ使うアプリ('default' = 既定のアプリ / 'chooser' = Windows の選ぶ画面 / 一覧にあるアプリの場所)。
+  //      省くと、設定してある「いつものアプリ」で開く
+  const { account: accountId, mailbox = 'INBOX', uid, idx, app: pick } = req.body || {};
   try {
     if (!isLoopbackRequest(req)) {
       return res.status(403).json({ error: '別の端末からはアプリで開けません。ダウンロードしてください', localOnly: true });
@@ -4217,7 +4228,21 @@ app.post('/api/attachments/open', async (req, res, next) => {
     if (!att) return res.status(404).json({ error: '添付ファイルが見つかりません' });
     const name = safeFileName(att.filename || generatedName(att.contentType, Number(idx) + 1));
     const ext = (name.split('.').pop() || '').toLowerCase();
-    const app = (loadConfig().openWith || {})[ext];
+    const configured = (loadConfig().openWith || {})[ext];
+    let app = configured;
+    if (pick) {
+      // 今回だけ別のアプリで開く。動かせるのは、既定のアプリ・選ぶ画面・この PC の一覧にあるアプリ・設定済みのアプリだけ
+      // (画面から任意のプログラムを起動できないようにする)
+      const openApps = require('./lib/open-apps');
+      if (!OPEN_WITH_EXTS.includes(ext)) return res.status(400).json({ error: 'この種類のファイルは、アプリを選んで開けません' });
+      if (pick === 'chooser') {
+        if (!openApps.chooserAvailable()) return res.status(400).json({ error: 'アプリを選ぶ画面は Windows でだけ使えます' });
+      } else if (pick !== 'default' && pick !== configured) {
+        const known = await openApps.listOpenApps(ext).catch(() => []);
+        if (!known.some((a) => a.path === pick)) return res.status(400).json({ error: 'この PC の一覧に無いアプリは使えません' });
+      }
+      app = pick;
+    }
     if (!app) return res.status(400).json({ error: 'このファイルの種類に開くアプリが設定されていません' });
     const dir = path.join(DATA_DIR, 'opened');
     fs.mkdirSync(dir, { recursive: true });

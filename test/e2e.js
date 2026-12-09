@@ -507,7 +507,15 @@ async function imapCheck(fn) {
     },
   ];
   const pop3Server = await startPop3(pop3Messages);
+  // 「PDF を開けるアプリ」の一覧(本来は Windows に聞く)の代わり: 渡されたファイルの場所を記録するだけの見本を 2 つ置く
+  const fakeViewers = ['A', 'B'].map((k) => {
+    const file = path.join(tmp, `viewer-${k}.sh`);
+    fs.writeFileSync(file, `#!/bin/sh\necho "$1" >> "${path.join(tmp, `viewer-${k}.log`)}"\n`);
+    fs.chmodSync(file, 0o755);
+    return { name: `テスト閲覧ソフト${k}`, path: file, log: path.join(tmp, `viewer-${k}.log`) };
+  });
   const appProc = await startApp({
+    MAILAPP_FAKE_OPEN_APPS: JSON.stringify(fakeViewers.map(({ name, path: p }) => ({ name, path: p }))),
     PORT: String(APP_PORT),
     DATA_DIR: dataDir,
     HOME: homeDir,
@@ -5824,10 +5832,79 @@ async function imapCheck(fn) {
     const path82 = await page.$eval('#open-pdf-path', (el) => el.value);
     assert(mode82 === 'custom' && path82 === recorder, `設定画面に「指定したアプリ」とその場所が表示される (実際: ${mode82} / ${path82})`);
     await page.click('#settings-dialog .cancel');
+    // ---- 開くアプリを、この PC に入っているものの一覧から選べる ----
+    const linesOf = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean) : []);
+    const ow82 = await httpJson(APP_PORT, '/api/open-with');
+    assert((ow82.apps?.pdf || []).length === 2 && ow82.apps.pdf[0].name === 'テスト閲覧ソフトA', `PDF を開けるアプリの一覧が画面に伝わる (${(ow82.apps?.pdf || []).map((a) => a.name).join(', ')})`);
+    // 今回だけ別のアプリで開く(一覧にあるアプリ)
+    const once82 = await httpJson(APP_PORT, '/api/attachments/open', {
+      method: 'POST',
+      body: JSON.stringify({ account: state81AccId(), mailbox: 'INBOX', uid: msg82.uid, idx: 0, app: fakeViewers[1].path }),
+    });
+    await new Promise((r) => setTimeout(r, 600));
+    assert(once82.ok === true && linesOf(fakeViewers[1].log).length === 1 && linesOf(recordLog).length === 1,
+      `今回だけ別のアプリで開ける(いつものアプリは起動しない) (B: ${linesOf(fakeViewers[1].log).length} 回 / いつもの: ${linesOf(recordLog).length} 回)`);
+    // 一覧に無いプログラムは、画面から起動できない
+    const evil82 = await fetch(`http://localhost:${APP_PORT}/api/attachments/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: state81AccId(), mailbox: 'INBOX', uid: msg82.uid, idx: 0, app: '/bin/sh' }),
+    });
+    const chooser82 = await fetch(`http://localhost:${APP_PORT}/api/attachments/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: state81AccId(), mailbox: 'INBOX', uid: msg82.uid, idx: 0, app: 'chooser' }),
+    });
+    assert(evil82.status === 400 && /一覧に無い/.test((await evil82.json()).error || '') && chooser82.status === 400,
+      '一覧に無いプログラムは起動できない。アプリを選ぶ画面は Windows 以外では使えないと断る');
+    // 設定画面: 一覧から選んで保存できる(場所を入力しなくてよい)
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.waitForFunction(() => document.querySelectorAll('#open-pdf-mode option[data-app]').length === 2, null, { timeout: 10000 }).catch(() => {});
+    const opts82 = await page.$$eval('#open-pdf-mode option', (os) => os.map((o) => o.textContent));
+    await page.selectOption('#open-pdf-mode', fakeViewers[0].path);
+    const pathHidden82 = await page.$eval('#open-pdf-path-label', (el) => el.hidden);
+    await page.click('#open-with-save');
+    await page.waitForFunction((p) => state.openWith?.pdf === p, fakeViewers[0].path, { timeout: 5000 }).catch(() => {});
+    const cfg82c = await httpJson(APP_PORT, '/api/config');
+    assert(opts82.includes('テスト閲覧ソフトA で開く') && opts82.includes('テスト閲覧ソフトB で開く') && pathHidden82 && cfg82c.openWith?.pdf === fakeViewers[0].path,
+      `設定画面で、一覧からアプリを選んで保存できる (選択肢: ${opts82.join(' / ')})`);
+    await page.click('#settings-dialog .cancel');
+    await page.click('#settings-btn');
+    await page.waitForSelector('#settings-dialog[open]');
+    await page.waitForFunction(() => document.querySelectorAll('#open-pdf-mode option[data-app]').length === 2, null, { timeout: 10000 }).catch(() => {});
+    const again82 = await page.$eval('#open-pdf-mode', (el) => el.selectedOptions[0].textContent);
+    assert(again82 === 'テスト閲覧ソフトA で開く', `開き直すと、選んだアプリが選ばれている (${again82})`);
+    await page.click('#settings-dialog .cancel');
+    // メールの添付の欄: 「▾ アプリを選んで開く」から、今回だけ別のアプリで開ける・いつものアプリを変えられる
+    await page.evaluate((id) => selectAccount(id), state81AccId());
+    await page.waitForSelector('#list-items tr:has-text("Open with app test")', { timeout: 10000 });
+    await page.click('#list-items tr:has-text("Open with app test")');
+    await page.waitForSelector('.attachment-row .att-choose-btn', { timeout: 10000 });
+    await page.click('.attachment-row .att-choose-btn');
+    await page.waitForSelector('#ctx-menu .ctx-item', { timeout: 5000 });
+    const menu82 = await page.$$eval('#ctx-menu .ctx-item', (els) => els.map((e) => e.textContent));
+    const bBefore = linesOf(fakeViewers[1].log).length;
+    await page.click('#ctx-menu .ctx-item:has-text("テスト閲覧ソフトB で開く")');
+    for (let i = 0; i < 20 && linesOf(fakeViewers[1].log).length === bBefore; i++) await page.waitForTimeout(200);
+    assert(menu82.includes('テスト閲覧ソフトA で開く') && menu82.includes('Windows の既定のアプリで開く') && menu82.includes('いつも テスト閲覧ソフトB で開くようにする') &&
+        !menu82.some((m) => /ほかのアプリを選ぶ/.test(m)) && linesOf(fakeViewers[1].log).length === bBefore + 1,
+      `添付の欄の「▾ アプリを選んで開く」から、今回だけ別のアプリで開ける (項目: ${menu82.join(' / ')})`);
+    await page.click('.attachment-row .att-choose-btn');
+    await page.waitForSelector('#ctx-menu .ctx-item', { timeout: 5000 });
+    await page.click('#ctx-menu .ctx-item:has-text("いつも テスト閲覧ソフトB で開くようにする")');
+    await page.waitForFunction((p) => state.openWith?.pdf === p, fakeViewers[1].path, { timeout: 5000 }).catch(() => {});
+    const bMid = linesOf(fakeViewers[1].log).length;
+    await page.click('.attachment-row a:has-text("議事録 10月.pdf")'); // 名前を押すと、いつものアプリで開く
+    for (let i = 0; i < 20 && linesOf(fakeViewers[1].log).length === bMid; i++) await page.waitForTimeout(200);
+    const cfg82d = await httpJson(APP_PORT, '/api/config');
+    assert(cfg82d.openWith?.pdf === fakeViewers[1].path && linesOf(fakeViewers[1].log).length === bMid + 1,
+      'その場で「いつも使うアプリ」を変えられ、以後は名前を押すとそのアプリで開く');
     // 設定を戻す(以降のテストに影響しないように)
     await httpJson(APP_PORT, '/api/open-with', { method: 'POST', body: JSON.stringify({ pdf: '' }) });
     const cfg82b = await httpJson(APP_PORT, '/api/config');
     assert(!cfg82b.openWith?.pdf, '空欄にすれば従来どおりダウンロードに戻る');
+    await page.evaluate(() => loadOpenWith());
 
     console.log('== 83. 作成中に差出人を切り替えると署名も入れ替わる ==');
     const accs83 = (await httpJson(APP_PORT, '/api/config')).accounts;

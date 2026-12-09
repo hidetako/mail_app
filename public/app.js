@@ -1172,7 +1172,8 @@ async function saveAttachment(url, filename, statusEl) {
   }
 }
 // 設定したアプリで添付を開く(本体が同じPCで動いているときだけ)。失敗したらダウンロードに切り替える
-async function openAttachmentWithApp(msg, accId, mailbox, idx, statusEl, url, name) {
+// app: 今回だけ使うアプリ(省くと、設定してあるいつものアプリ)
+async function openAttachmentWithApp(msg, accId, mailbox, idx, statusEl, url, name, app) {
   if (statusEl && statusEl.dataset.busy) return;
   if (statusEl) {
     statusEl.dataset.busy = '1';
@@ -1181,9 +1182,9 @@ async function openAttachmentWithApp(msg, accId, mailbox, idx, statusEl, url, na
   try {
     await api('/api/attachments/open', {
       method: 'POST',
-      body: JSON.stringify({ account: accId, mailbox, uid: msg.uid, idx }),
+      body: JSON.stringify({ account: accId, mailbox, uid: msg.uid, idx, ...(app ? { app } : {}) }),
     });
-    if (statusEl) statusEl.textContent = ' ✓ 開きました';
+    if (statusEl) statusEl.textContent = app === 'chooser' ? ' ✓ アプリを選ぶ画面を出しました' : ' ✓ 開きました';
   } catch (err) {
     toast(`⚠️ アプリで開けませんでした: ${err.message}\nダウンロードに切り替えます`);
     if (statusEl) delete statusEl.dataset.busy;
@@ -1305,6 +1306,42 @@ function renderAttachments(container, msg, accId, mailbox) {
     // 保存したいときのために「⬇ 保存」も横に出す
     const ext = (name.split('.').pop() || '').toLowerCase();
     const openApp = state.localClient && (state.openWith || {})[ext];
+    // PDF は、開くアプリをその場で選べる(今回だけ別のアプリで開く・いつも使うアプリを決める)
+    if (state.localClient && ext === 'pdf') {
+      const choose = document.createElement('button');
+      choose.type = 'button';
+      choose.className = 'att-choose-btn';
+      choose.textContent = '▾ アプリを選んで開く';
+      choose.title = '開くアプリを選ぶ';
+      choose.onclick = async (e) => {
+        e.stopPropagation();
+        const r = choose.getBoundingClientRect();
+        if (!state.openApps) await loadOpenWith();
+        const openOnce = (app) => openAttachmentWithApp(msg, accId, mailbox, i, status, url, name, app);
+        const always = async (app, label) => {
+          try {
+            const res = await api('/api/open-with', { method: 'POST', body: JSON.stringify({ pdf: app }) });
+            state.openWith = res.openWith || {};
+            toast(`PDF は、これから ${label} で開きます(名前を押すと開きます)`);
+            renderAttachments(container, msg, accId, mailbox);
+          } catch (err) {
+            toast(`⚠️ ${err.message}`);
+          }
+        };
+        const current = (state.openWith || {}).pdf;
+        const items = [];
+        for (const a of openAppsFor('pdf')) items.push({ label: `${a.name} で開く`, action: () => openOnce(a.path) });
+        items.push({ label: 'Windows の既定のアプリで開く', action: () => openOnce('default') });
+        if (state.openChooser) items.push({ label: 'ほかのアプリを選ぶ…(Windows の選ぶ画面)', action: () => openOnce('chooser') });
+        for (const a of openAppsFor('pdf')) {
+          if (a.path !== current) items.push({ label: `いつも ${a.name} で開くようにする`, action: () => always(a.path, a.name) });
+        }
+        if (current !== 'default') items.push({ label: 'いつも Windows の既定のアプリで開くようにする', action: () => always('default', '既定のアプリ') });
+        if (current) items.push({ label: 'いつもの設定をやめる(名前を押すとダウンロード)', action: () => always('', 'ダウンロード') });
+        showCtxMenu(r.left, r.bottom + 2, items);
+      };
+      row.appendChild(choose);
+    }
     if (openApp) {
       link.title = openApp === 'default' ? '既定のアプリで開く' : `${openApp} で開く`;
       link.onclick = (e) => {
@@ -4283,9 +4320,38 @@ $('#welcome-import').onclick = () => {
 
 // ---- アカウント設定 ----
 
+// 添付を開くアプリの設定と、この PC に入っているアプリの一覧を読み込む
+function loadOpenWith() {
+  return api('/api/open-with')
+    .then((r) => {
+      state.openWith = r.openWith || {};
+      state.localClient = Boolean(r.localClient);
+      state.openApps = r.apps || {};
+      state.openChooser = Boolean(r.chooser);
+    })
+    .catch(() => {});
+}
+
+// この PC に入っている、PDF を開けるアプリ(本体が Windows に聞いた一覧)。選ぶだけで設定できるようにする
+function openAppsFor(ext) {
+  return ((state.openApps || {})[ext] || []).filter((a) => a && a.name && a.path);
+}
 function fillOpenWithForm() {
   const pdf = (state.openWith || {}).pdf || '';
-  const mode = !pdf ? '' : pdf === 'default' ? 'default' : 'custom';
+  const sel = $('#open-pdf-mode');
+  // 一覧のアプリを選択肢に入れる(「既定のアプリ」と「場所を自分で入力」のあいだ)
+  sel.querySelectorAll('option[data-app]').forEach((o) => o.remove());
+  const custom = sel.querySelector('option[value="custom"]');
+  for (const a of openAppsFor('pdf')) {
+    const o = document.createElement('option');
+    o.value = a.path;
+    o.dataset.app = '1';
+    o.textContent = `${a.name} で開く`;
+    o.title = a.path;
+    sel.insertBefore(o, custom);
+  }
+  const listed = openAppsFor('pdf').some((a) => a.path === pdf);
+  const mode = !pdf ? '' : pdf === 'default' ? 'default' : listed ? pdf : 'custom';
   $('#open-pdf-mode').value = mode;
   $('#open-pdf-path').value = mode === 'custom' ? pdf : '';
   $('#open-pdf-path-label').hidden = mode !== 'custom';
@@ -4305,7 +4371,7 @@ $('#open-pdf-mode').onchange = () => {
 };
 
 $('#open-with-save').onclick = async () => {
-  const mode = $('#open-pdf-mode').value;
+  const mode = $('#open-pdf-mode').value; // '' | 'default' | 'custom' | 一覧のアプリの場所
   const value = mode === 'custom' ? $('#open-pdf-path').value.trim() : mode;
   if (mode === 'custom' && !value) return toast('⚠️ アプリの場所(.exe のフルパス)を入れてください');
   try {
@@ -4316,7 +4382,7 @@ $('#open-with-save').onclick = async () => {
         ? 'PDF はブラウザでダウンロードします'
         : state.openWith.pdf === 'default'
           ? 'PDF は既定のアプリで開きます'
-          : `PDF は ${state.openWith.pdf} で開きます`
+          : `PDF は ${openAppsFor('pdf').find((a) => a.path === state.openWith.pdf)?.name || state.openWith.pdf} で開きます`
     );
     fillOpenWithForm();
   } catch (err) {
@@ -4330,13 +4396,7 @@ function openSettings(editId = null) {
   fillOpenWithForm();
   $('#diag-result').hidden = true;
   // 他の画面で変えた設定も拾えるよう、開くたびに読み直す
-  api('/api/open-with')
-    .then((r) => {
-      state.openWith = r.openWith || {};
-      state.localClient = Boolean(r.localClient);
-      fillOpenWithForm();
-    })
-    .catch(() => {});
+  loadOpenWith().then(fillOpenWithForm);
   $('#settings-error').textContent = '';
   $('#notify-toggle').checked = Boolean(state.ui.notify);
   reloadOauthCfg();
@@ -5812,7 +5872,8 @@ $('#refresh-btn').onclick = async () => {
   await loadMessages(false, { refresh: true }); // メールサーバーへ新着を見に行く
   const synced = await p;
   refreshBadges();
-  if (synced) loadMessages(); // 同期で変わった既読などを反映
+  // 同期で変わった既読などを反映(そのあいだにメールを選び始めていたら、選択を消さないよう読み直さない)
+  if (synced && !state.selectedMsgs.size) loadMessages();
 };
 
 window.addEventListener('focus', () => {
@@ -5820,7 +5881,7 @@ window.addEventListener('focus', () => {
   syncNowQuietly().then((r) => {
     if (r) {
       refreshBadges();
-      loadMessages();
+      if (!state.selectedMsgs.size) loadMessages(); // (選んでいる最中のメールの選択を消さない)
     }
   });
 });
@@ -6152,6 +6213,7 @@ setInterval(() => {
   if (state.standalone) return; // 別ウィンドウでは自動更新しない
   if (document.querySelector('dialog[open]')) return;
   if (mailBulkBusy) return; // 一括操作中は自動更新で画面を上書きしない
+  if (state.selectedMsgs.size) return; // メールを選んでいる最中は、選択を消さないよう読み直さない
   if (state.view === 'mail' && (state.accountId || state.unified)) loadMessages();
   refreshBadges();
   reloadContacts().catch(() => {});

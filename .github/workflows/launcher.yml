@@ -101,6 +101,18 @@ jobs:
           if ($n4 -ne '1') { Write-Error "二重に開いた窓が片付きません: $n4"; exit 1 }
           if (-not ($wl | Where-Object { $_ -match '二重に開いた窓が自分で閉じた' })) { Write-Error '二重に開いた窓を閉じた記録がありません'; exit 1 }
           exit 0
+      - name: PDF を開けるアプリを、この PC に入っているものから見つけられる
+        shell: pwsh
+        run: |
+          # (設定画面で、アプリの場所を入力せずに一覧から選べるようにするための一覧。Windows の登録情報から集める)
+          $json = node -e "require('./lib/open-apps').listOpenApps('pdf').then((a) => console.log(JSON.stringify(a)))"
+          Write-Host "apps: $json"
+          $apps = @($json | ConvertFrom-Json)
+          if ($apps.Count -lt 1) { Write-Error 'PDF を開けるアプリが 1 つも見つかりません(Edge は入っているはず)'; exit 1 }
+          foreach ($a in $apps) {
+            if (-not $a.name -or -not (Test-Path -LiteralPath $a.path)) { Write-Error "一覧のアプリが正しくありません: $($a.name) / $($a.path)"; exit 1 }
+          }
+          exit 0
       - name: 二度目の起動は静かに終わる
         shell: pwsh
         run: |
