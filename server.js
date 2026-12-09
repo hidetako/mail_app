@@ -108,6 +108,34 @@ setInterval(() => {
   if (lag >= 700 && lag < 60 * 1000) noteSlow('stall', syncStatus.pullRunning ? `同期中(${syncStatus.pullStage || '?'})` : '', lag);
 }, 1000).unref();
 
+// IMAP の未読の数は、数えるたびにメールサーバーと何往復もし、そのあいだ同じ回線を使うほかの操作
+// (メールを開く・一覧)を待たせる。画面は操作のたびに数を聞きに来るので、
+//   - 少し前(UNREAD_TTL_MS 以内)に数えたばかりなら、その数を返す
+//   - 同じアカウントを同時に何度も数えない(数えている最中のものに相乗りする)
+//   - この PC での操作(開く・既読・削除・移動など)で数が変わるときは、覚えた数を捨てて数え直す
+const UNREAD_TTL_MS = process.env.UNREAD_TTL_MS !== undefined ? Number(process.env.UNREAD_TTL_MS) : 20 * 1000;
+const unreadCache = new Map(); // accountId → { at, value }
+const unreadInflight = new Map(); // accountId → 数えている最中の処理
+const unreadDirtyAt = new Map(); // accountId → この PC の操作で数が変わった時刻
+let unreadDirtyAll = 0;
+function unreadChanged(accountId) {
+  if (accountId) {
+    unreadCache.delete(accountId);
+    unreadDirtyAt.set(accountId, Date.now());
+  } else {
+    unreadCache.clear();
+    unreadDirtyAll = Date.now();
+  }
+}
+const unreadDirtySince = (accountId) => Math.max(unreadDirtyAt.get(accountId) || 0, unreadDirtyAll);
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && /^\/api\/(messages|mailboxes|send|drafts|accounts|sync)/.test(req.path)) {
+    unreadChanged();
+    res.on('finish', () => unreadChanged());
+  }
+  next();
+});
+
 app.get('/api/idle', (req, res) => res.json({ idleMs: Date.now() - lastUiRequestAt, lastUiRequestAt }));
 app.get('/api/version', (req, res) => res.json({ version: require('./package.json').version }));
 
@@ -568,6 +596,55 @@ function getAccount(accountId) {
 // 逆に同期の打ち切り(接続の張り直し)が一覧の読み込みを道連れにしてしまう
 const imapPool = new Map();
 
+// ---- IMAP のメール本文の控え ----
+// IMAP のメールは、開くたびにメールサーバーと何往復もして本文を取りに行く(回線の確認・フォルダの確認・
+// 構造・本文・HTML・既読の印)。1 往復に 0.3 秒かかれば、開くたびに 2 秒ほど待つことになる。
+// 一度取った本文は変わらないので、この PC に控えておき、次からはすぐ表示する(既読の印は裏で付ける)。
+// さらに、一覧に出た新しいメールは、開かれる前に裏で取っておく(先読み)。添付ファイルの中身は控えない
+const BODY_CACHE_DIR = path.join(DATA_DIR, 'cache', 'body');
+const BODY_CACHE_MAX_BYTES = 3 * 1024 * 1024; // これより大きい本文は控えない
+const BODY_CACHE_KEEP_MS = 45 * 24 * 60 * 60 * 1000;
+const imapUidValidity = new Map(); // `${accountId}|${mailbox}` → そのフォルダの通し番号の世代(変わったら控えは使わない)
+function bodyCachePath(accountId, mailbox, uid) {
+  const v = imapUidValidity.get(`${accountId}|${mailbox}`);
+  if (!v || !/^\d+$/.test(String(uid))) return null;
+  return path.join(BODY_CACHE_DIR, String(accountId).replace(/[^\w-]/g, '_'), `${md5(String(mailbox))}-${v}-${uid}.json`);
+}
+function readBodyCache(accountId, mailbox, uid) {
+  const file = bodyCachePath(accountId, mailbox, uid);
+  if (!file) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+let bodyCacheWrites = 0;
+function writeBodyCache(accountId, mailbox, uid, message) {
+  const file = bodyCachePath(accountId, mailbox, uid);
+  if (!file) return;
+  try {
+    const text = JSON.stringify(message);
+    if (text.length > BODY_CACHE_MAX_BYTES) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode: 0o600 });
+    if (++bodyCacheWrites % 200 === 0) setTimeout(pruneBodyCache, 1000);
+  } catch {}
+}
+// 古い控え(45 日より前)を片付ける
+function pruneBodyCache() {
+  try {
+    for (const acc of fs.readdirSync(BODY_CACHE_DIR)) {
+      const dir = path.join(BODY_CACHE_DIR, acc);
+      for (const f of fs.readdirSync(dir)) {
+        const file = path.join(dir, f);
+        if (Date.now() - fs.statSync(file).mtimeMs > BODY_CACHE_KEEP_MS) fs.rmSync(file, { force: true });
+      }
+    }
+  } catch {}
+}
+setTimeout(pruneBodyCache, 60 * 1000).unref();
+
 async function pooledImapClient(account, lane = 'main') {
   const poolKey = `${account.id}|${lane}`;
   let entry = imapPool.get(poolKey);
@@ -611,11 +688,22 @@ async function pooledImapClient(account, lane = 'main') {
   // 使い回し接続では同じフォルダの再SELECTが省かれ、他の端末が追加したメールに
   // 気づけないことがある。ロック取得のたびに NOOP を送って最新状態を反映させる
   const origGetLock = client.getMailboxLock.bind(client);
+  const noteValidity = (box) => {
+    const v = client.mailbox && client.mailbox.uidValidity;
+    if (v !== undefined && v !== null) imapUidValidity.set(`${account.id}|${box}`, String(v));
+  };
   client.getMailboxLock = async (path, opts) => {
     const lock = await origGetLock(path, opts);
     try {
       await client.noop();
     } catch {}
+    noteValidity(path);
+    return lock;
+  };
+  // 決まった 1 通を読むだけの処理用: 最新状態の確認(NOOP)を省いて、やり取りを 1 回減らす
+  client.getMailboxLockQuick = async (path, opts) => {
+    const lock = await origGetLock(path, opts);
+    noteValidity(path);
     return lock;
   };
   imapPool.set(poolKey, { client, pass: account.pass, lastUsed: Date.now() });
@@ -4315,6 +4403,10 @@ app.delete('/api/accounts/:id', (req, res) => {
     ...new Set([...(config.accountTombstones || []), accountSyncKey(removed)]),
   ];
   saveConfig(config);
+  // このアカウントの本文の控えも消す
+  try {
+    fs.rmSync(path.join(BODY_CACHE_DIR, String(removed.id).replace(/[^\w-]/g, '_')), { recursive: true, force: true });
+  } catch {}
   res.json({ ok: true });
 });
 
@@ -4970,6 +5062,7 @@ app.get('/api/messages', async (req, res, next) => {
         if (end < 1) return { total, page, pageSize, messages: [] };
         const messages = await fetchListMessages(client, account.id, mailbox, `${start}:${end}`);
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
+        if (page === 1) scheduleBodyPrefetch(account, mailbox, messages.map((m) => m.uid)); // 新しいメールの本文を先読み
         return { total, page, pageSize, messages };
       } finally {
         lock.release();
@@ -5019,45 +5112,44 @@ app.get('/api/messages/:uid', async (req, res, next) => {
       });
     }
     const uid = Number(req.params.uid);
-    const message = await withImap(req.query.account, async (client) => {
-      const lock = await client.getMailboxLock(mailbox);
-      try {
-        // 添付の実体は落とさず、構造と本文のパートだけを取得する
-        const meta = await fetchStructure(client, uid);
-        if (!meta) {
-          const err = new Error('メールが見つかりません');
-          err.status = 404;
-          throw err;
+    unreadChanged(account.id); // 開けば未読の数が変わる
+    // 控えがあれば、メールサーバーを待たずにすぐ返す。既読の印は裏で付ける(他の PC にも反映される)
+    const cached = readBodyCache(account.id, mailbox, uid);
+    if (cached) {
+      res.json(cached);
+      markSeenInBackground(account, mailbox, uid);
+      return;
+    }
+    imapOpenWaiting.set(account.id, (imapOpenWaiting.get(account.id) || 0) + 1); // (先読みより、いま開こうとしているメールを先に)
+    let message;
+    try {
+      message = await withImap(req.query.account, async (client) => {
+        const lock = await client.getMailboxLockQuick(mailbox);
+        let release = true;
+        try {
+          const m = await fetchImapBody(client, uid);
+          if (!m) {
+            const err = new Error('メールが見つかりません');
+            err.status = 404;
+            throw err;
+          }
+          // 既読の印は、応答を待たずに本文を返す(フォルダを押さえたまま付け終える)
+          release = false;
+          client
+            .messageFlagsAdd(String(uid), ['\\Seen'], { uid: true })
+            .catch(() => {})
+            .finally(() => {
+              lock.release();
+              unreadChanged(account.id);
+            });
+          return m;
+        } finally {
+          if (release) lock.release();
         }
-        const st = scanStructure(meta.bodyStructure);
-        const text = await downloadPartText(client, uid, st.text);
-        const html = await downloadPartText(client, uid, st.html);
-        await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
-        // 全体取得(重い)に切り替えるのは「取得に失敗した」ときだけ。
-        // 本文がもともと空のメール(スキャナ・FAXからのPDF添付など)まで
-        // 全体を落とすと、添付の分だけ毎回待たされてしまう
-        const partFailed =
-          text === null || html === null || (!st.text && !st.html && !st.attachments.length);
-        return {
-          uid,
-          subject: meta.envelope?.subject || '(件名なし)',
-          from: addressToText(meta.envelope?.from),
-          to: addressToText(meta.envelope?.to),
-          cc: addressToText(meta.envelope?.cc),
-          date: meta.envelope?.date,
-          text: text || '',
-          html: html || null,
-          partFailed,
-          attachments: st.attachments.map((a) => ({
-            filename: a.filename,
-            size: a.size,
-            contentType: a.contentType,
-          })),
-        };
-      } finally {
-        lock.release();
-      }
-    });
+      });
+    } finally {
+      imapOpenWaiting.set(account.id, Math.max(0, (imapOpenWaiting.get(account.id) || 1) - 1));
+    }
     // 本文が取り出せなかったメール(サーバーがパート指定に応じない場合など)は、
     // 従来どおりメール全体を取得して読めるようにする
     if (message.partFailed) {
@@ -5076,12 +5168,104 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         console.log(`本文の取得に失敗(全体取得も不可): ${err.message}`);
       }
     }
+    const failed = message.partFailed;
     delete message.partFailed; // 内部判定用(画面には返さない)
+    if (!failed || message.text || message.html) writeBodyCache(account.id, mailbox, uid, message);
     res.json(message);
   } catch (err) {
     next(err);
   }
 });
+
+// IMAP のメール 1 通の本文を取る(既読の印は付けない)。添付の実体は落とさず、構造と本文のパートだけを取得する
+async function fetchImapBody(client, uid) {
+  const meta = await fetchStructure(client, uid);
+  if (!meta) return null;
+  const st = scanStructure(meta.bodyStructure);
+  const text = await downloadPartText(client, uid, st.text);
+  const html = await downloadPartText(client, uid, st.html);
+  // 全体取得(重い)に切り替えるのは「取得に失敗した」ときだけ。
+  // 本文がもともと空のメール(スキャナ・FAXからのPDF添付など)まで
+  // 全体を落とすと、添付の分だけ毎回待たされてしまう
+  const partFailed = text === null || html === null || (!st.text && !st.html && !st.attachments.length);
+  return {
+    uid,
+    subject: meta.envelope?.subject || '(件名なし)',
+    from: addressToText(meta.envelope?.from),
+    to: addressToText(meta.envelope?.to),
+    cc: addressToText(meta.envelope?.cc),
+    date: meta.envelope?.date,
+    text: text || '',
+    html: html || null,
+    partFailed,
+    attachments: st.attachments.map((a) => ({
+      filename: a.filename,
+      size: a.size,
+      contentType: a.contentType,
+    })),
+  };
+}
+
+// 控えから表示したメールに、裏で既読の印を付ける。付け終えるまでは未読の数を数え直さない(pendingSeen)
+const imapOpenWaiting = new Map(); // accountId → メールを開こうとして、メールサーバーの応答を待っている数
+const pendingSeen = new Map(); // accountId → 既読の印を付けている最中の処理
+function markSeenInBackground(account, mailbox, uid) {
+  const prev = pendingSeen.get(account.id) || Promise.resolve();
+  const p = prev
+    .then(() =>
+      withImapAccount(account, async (client) => {
+        const lock = await client.getMailboxLockQuick(mailbox);
+        try {
+          await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+        } finally {
+          lock.release();
+        }
+      })
+    )
+    .catch((err) => console.log(`既読の印を付けられませんでした(${account.email || account.user}): ${err.message}`))
+    .finally(() => {
+      unreadChanged(account.id);
+      if (pendingSeen.get(account.id) === p) pendingSeen.delete(account.id);
+    });
+  pendingSeen.set(account.id, p);
+}
+
+// 一覧に出た新しいメールの本文を、開かれる前に裏で取っておく(先読み)。
+// 利用者がメールを開こうとしているあいだは手を止める(同じ回線を使うので、先読みが邪魔をしないように)
+const IMAP_PREFETCH = process.env.IMAP_PREFETCH !== undefined ? Number(process.env.IMAP_PREFETCH) : 8;
+const prefetchRunning = new Set();
+function scheduleBodyPrefetch(account, mailbox, uids) {
+  if (!(IMAP_PREFETCH > 0) || prefetchRunning.has(account.id) || isPop3(account)) return;
+  const need = (uid) => {
+    const file = bodyCachePath(account.id, mailbox, uid);
+    return Boolean(file) && !fs.existsSync(file);
+  };
+  const todo = uids.filter(need).slice(0, IMAP_PREFETCH);
+  if (!todo.length) return;
+  prefetchRunning.add(account.id);
+  (async () => {
+    await new Promise((r) => setTimeout(r, 400));
+    for (const uid of todo) {
+      if (imapOpenWaiting.get(account.id) > 0) break;
+      if (!need(uid)) continue;
+      await withImapAccount(account, async (client) => {
+        const lock = await client.getMailboxLockQuick(mailbox);
+        try {
+          const m = await fetchImapBody(client, uid);
+          if (m && !m.partFailed) {
+            delete m.partFailed;
+            writeBodyCache(account.id, mailbox, uid, m);
+          }
+        } finally {
+          lock.release();
+        }
+      }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  })()
+    .catch(() => {})
+    .finally(() => prefetchRunning.delete(account.id));
+}
 
 // ---- 本文だけを取り出して開く ----
 // メール全体をダウンロードすると、添付ファイルの分まで毎回受信することになり
@@ -5641,6 +5825,8 @@ async function listInboxMessagesImap(account, limit, q, listFilter, listSort = n
       }
       const start = Math.max(1, total - limit + 1);
       const messages = await fetchListMessages(client, account.id, 'INBOX', `${start}:${total}`);
+      // 新しいメールの本文を先読み(すべての受信トレイ)
+      scheduleBodyPrefetch(account, 'INBOX', [...messages].sort((a, b) => new Date(b.date) - new Date(a.date)).map((m) => m.uid));
       return { total, messages };
     } finally {
       lock.release();
@@ -6360,7 +6546,17 @@ app.get('/api/unread-counts', async (req, res) => {
               (m) => !m.seen && pop3Folder(m) === 'INBOX'
             ).length;
           } else {
-            out[a.id] = await withImapAccount(a, async (client) => {
+            if (pendingSeen.has(a.id)) await pendingSeen.get(a.id); // 既読の印を付け終えてから数える
+            const hit = unreadCache.get(a.id);
+            if (hit && Date.now() - hit.at < UNREAD_TTL_MS) {
+              out[a.id] = hit.value;
+              return;
+            }
+            if (unreadInflight.has(a.id)) {
+              out[a.id] = await unreadInflight.get(a.id);
+              return;
+            }
+            const counting = withImapAccount(a, async (client) => {
               // 選択中のメールボックスへの STATUS は古い未読数が返ることがある
               // (使い回し接続+Gmail で顕著)。一覧の「未読のみ」と同じ SEARCH で
               // 数えて、バッジと一覧が必ず一致するようにする
@@ -6384,6 +6580,15 @@ app.get('/api/unread-counts', async (req, res) => {
                 lock.release();
               }
             });
+            unreadInflight.set(a.id, counting);
+            const startedAt = Date.now();
+            try {
+              out[a.id] = await counting;
+              // (数えているあいだにこの PC で操作があれば、その数は覚えない)
+              if (unreadDirtySince(a.id) < startedAt) unreadCache.set(a.id, { at: Date.now(), value: out[a.id] });
+            } finally {
+              if (unreadInflight.get(a.id) === counting) unreadInflight.delete(a.id);
+            }
           }
         } catch {
           out[a.id] = null;
