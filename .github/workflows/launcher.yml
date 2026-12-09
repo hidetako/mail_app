@@ -101,6 +101,8 @@ jobs:
           if ($n4 -ne '1') { Write-Error "二重に開いた窓が片付きません: $n4"; exit 1 }
           if (-not ($wl | Where-Object { $_ -match '二重に開いた窓が自分で閉じた' })) { Write-Error '二重に開いた窓を閉じた記録がありません'; exit 1 }
           exit 0
+      - name: 起動の控えは、同時に何個の処理が取りに来ても 1 つだけが取れる
+        run: node test/lock-race.js
       - name: PDF を開けるアプリを、この PC に入っているものから見つけられる
         shell: pwsh
         run: |
@@ -150,6 +152,8 @@ jobs:
           NO_BROWSER=1 node scripts/start.js  # 二度目は「すでに起動しています」で終わる
           kill %1 || true
           pkill -f 'server\.js' || true
+      - name: 起動の控えは、同時に何個の処理が取りに来ても 1 つだけが取れる
+        run: node test/lock-race.js
       - name: 起動しっぱなしでも新しい版を取り込んで立ち上げ直す
         run: node test/launcher-update.js
       - name: 通常の更新ができない PC でも、アプリ内の更新だけで入れ直せる(模擬)
