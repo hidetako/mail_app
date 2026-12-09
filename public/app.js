@@ -728,7 +728,19 @@ function renderFolderPane() {
       <span class="label" title="${escapeHtml(acc.email)}">${escapeHtml(acc.name || acc.email)}</span>
       ${unreadBadge(state.unreadCounts[acc.id])}
       ${acc.hasPass ? '' : '<span class="warn" title="パスワード未設定">🔑</span>'}`;
-    row.onclick = () => selectAccount(acc.id);
+    // アカウント名を押すと、そのアカウントの受信トレイを開いてフォルダの並びを広げる。
+    // いま見ている受信トレイのアカウント名をもう一度押すと、フォルダの並びを畳む(もう一度押すと広げる)。
+    // ほかのフォルダ(送信済みなど)を見ているときに押した場合は、従来どおり受信トレイへ戻る
+    row.onclick = () => {
+      const onInbox = acc.id === state.accountId && !state.unified && !state.special && state.mailbox === 'INBOX';
+      if (onInbox && acc.hasPass && state.foldersByAcc[acc.id]) {
+        if (state.expandedAccs.has(acc.id)) state.expandedAccs.delete(acc.id);
+        else state.expandedAccs.add(acc.id);
+        renderFolderPane();
+        return;
+      }
+      selectAccount(acc.id);
+    };
     // ▸/▾ で選択を変えずにツリーだけ開閉(他のアカウントのツリーは閉じない)
     row.querySelector('.twisty').onclick = async (e) => {
       e.stopPropagation();
