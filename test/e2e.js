@@ -27,6 +27,14 @@ const { chromium } = require('playwright-core');
 const net = require('net');
 
 const APP_PORT = 3999;
+// アカウントの受信トレイを開く(フォルダの並びも広げる)。
+// 画面でアカウント名を押すのと同じ処理だが、押すたびに「開く/畳む」が入れ替わらないよう、処理を直接呼ぶ
+// (アカウント名を押したときの開閉そのものは、専用の場面で確かめる)
+const openAccount = (pg, name) =>
+  pg.evaluate(async (n) => {
+    const acc = state.accounts.find((a) => `${a.name || ''} ${a.email || ''}`.includes(n));
+    await selectAccount(acc.id);
+  }, name);
 const IMAP_PORT = 3143;
 const SMTP_PORT = 3025;
 const CLAUDE_PORT = 3888;
@@ -1220,7 +1228,7 @@ async function imapCheck(fn) {
     assert(true, 'POP3アカウントの接続テストが通り保存できる');
 
     // 受信(POP3のメールが実際に描画されるまで待つ)
-    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    await openAccount(page, 'GMOテスト');
     await page.waitForSelector('#list-items tr:has-text("Invoice for July")', { timeout: 15000 });
     const popFolders = await page.textContent('#folder-pane');
     assert(popFolders.includes('受信トレイ'), 'POP3アカウントの受信トレイが表示される');
@@ -1266,7 +1274,7 @@ async function imapCheck(fn) {
     await page.click('#layout-btn'); // 上下分割に戻す
 
     // 重要(★)・要返信(↩)マーク → IMAPサーバーに同期
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
     await page.click('#list-items tr:has-text("Weekly digest") .mark-star');
     await page.waitForSelector('#list-items tr:has-text("Weekly digest") .mark-star.on');
@@ -1402,7 +1410,7 @@ async function imapCheck(fn) {
 
     console.log('== 17. 検索・未読・添付・PDF・予約送信の取りやめ・バッジ・写真・タブ ==');
     // 検索(件名)
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr:has-text("Weekly digest")', { timeout: 10000 });
     await page.fill('#mail-search', 'Weekly');
     await page.waitForFunction(
@@ -1705,7 +1713,7 @@ async function imapCheck(fn) {
     assert(Boolean(overdue), '3日以上放置した要返信メールは色が変わる');
 
     // スレッド表示
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr:has-text("Weekly digest")', { timeout: 10000 });
     await imapCheck(async (client) => {
       const raw = [
@@ -1946,7 +1954,7 @@ async function imapCheck(fn) {
     console.log('== 20. 転送・全員に返信・CC/BCC・下書き・移動・通知・一括操作 ==');
     await page.click('.tab[data-view="mail"]');
     await page.waitForSelector('#mail-view:not([hidden])');
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
 
     // CC付き送信: エンベロープにCC宛先が含まれ、ヘッダーにも出る
@@ -2382,9 +2390,9 @@ async function imapCheck(fn) {
 
     console.log('== 24. フォルダツリー保持・右クリック一括既読・HTMLメールの高さ ==');
     // アカウントを切り替えても前のアカウントのツリーは開いたまま
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#folder-pane .folder:has-text("送信済み")', { timeout: 10000 });
-    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    await openAccount(page, 'GMOテスト');
     // GMOテストの受信トレイが開く(=フォルダ行が2アカウント分になる)まで待つ
     await page.waitForFunction(
       () =>
@@ -2468,7 +2476,7 @@ async function imapCheck(fn) {
       ].join('\r\n');
       await client.append('INBOX', raw, ['\\Seen']);
     });
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr:has-text("Tall HTML")', { timeout: 10000 });
     await page.click('#list-items tr:has-text("Tall HTML")');
     const showBtn = await page
@@ -2653,7 +2661,7 @@ async function imapCheck(fn) {
         );
       }
     });
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr:has-text("BatchDel")', { timeout: 10000 });
     await page.fill('#mail-search', 'BatchDel');
     await page.waitForFunction(
@@ -2904,7 +2912,7 @@ async function imapCheck(fn) {
     );
 
     // 太郎のツリーを畳んで GMO のフォルダだけにする(同名フォルダの混同を避ける)
-    await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+    await openAccount(page, 'GMOテスト');
     await page.waitForSelector('#list-items tr[data-uid]', { timeout: 15000 });
     if (await page.$('#folder-pane .folder:has-text("すべてのメール")')) {
       // (万一他のツリーが開いていても畳む)
@@ -3146,7 +3154,7 @@ async function imapCheck(fn) {
     assert(savedSmart.flagged && savedSmart.sent, '表示設定がこの端末に保存される');
 
     // 重要ビュー: ★を付けたメールが全アカウント横断で出る
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
     await page.click('#list-items tr:has-text("Link test text") .mark-star');
     await page.waitForSelector('#list-items tr:has-text("Link test text") .mark-star.on', {
@@ -3235,7 +3243,7 @@ async function imapCheck(fn) {
         );
       }
     });
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForFunction(
       () => document.querySelectorAll('#list-items tr[data-uid]').length === 50,
       null,
@@ -3298,7 +3306,7 @@ async function imapCheck(fn) {
       body: JSON.stringify({ name: 'リンク 太郎', email: 'linky@example.com' }),
     });
     await page.evaluate(() => reloadContacts());
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.fill('#mail-search', 'Link test text');
     await page.waitForSelector('#list-items tr:has-text("Link test text")', { timeout: 10000 });
     await page.click('#list-items tr:has-text("Link test text")');
@@ -3877,7 +3885,7 @@ async function imapCheck(fn) {
       '新着メールはキャッシュがあっても一覧に出る'
     );
     // 画面側: 前回の一覧を保存し、次に開いたとき待たずに表示できる
-    await page.click('#folder-pane .account-row:has-text("テスト 太郎")');
+    await openAccount(page, 'テスト 太郎');
     await page.waitForSelector('#list-items tr[data-uid]', { timeout: 15000 });
     const cached48 = await page.evaluate(() => {
       const saved = Boolean(localStorage.getItem(listCacheKey()));
@@ -7126,6 +7134,68 @@ async function imapCheck(fn) {
       const k2 = (await httpJson(APP_PORT, '/api/sync/status')).keyDerivations;
       assert(k2.computed === k1.computed && k1.calls > k1.computed,
         `同期を繰り返しても、暗号の鍵は計算し直さない (頼まれた回数 ${k1.calls}→${k2.calls} / 実際に計算した回数 ${k1.computed}→${k2.computed})`);
+    }
+
+    // ---- 102. アカウント名をもう一度押すと、フォルダの並びを畳める ----
+    console.log('== 102. アカウント名をもう一度押すと、フォルダの並びを畳める ==');
+    {
+      await page.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close()));
+      const row102 = '#folder-pane .account-row:has-text("テスト 太郎")';
+      // そのアカウントのフォルダが並んでいるか(次のアカウントの行までのあいだに .folder があるか)
+      const folders102 = () =>
+        page.evaluate(() => {
+          const rows = [...document.querySelectorAll('#folder-pane > *')];
+          const i = rows.findIndex((r) => r.classList.contains('account-row') && /テスト 太郎/.test(r.textContent));
+          let n = 0;
+          for (let k = i + 1; k < rows.length && !rows[k].classList.contains('account-row'); k++) if (rows[k].classList.contains('folder')) n++;
+          return { n, twisty: rows[i].querySelector('.twisty').textContent.trim() };
+        });
+      await openAccount(page, 'テスト 太郎');
+      await page.waitForFunction(() => document.querySelectorAll('#list-items tr[data-uid], #list-items tr').length > 0);
+      const f0 = await folders102();
+      const list0 = await page.$$eval('#list-items tr', (trs) => trs.length);
+      await page.click(row102); // いま見ている受信トレイのアカウント名を押す → 畳む
+      await page.waitForTimeout(300);
+      const f1 = await folders102();
+      const list1 = await page.$$eval('#list-items tr', (trs) => trs.length);
+      assert(f0.n > 0 && f0.twisty === '▾' && f1.n === 0 && f1.twisty === '▸' && list1 === list0,
+        `広がっているアカウント名をもう一度押すと、フォルダの並びが畳まれる(一覧はそのまま) (フォルダ ${f0.n}→${f1.n} / 印 ${f0.twisty}→${f1.twisty})`);
+      await page.click(row102); // もう一度押す → 広げる
+      await page.waitForTimeout(300);
+      const f2 = await folders102();
+      assert(f2.n === f0.n && f2.twisty === '▾', `もう一度押すと広がる (フォルダ ${f2.n})`);
+      // ほかのフォルダを見ているときにアカウント名を押すと、従来どおり受信トレイへ戻る(畳まない)
+      const other102 = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('#folder-pane > *')];
+        const i = rows.findIndex((r) => r.classList.contains('account-row') && /テスト 太郎/.test(r.textContent));
+        for (let k = i + 1; k < rows.length && !rows[k].classList.contains('account-row'); k++) {
+          if (rows[k].classList.contains('folder') && rows[k].title !== 'INBOX') {
+            rows[k].click();
+            return rows[k].title;
+          }
+        }
+        return '';
+      });
+      await page.waitForFunction(() => state.mailbox !== 'INBOX', null, { timeout: 5000 }).catch(() => {});
+      await page.click(row102);
+      await page.waitForFunction(() => state.mailbox === 'INBOX', null, { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(300);
+      const f3 = await folders102();
+      const box3 = await page.evaluate(() => state.mailbox);
+      assert(Boolean(other102) && box3 === 'INBOX' && f3.n === f0.n, `ほかのフォルダ(${other102})を見ているときに押すと、受信トレイへ戻る(畳まない) (フォルダ ${f3.n})`);
+      // 別のアカウントへ移っても、畳んだ・広げた状態はそのアカウントごとに保たれる
+      await page.click(row102); // 畳む
+      await page.waitForTimeout(200);
+      await page.click('#folder-pane .account-row:has-text("GMOテスト")');
+      await page.waitForFunction(() => state.accounts.find((a) => a.id === state.accountId)?.name === 'GMOテスト', null, { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      const f4 = await folders102();
+      assert(f4.n === 0, `畳んだアカウントは、ほかのアカウントを開いても畳んだまま (フォルダ ${f4.n})`);
+      await page.click(row102); // 別のアカウントから戻る → 受信トレイを開いて広げる
+      await page.waitForFunction(() => state.accounts.find((a) => a.id === state.accountId)?.name !== 'GMOテスト', null, { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      const f5 = await folders102();
+      assert(f5.n === f0.n, `畳んだアカウントの名前を押して戻ると、受信トレイを開いて広がる (フォルダ ${f5.n})`);
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
