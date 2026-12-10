@@ -3931,6 +3931,7 @@ app.post('/api/sync/now', async (req, res) => {
 // ---- API: 設定・アカウント ----
 
 const APP_VERSION = require('./package.json').version;
+const BOOT_ID = crypto.randomUUID().slice(0, 8);
 
 // ---- 組織(病院など)のメールのかんたん設定 ----
 // メールアドレスの頭の部分(@ より前)とパスワードだけで設定できるよう、ドメインごとのサーバー設定を持てる。
@@ -3969,6 +3970,9 @@ app.get('/api/config', (req, res) => {
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
     version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)
+    // 本体が起動するたびに変わる印。別ウィンドウ(メール表示・作成)は開いたときの印を持っておき、
+    // Chrome が前回の窓を開き直したもの(残りもの)かどうかを見分ける
+    bootId: BOOT_ID,
     openWith: config.openWith || {}, // 添付ファイルを開くアプリ(このPCだけの設定)
     localClient: isLoopbackRequest(req), // 画面と本体が同じPC(アプリで開くが使える)
   });

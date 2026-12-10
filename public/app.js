@@ -490,6 +490,29 @@ function closeMsgTab(key) {
   if (state.view === key) switchView('mail');
 }
 
+// 別ウィンドウで、もう表示できないものを開いていたとき: わけを出して、自分で閉じる
+// (ブラウザが閉じさせてくれない窓では、わけと「閉じる」「メールの画面を開く」を出したままにする)
+function closeLeftoverWindow(reason, auto) {
+  document.title = 'シンプル同期メール';
+  document.body.innerHTML = `
+    <div id="leftover-notice" style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg-pane,#f2f2f4)">
+      <div style="background:var(--bg,#fff);border:1px solid var(--border,#d4d4d8);border-radius:12px;padding:28px;max-width:460px;line-height:1.8">
+        <div style="font-size:18px;font-weight:bold;margin-bottom:8px">この窓は閉じて構いません</div>
+        <div>${escapeHtml(reason)}</div>
+        <div style="margin-top:6px;color:#666">メールは、いつものメールの画面から開いてください。</div>
+        <div style="display:flex;gap:10px;margin-top:16px">
+          <button type="button" class="primary" id="leftover-close">この窓を閉じる</button>
+          <button type="button" id="leftover-main">メールの画面を開く</button>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('leftover-close').onclick = () => window.close();
+  document.getElementById('leftover-main').onclick = () => {
+    location.href = '/';
+  };
+  if (auto) setTimeout(() => window.close(), 1500);
+}
+
 async function loadTabContent(tab) {
   const box = $('#tab-content');
   box.innerHTML = '<div class="placeholder">読み込み中…</div>';
@@ -581,6 +604,16 @@ async function loadTabContent(tab) {
       );
     };
   } catch (err) {
+    // 別ウィンドウで、アカウントやメールがもう無い(アカウントを設定し直した・メールを削除した・別の PC で移動した)とき
+    if (state.standalone === 'msg' && /アカウントが見つかりません|メールが見つかりません/.test(err.message)) {
+      closeLeftoverWindow(
+        /アカウント/.test(err.message)
+          ? 'この窓のメールは、もう表示できません(アカウントを設定し直したため、このメールの場所が変わりました)。'
+          : 'この窓のメールは、もう表示できません(削除されたか、別のフォルダへ移されました)。',
+        false
+      );
+      return;
+    }
     box.innerHTML = `<div class="placeholder">⚠️ ${escapeHtml(err.message)}</div>`;
   }
 }
@@ -1711,7 +1744,7 @@ function openMessageWindow(msgMeta) {
   const accId = msgAccountId(msgMeta);
   const w = window.open(
     `?standalone=msg&account=${encodeURIComponent(accId)}` +
-      `&mailbox=${encodeURIComponent(msgMailbox(msgMeta))}&uid=${msgMeta.uid}`,
+      `&mailbox=${encodeURIComponent(msgMailbox(msgMeta))}&uid=${msgMeta.uid}&boot=${encodeURIComponent(state.bootId || '')}`,
     '_blank',
     'width=980,height=760'
   );
@@ -2108,11 +2141,19 @@ async function loadMessages(append = false, opts = {}) {
     if (!append) {
       state.loadedMessages = [];
       state.loadedCount = 0;
-      state.selectedMsgs.clear();
-      updateMailBulkbar();
+      // 読み込みを待つあいだに選んだメールは、選んだままにする(以前は読み込みが終わると選択が消えていた)。
+      // 「すべて選択」にしていたら、新しい一覧もすべて選ぶ
+      const allOn = $('#mail-sel-all')?.checked && state.selectedMsgs.size > 0;
+      const kept = new Map();
+      for (const m of data.messages) {
+        const k = `${msgAccountId(m)}:${m.uid}`;
+        if (allOn || state.selectedMsgs.has(k)) kept.set(k, m);
+      }
+      state.selectedMsgs = kept;
     }
     state.loadedMessages.push(...data.messages);
     state.loadedCount += data.messages.length;
+    if (!append) updateMailBulkbar(); // (一覧がそろってから: 「すべて選択」の印を正しく付ける)
     renderList();
     if (!append) saveListCache(data.messages, data.total); // 次回すぐ出せるように残す
     const filters = [
@@ -3237,7 +3278,7 @@ function openCompose(prefill = {}, replyContext = null, opts = {}) {
   const left = Math.max(0, Math.round((sw - ww) / 2));
   const top = Math.max(0, Math.round((sh - wh) / 2));
   const w = window.open(
-    `?standalone=compose&handoff=${encodeURIComponent(key)}`,
+    `?standalone=compose&handoff=${encodeURIComponent(key)}&boot=${encodeURIComponent(state.bootId || '')}`,
     '_blank',
     `width=${ww},height=${wh},left=${left},top=${top}`
   );
@@ -6067,11 +6108,24 @@ async function init() {
   // 職員用の版は呼び名(例: 「安藤病院職員用」)を添える(メイン用と職員用のどちらが入っているか、ひと目で分かるように)
   if (config.version) $('#app-version').textContent = `v${config.version}${config.edition === 'staff' ? ` ${config.editionLabel || '職員用'}` : ''}`;
   state.loadedVersion = config.version || '';
+  state.bootId = config.bootId || '';
   state.orgPresets = config.orgPresets || [];
   state.orgManual = !!config.orgManual;
   // 右下の版数をクリック → その場で更新確認(設定画面を開かなくても更新できる入口)
   $('#app-version').onclick = (e) => updateNow(e.currentTarget);
 
+  // 別ウィンドウ(メール表示・作成)の残りもの: PC やアプリを起動し直したとき、Chrome が前回開いていた窓を
+  // 開き直すことがある。中身はもう古く(アカウントの番号が変わって「アカウントが見つかりません」になるなど)、
+  // 開いた覚えのない窓が出てきて紛らわしいので、自分で閉じる。
+  // 見分け方: メールの画面から開いた窓は、開いた時点の本体の印(boot)を持ち、開いた画面(opener)とつながっている。
+  // 本体が起動し直していて(印が違う)、開いた画面ともつながっていなければ、前回の残りもの
+  if (state.standalone && params.get('boot') !== state.bootId && !window.opener) {
+    closeLeftoverWindow(
+      'この窓は、前回開いたままになっていたものです(PC やアプリを起動し直したときに、ブラウザが開き直しました)。',
+      true
+    );
+    return;
+  }
   // 別ウィンドウ(メール表示)モード
   if (state.standalone === 'msg') {
     $('#mail-view').hidden = true;

@@ -2197,10 +2197,16 @@ async function imapCheck(fn) {
     // 一括操作: 全選択 → 一括既読 → 個別選択 → 一括削除
     await page.click('#refresh-btn');
     await page.waitForSelector('#list-items tr:has-text("Breaking news")', { timeout: 10000 });
-    const firstRowTopBefore = await page.$eval('#list-items tr[data-uid]', (el) => el.getBoundingClientRect().top);
-    await page.check('#mail-sel-all');
+    // (「受信」のあとの読み直しで一覧が描き直される途中に測らないよう、測る → 全部選ぶ → 測るを一度に行う)
+    const [firstRowTopBefore, firstRowTopAfter] = await page.evaluate(() => {
+      const top = () => document.querySelector('#list-items tr[data-uid]').getBoundingClientRect().top;
+      const before = top();
+      const cb = document.querySelector('#mail-sel-all');
+      cb.checked = true;
+      cb.onchange();
+      return [before, top()];
+    });
     await page.waitForSelector('#mail-bulkbar:not([hidden])', { timeout: 5000 });
-    const firstRowTopAfter = await page.$eval('#list-items tr[data-uid]', (el) => el.getBoundingClientRect().top);
     assert(Math.abs(firstRowTopAfter - firstRowTopBefore) < 1, `選択のリボンが出てもメールの行は下にずれない (${firstRowTopBefore} → ${firstRowTopAfter})`);
     const mailBulkCount = await page.textContent('#mail-bulk-count');
     const mailRowCount = await page.$$eval('#list-items tr[data-uid]', (els) => els.length);
@@ -7421,6 +7427,69 @@ async function imapCheck(fn) {
         app103.kill();
         slowProxy.close();
       }
+    }
+
+    // ---- 104. 前回開いたままだった別ウィンドウ(ブラウザが開き直したもの)は、自分で閉じる ----
+    console.log('== 104. 前回開いたままだった別ウィンドウは自分で閉じる / 表示できないメールの窓はわけを出す ==');
+    {
+      const origin104 = await page.evaluate(() => location.origin);
+      const acc104 = await page.evaluate(() => state.accounts.find((a) => a.hasPass && a.type !== 'pop3').id);
+      const list104 = await httpJson(APP_PORT, `/api/messages?account=${acc104}&mailbox=INBOX`);
+      const uid104 = list104.messages[0].uid;
+      const bootNow = (await httpJson(APP_PORT, '/api/config')).bootId;
+      const msgUrl = (acc, boot) => `${origin104}/?standalone=msg&account=${acc}&mailbox=INBOX&uid=${uid104}${boot === undefined ? '' : `&boot=${boot}`}`;
+      const openFromMain = async (url) => {
+        const [p] = await Promise.all([page.waitForEvent('popup'), page.evaluate((u) => void window.open(u, '_blank', 'width=900,height=700'), url)]);
+        await p.waitForLoadState('domcontentloaded').catch(() => {});
+        return p;
+      };
+      // メールの画面から開いた窓(本体の印が同じ・開いた画面とつながっている)は、ふつうにメールを表示する
+      const fresh = await openFromMain(msgUrl(acc104, bootNow));
+      await fresh.waitForSelector('#tab-content .mail-header h2', { timeout: 10000 }).catch(() => {});
+      const freshOk = (await fresh.$('#tab-content .mail-header h2')) && !(await fresh.$('#leftover-notice'));
+      assert(Boolean(bootNow) && freshOk, 'メールの画面から開いた別ウィンドウは、ふつうにメールを表示する');
+      await fresh.close();
+      // 前回の残りもの(本体の印が違い、開いた画面ともつながっていない = ブラウザが開き直した窓)は、自分で閉じる
+      for (const boot of ['oldboot', undefined]) {
+        // (開いた画面とのつながり(opener)を持たない窓 = ブラウザが前回の窓を開き直したときと同じ状態)
+        const [left] = await Promise.all([page.waitForEvent('popup'), page.evaluate((u) => void window.open(u, '_blank', 'noopener'), msgUrl(acc104, boot))]);
+        const closed = left.isClosed() ? Promise.resolve(true) : new Promise((r) => left.on('close', () => r(true)));
+        const didClose = await Promise.race([closed, new Promise((r) => setTimeout(() => r(false), 4000))]);
+        const notice = didClose ? false : await left.$('#leftover-notice').then(Boolean).catch(() => false);
+        const text = notice ? await left.textContent('#leftover-notice') : '';
+        assert(didClose || (notice && /前回開いたまま/.test(text) && !/アカウントが見つかりません/.test(text)),
+          `前回開いたままだった別ウィンドウ(${boot ? '前の本体の印' : '印なし = 以前の版で開いた窓'})は、自分で閉じる(閉じられなければわけを出す) (閉じた: ${didClose} / 案内: ${notice})`);
+        if (!didClose) await left.close().catch(() => {});
+      }
+      // 開いたあとで、アカウントやメールが無くなっていたとき: エラーではなく、わけと「閉じる」を出す
+      const gone = await openFromMain(msgUrl('00000000-0000-0000-0000-000000000000', bootNow));
+      await gone.waitForSelector('#leftover-notice', { timeout: 10000 }).catch(() => {});
+      const goneText = (await gone.$('#leftover-notice')) ? await gone.textContent('#leftover-notice') : '';
+      assert(/もう表示できません/.test(goneText) && /設定し直した/.test(goneText) && (await gone.$('#leftover-close')) && (await gone.$('#leftover-main')),
+        `表示できないメールの窓は、わけと「閉じる」「メールの画面を開く」を出す (${goneText.replace(/\s+/g, ' ').slice(0, 80)})`);
+      await gone.close().catch(() => {});
+    }
+
+    // ---- 105. 一覧の読み込みを待つあいだに選んだメールは、読み込みが終わっても選んだまま ----
+    console.log('== 105. 一覧の読み込みを待つあいだに選んだメールは、選んだまま ==');
+    {
+      await openAccount(page, 'テスト 太郎');
+      await page.waitForSelector('#list-items tr[data-uid]', { timeout: 10000 });
+      // 一覧の読み込みに時間がかかる状況を作る(読み込みの応答を 2 秒遅らせる)
+      await page.route('**/api/messages?*', async (route) => {
+        await new Promise((r) => setTimeout(r, 2000));
+        await route.continue();
+      });
+      const loading = page.evaluate(() => loadMessages());
+      await page.waitForTimeout(300);
+      await page.check('#mail-sel-all'); // 読み込みを待つあいだに「すべて選択」
+      const pickedBefore = await page.evaluate(() => state.selectedMsgs.size);
+      await loading;
+      await page.unroute('**/api/messages?*');
+      const after = await page.evaluate(() => ({ n: state.selectedMsgs.size, all: state.loadedMessages.length, bar: !document.querySelector('#mail-bulkbar').hidden, box: document.querySelector('#mail-sel-all').checked }));
+      assert(pickedBefore > 0 && after.n === after.all && after.n > 0 && after.bar && after.box,
+        `一覧の読み込みを待つあいだに選んだメールは、読み込みが終わっても選んだまま (${pickedBefore} → ${after.n}/${after.all} 件)`);
+      await page.click('#mail-bulk-clear');
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
