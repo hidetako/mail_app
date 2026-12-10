@@ -112,6 +112,11 @@ jobs:
           function Click-Icon { Start-Process (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList "`"$((Resolve-Path MailApp-App.vbs).Path)`"" -PassThru }
           function Close-Windows { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
           Close-Windows
+          # アプリとして入れた Chrome のショートカット探しは、本体が起動後に裏で済ませておく(押したときに探さない)
+          $pwaCache = Join-Path ([IO.Path]::GetTempPath()) 'mailapp-pwa-shortcut.json'
+          foreach ($i in 1..40) { if (Test-Path $pwaCache) { break }; Start-Sleep 1 }
+          if (-not (Test-Path $pwaCache)) { Write-Error 'ショートカット探しの控えが、本体の起動後に作られていません'; exit 1 }
+          Write-Host "ショートカット探しの控え: $(Get-Content $pwaCache -Raw)"
           # 窓を探す部品: 1 回目はコンパイルして残し、2 回目からは読み込むだけ(アイコンを押すたびのコンパイルをやめた)
           Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'mailapp-findwin-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
           $c1 = Measure-Command { $null = Count-Windows }

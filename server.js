@@ -6826,6 +6826,10 @@ server.listen(PORT, HOST, () => {
   }
 
 
+  // アプリとして入れた Chrome のショートカットを、裏で探して控えておく(アイコンを押したときに探して待たせないため)
+  setTimeout(() => require('./lib/open-browser').warmPwaCache(), 15 * 1000).unref();
+  setInterval(() => require('./lib/open-browser').warmPwaCache(), 12 * 60 * 60 * 1000).unref();
+
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {
     bootstrapSyncStamps();
