@@ -132,6 +132,12 @@ jobs:
             foreach ($i in 1..60) { Start-Sleep -Milliseconds 300; $n = Count-Windows; if ($n -ne '0' -and $n -ne 'null') { break } }
             $sec = ((Get-Date) - $t0).TotalSeconds
             Write-Host ("アイコンを押してから画面が出るまで({0} 回目): 約 {1:N1} 秒 (窓の数 {2})" -f $round, $sec, $n)
+            # 内訳: アプリがブラウザを起動するまで(このアプリの処理)と、そのあと窓が出るまで(ブラウザの起動)
+            $opened = @(Get-Content mailapp-window.log -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '\[icon ' -and $_ -match '開いた' }) | Select-Object -Last 1
+            if ($opened -match '^(\S+) ') {
+              $appSec = ([DateTimeOffset]::Parse($Matches[1]).UtcDateTime - $t0.ToUniversalTime()).TotalSeconds
+              Write-Host ("  内訳: このアプリがブラウザを起動するまで 約 {0:N1} 秒 / そのあと窓が出るまで 約 {1:N1} 秒" -f $appSec, ($sec - $appSec))
+            }
             if ($n -ne '1') { Get-Content mailapp-window.log -Tail 10 -ErrorAction SilentlyContinue; Write-Error "画面が出ませんでした: $n"; exit 1 }
             if (Test-Path mailapp-click.stamp) { Write-Error '画面を開き終えても「押した」控えが残っています'; exit 1 }
             if ($sec -gt 15) { Write-Error ("画面が出るまで時間がかかりすぎます: {0:N1} 秒" -f $sec); exit 1 }
