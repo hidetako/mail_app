@@ -7424,6 +7424,18 @@ async function imapCheck(fn) {
         const used3 = cmds103 - cmdsT;
         assert(s1.r.ok === true && used1 <= 7 && three.every((x) => x.r.ok === true) && used3 <= used1 + 1,
           `変更が無いときの同期は、同期データを 1 度だけ読む。同時に何度頼まれても 1 回分で済む (やり取り ${used1} 回・${s1.ms}ms / 同時 3 回で ${used3} 回)`);
+        // 「要返信」ビュー: 要返信のメールが 1 通も無いとき、2 回目からは最新 200 件の印を 1 通ずつ見に行かない
+        await quiet103();
+        const cmdsN1 = cmds103;
+        const nr1 = await timed('/api/smart/needsReply');
+        await quiet103();
+        const used1n = cmds103 - cmdsN1;
+        const cmdsN2 = cmds103;
+        const nr2 = await timed('/api/smart/needsReply');
+        await quiet103();
+        const used2n = cmds103 - cmdsN2;
+        assert(Array.isArray(nr1.r.messages) && Array.isArray(nr2.r.messages) && nr2.r.messages.length === nr1.r.messages.length && nr2.ms < nr1.ms - 300,
+          `「要返信」が 0 件のとき、2 回目からは最新 200 件を見に行かない (やり取り ${used1n}→${used2n} 回 / ${nr1.ms}→${nr2.ms}ms)`);
         // 時間のかかった同期は、内訳(読み込み・反映・送信)が「同期の状況」に残る
         await page.waitForTimeout(600);
         const st103 = await httpJson(3958, '/api/sync/status');
