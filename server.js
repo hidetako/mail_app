@@ -5408,6 +5408,8 @@ function scheduleBodyPrefetch(account, mailbox, uids) {
     for (const uid of todo) {
       if (imapOpenWaiting.get(account.id) > 0) break;
       if (!need(uid)) continue;
+      // (先読みは裏の用事用の接続(同期と同じ)で行う。一覧・フォルダ・本文を出す接続を、大きな本文の
+      //  取り込みで塞がないように。以前は同じ接続で行い、先読みのあいだ次の一覧やフォルダの表示が待たされていた)
       await withImapAccount(account, async (client) => {
         const lock = await client.getMailboxLockQuick(mailbox);
         try {
@@ -5419,7 +5421,7 @@ function scheduleBodyPrefetch(account, mailbox, uids) {
         } finally {
           lock.release();
         }
-      }).catch(() => {});
+      }, 'sync').catch(() => {});
       await new Promise((r) => setTimeout(r, 150));
     }
   })()
@@ -6487,6 +6489,7 @@ app.post('/api/outbox/:id/send-now', async (req, res, next) => {
 
 const SMART_KINDS = ['needsReply', 'flagged', 'unread', 'sent'];
 
+const keywordSearchState = new Map(); // accountId → 'ok'(印の検索が正しく働く) | 'broken'(当てにならない)
 async function smartMessagesFor(account, kind) {
   if (isPop3(account)) {
     const index = loadPop3Index(account.id);
@@ -6533,18 +6536,30 @@ async function smartMessagesFor(account, kind) {
       }
       let uids = [];
       if (kind === 'needsReply') {
+        // 印(NeedsReply)の検索に対応していないサーバーでは、最新 200 件の印を 1 通ずつ見る(重い)。
+        // 以前は「要返信のメールが 1 通も無い」ときも対応していないと見なして毎回これを行い、
+        // 「要返信」を開くたびに十数秒かかっていた。検索が正しく働くかは、最初の 1 回だけ両方の結果を見比べて覚える
+        let searched = null;
         try {
-          uids = await client.search({ keyword: 'NeedsReply' }, { uid: true });
-        } catch {}
-        if (!uids.length) {
-          // KEYWORD検索非対応サーバー向けフォールバック: 最新200件のフラグを見る
+          searched = (await client.search({ keyword: 'NeedsReply' }, { uid: true })) || [];
+        } catch {
+          searched = null; // 検索そのものに対応していない
+        }
+        const st = keywordSearchState.get(account.id);
+        if (searched && st !== 'broken' && (searched.length || st === 'ok')) {
+          uids = searched;
+        } else {
+          const scanned = [];
           const total = client.mailbox.exists;
           if (total) {
             const start = Math.max(1, total - 200 + 1);
             for await (const m of client.fetch(`${start}:${total}`, { uid: true, flags: true })) {
-              if (m.flags.has('NeedsReply') || m.flags.has('$NeedsReply')) uids.push(m.uid);
+              if (m.flags.has('NeedsReply') || m.flags.has('$NeedsReply')) scanned.push(m.uid);
             }
           }
+          // (検索で 0 件・見ても 0 件なら、検索は正しく働いている。見て初めて見つかったなら、検索は当てにならない)
+          if (searched && !st) keywordSearchState.set(account.id, scanned.length ? 'broken' : 'ok');
+          uids = scanned;
         }
       } else if (kind === 'flagged') {
         uids = (await client.search({ flagged: true }, { uid: true })) || [];
