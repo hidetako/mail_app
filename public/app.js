@@ -2760,10 +2760,16 @@ async function refreshBadges() {
     })
     .catch(() => {});
   try {
-    const counts = await api('/api/unread-counts');
+    const { counts, pending } = await api('/api/unread-counts?detail=1');
+    // (数え終わっていないアカウントは、前に数えた数のまま。少ししてから聞き直す)
+    for (const id of pending || []) if (counts[id] == null && state.unreadCounts[id] != null) counts[id] = state.unreadCounts[id];
     notifyNewMail(state.unreadCounts, counts);
     state.unreadCounts = counts;
     renderFolderPane();
+    clearTimeout(refreshBadges._retry);
+    if ((pending || []).length && (refreshBadges._retries = (refreshBadges._retries || 0) + 1) <= 6) {
+      refreshBadges._retry = setTimeout(() => refreshBadges(), 4000);
+    } else refreshBadges._retries = 0;
   } catch {}
   await local;
   refreshHealth().catch(() => {});

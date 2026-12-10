@@ -13,8 +13,7 @@ const net = require('net');
 const path = require('path');
 const readline = require('readline');
 const { execFileSync, spawnSync } = require('child_process');
-const { openBrowser } = require('../lib/open-browser');
-const { updateRunningApp, windowAlreadyOpen, hasOpenWindow } = require('../lib/request-update');
+const { hasOpenWindow, openOrFocusWindow } = require('../lib/request-update');
 const inst = require('../lib/installer-update');
 
 const root = path.join(__dirname, '..');
@@ -361,24 +360,11 @@ async function waitForOtherLauncher() {
   // 控えを取れなかった = ほぼ同時にもう一つの起動口が起動を始めた。そちらに任せて待つ
   if (!running && !claimStarting()) running = await waitForOtherLauncher();
   if (running) {
-    // 裏で動いている監視役に「いま更新して」と頼み、新しい版で立ち上がってから画面を開く
-    // (そうしないと「立ち上げ直したのに版が変わらない」ように見える)
-    // 画面が開いているかは、更新を頼む前に確かめる(更新で本体が立ち上げ直されると、しばらく分からなくなる)
-    const hadWindow = await hasOpenWindow(port);
-    const r = await updateRunningApp({ port, log: console.log });
-    if (r === 'updated') console.log('新しい版に更新しました。');
-    else if (r === 'failed') console.log('更新できませんでした(理由は設定画面の「同期の状況」に出ます)。');
-    else if (r === 'unsupported') console.log('監視役が古いため更新できません。MailApp-Stop.bat で止めてから起動し直してください。');
-    if (hadWindow) {
-      await windowAlreadyOpen(port); // 開いている画面に、前面へ出るよう頼む
-      console.log('すでに画面が開いています(その画面を使ってください。新しい窓は開きません)');
-      setTimeout(() => process.exit(0), 200);
-      return;
-    }
-    console.log(`すでに起動しています → ${url} を開きます`);
-    // (更新を待っているあいだに窓が開いたかもしれないので、開く側でもう一度確かめる)
-    openBrowser(url, { who: 'second-launch' });
-    setTimeout(() => process.exit(0), 500); // ブラウザの起動を投げ切ってから終了
+    // すでに動いている: 先に画面を開く(開いていれば前面に出す)。更新は裏で頼むだけで待たない
+    // (新しい版が入れば本体が立ち上げ直され、開いた画面は自分で読み込み直す)
+    const how = await openOrFocusWindow({ port, url, who: 'second-launch', log: console.log });
+    if (how !== 'focused') console.log(`すでに起動しています → ${url} を開きます`);
+    setTimeout(() => process.exit(0), how === 'focused' ? 200 : 500); // ブラウザの起動を投げ切ってから終了
     return;
   }
   update();

@@ -153,15 +153,24 @@ async function version() {
     await sleep(3000);
     assert((await version()) === v0, '使っている最中(深夜以外)は勝手に取り込まない');
 
-    // アイコンの押し直し: open-window.js が監視役に更新を頼み、新しい版で立ち上がってから画面を開く
+    // アイコンの押し直し: open-window.js は先に画面を開き、更新は裏で監視役に頼むだけ(待たない)。
+    // 新しい版が入れば本体が立ち上げ直される(開いた画面は自分で読み込み直す)
+    fs.writeFileSync(path.join(app, 'mailapp-click.stamp'), 'x'); // MailApp-App.vbs が作る「押した」控え
+    const tOw = Date.now();
+    // (Windows と同じく、窓の有無は窓の一覧で確かめる想定。ここでは「窓は無い」と答えを与える。
+    //  Windows 以外では、立ち上げ直した直後は開いている画面の合図がそろうまで待つため、時間を測れない)
     const ow = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], {
       cwd: app,
-      env: baseEnv,
+      env: { ...baseEnv, MAILAPP_FAKE_OS_WINDOWS: '0' },
       encoding: 'utf8',
       timeout: 120 * 1000,
     });
-    assert(ow.includes('新しい版に更新しました') && ow.includes('すでに起動しています'), `open-window が更新してから画面を開く (出力: ${ow.trim().split('\n').join(' / ')})`);
-    assert((await version()) === newVersion, `open-window の後は新しい版で動いている (v${v0} → v${newVersion})`);
+    const owMs = Date.now() - tOw;
+    assert(owMs < 4000 && ow.includes('すでに起動しています') && ow.includes('更新の確認を裏で頼みました') && (await version()) === v0,
+      `open-window は更新を待たずにすぐ画面を開き、更新は裏で頼む (${owMs}ms / 出力: ${ow.trim().split('\n').join(' / ')})`);
+    assert(!fs.existsSync(path.join(app, 'mailapp-click.stamp')), '画面を開き終えたら「押した」控えを消す(次に押されたときは待たせない)');
+    const vAfterOw = await waitVersion(newVersion, 60);
+    assert(vAfterOw === newVersion, `裏で頼んだ更新で、少しして新しい版で動く (v${v0} → v${vAfterOw})`);
     st = readStatus();
     assert(st?.startup?.result === 'updated' && st.startup.manual === true && st.available === false && !st.availableVersion, `手動更新の結果が記録され「新しい版あり」が消える (実際: ${JSON.stringify(st?.startup)})`);
 
@@ -172,7 +181,7 @@ async function version() {
       encoding: 'utf8',
       timeout: 60 * 1000,
     });
-    assert(!ow2.includes('更新しました') && ow2.includes('すでに起動しています'), '最新版なら open-window は画面を開くだけ');
+    assert(!ow2.includes('裏で頼みました') && ow2.includes('すでに起動しています'), '最新版と分かっていれば、更新は頼まずに画面を開くだけ');
 
     // 画面を閉じて放置(テストでは20秒操作なし)すれば、深夜を待たずに取り込む
     const idleVersion = pushBump();
@@ -190,17 +199,23 @@ async function version() {
     // (立ち上げ直しの直後は「開いている画面」の記録が空になる。以前はそこで窓が無いと判断して二重に開いていた)
     await uiRequest(); // 使っている最中(放置による自動更新はまだ走らない)
     const dupVersion = pushBump();
+    for (let i = 0; i < 20 && readStatus()?.available !== true; i++) await sleep(500); // (1 時間ごとの確認に相当: 新しい版があると記録される)
     const owDup = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 120 * 1000 });
-    // (立ち上げ直しの直後は、前の本体とのつなぎっぱなしの接続が切れていることがあるので、つなぎ直して聞く)
-    let pingDup = {};
-    for (let i = 0; i < 10 && !pingDup.ok; i++) {
-      pingDup = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-test', since: 0 }) })
-        .then((r) => r.json())
+    // 前面に出すよう頼まれたことは、立ち上げ直しの前の本体が受け取っている
+    const pingDup = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-test', since: 0 }) })
+      .then((r) => r.json())
+      .catch(() => ({}));
+    const vDup = await waitVersion(dupVersion, 60);
+    assert(vDup === dupVersion && /すでに画面が開いています/.test(owDup) && /裏で頼みました/.test(owDup) && !/すでに起動しています/.test(owDup) && pingDup.focus > 0,
+      `画面が開いたまま新しい版が出ても、新しい窓は開かず前面に出すだけ。更新は裏で入る (v${vDup} / 出力: ${owDup.trim().split('\n').join(' / ')})`);
+    // 立ち上げ直したあとも、開いていた画面はそのまま(合図を送り直せば数えられる)
+    for (let i = 0; i < 10; i++) {
+      const r = await fetch(`http://127.0.0.1:${PORT}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-test', since: 0 }) })
+        .then((x) => x.json())
         .catch(() => ({}));
-      if (!pingDup.ok) await sleep(500);
+      if (r.ok) break;
+      await sleep(500);
     }
-    assert((await version()) === dupVersion && /新しい版に更新しました/.test(owDup) && /すでに画面が開いています/.test(owDup) && !/すでに起動しています/.test(owDup) && pingDup.focus > 0,
-      `画面が開いたまま更新が入っても、新しい窓は開かない(開いている画面に前面へ出るよう頼む) (出力: ${owDup.trim().split('\n').join(' / ')})`);
     await fetch(`http://127.0.0.1:${PORT}/api/presence/win-test/close`, { method: 'POST' });
     const owClosed = execFileSync(process.execPath, [path.join(app, 'scripts', 'open-window.js')], { cwd: app, env: baseEnv, encoding: 'utf8', timeout: 60 * 1000 });
     assert(/すでに起動しています/.test(owClosed) && !/すでに画面が開いています/.test(owClosed), '画面を閉じた後は従来どおり画面を開く');
@@ -376,6 +391,21 @@ async function version() {
     const results = await Promise.all(racers);
     assert(opens2() === 1 && results.filter((x) => x === 'logged').length === 1 && results.filter((x) => x === 'opening').length === 2,
       `開く処理が同時に三つ走っても、開くのは一つだけ (結果: ${results.join(', ')})`);
+    // 開いた画面が読み込まれて合図を送ってきたら、「開いている最中」の控えは外れる
+    // (外れないと、窓を閉じてすぐアイコンを押したとき、控えの期限が切れるまで 15 秒待たされる)
+    const stampFile = path.join(os.tmpdir(), `mailapp-window-opening-${P2}.json`);
+    execFileSync(process.execPath, ['-e', "require('./lib/find-window').markWindowOpening()"], { cwd: app, env: env2 });
+    const second2 = await (async () => {
+      const p = spawn(process.execPath, [path.join(app, 'server.js')], { cwd: app, env: { ...env2, MAILAPP_OPEN_LOG: path.join(tmp, 'open-ping.log'), MAILAPP_FAKE_OS_WINDOWS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      p.stdout.on('data', (x) => (out += x));
+      await new Promise((r) => p.on('exit', r));
+      return out;
+    })();
+    const stampBefore = fs.existsSync(stampFile);
+    await fetch(`http://127.0.0.1:${P2}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-new', since: 0 }) });
+    assert(/すでに起動しています/.test(second2) && stampBefore && !fs.existsSync(stampFile),
+      '開いた画面が読み込まれて合図を送ってきたら、「開いている最中」の控えが外れる(窓を閉じてすぐ押しても待たされない)');
     const wlog = fs.existsSync(path.join(app, 'mailapp-window.log')) ? fs.readFileSync(path.join(app, 'mailapp-window.log'), 'utf8') : '';
     assert(/server-start[^\n]*開いた/.test(wlog) && /port-in-use[^\n]*開かない/.test(wlog), '窓を開いた・開かなかった判断が記録に残る(mailapp-window.log)');
     logs.push(a.log, b.log);

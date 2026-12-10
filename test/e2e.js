@@ -443,7 +443,7 @@ function startApp(env) {
   const proc = spawn('node', [path.join(ROOT, 'server.js')], {
     // (本文の先読みと未読の数の覚えは、既定では切っておく。開いた直後に既読の印や数を確かめる場面が多く、
     //  裏の処理と競り合うと結果が揺れるため。これらの動きは専用の場面で、有効にして確かめる)
-    env: { ...process.env, IMAP_PREFETCH: '0', UNREAD_TTL_MS: '0', ...env },
+    env: { ...process.env, IMAP_PREFETCH: '0', UNREAD_TTL_MS: '0', UNREAD_WAIT_MS: '60000', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', (d) => process.stderr.write(`[app] ${d}`));
@@ -7356,11 +7356,26 @@ async function imapCheck(fn) {
         await page.waitForTimeout(600);
         // 未読の数: 数えたばかりなら、もう一度メールサーバーへ数えに行かない
         const n1 = await timed('/api/unread-counts');
+        await page.waitForTimeout(800); // (数え終えた接続が待ち受け(IDLE)に入る合図を、数に入れない)
         const cmdsA = cmds103;
         const n2 = await timed('/api/unread-counts');
         assert(n1.r[id103] >= 2 && n2.r[id103] === n1.r[id103] && n2.ms < 150 && cmds103 === cmdsA,
           `未読の数は、数えたばかりならメールサーバーへ数えに行かない (${n1.ms}ms → ${n2.ms}ms / やり取り ${cmds103 - cmdsA} 回)`);
+        // 未読の数を数えているあいだも、メールを開く処理は待たされない(数えるのは同期用の接続で行う)。
+        // 数えるのに時間がかかるときは、前に数えた数を返して切り上げる(画面は少しして聞き直す)
+        await page.waitForTimeout(800);
+        await httpJson(3958, '/api/sync/now', { method: 'POST' }); // (未読の数の覚えを捨てる操作の代わり)
+        // (先読みしていないメールを開く。同じ接続で数えていれば、数え終わるまで開く処理が待たされる)
+        const uMid = uids[2];
+        const slowCount = timed('/api/unread-counts?detail=1');
+        await page.waitForTimeout(50);
+        const openWhileCounting = await timed(`/api/messages/${uMid}?account=${id103}&mailbox=INBOX`);
+        const sc = await slowCount;
+        assert(sc.ms > 600 && openWhileCounting.ms < 1600 && sc.r.counts && sc.r.counts[id103] >= 1 && Array.isArray(sc.r.pending),
+          `未読の数を数えているあいだも、メールを開く処理は待たされない (開く ${openWhileCounting.ms}ms / 数える ${sc.ms}ms)`);
         // 先読み済みのメールは、メールサーバーを待たずに開ける
+        const nBefore = (await httpJson(3958, '/api/unread-counts'))[id103]; // (いまの未読の数)
+        await page.waitForTimeout(800); // (数え終えた接続が待ち受け(IDLE)に入る合図を、数に入れない)
         const cmdsB = cmds103;
         const o0 = await timed(`/api/messages/${u0}?account=${id103}&mailbox=INBOX`);
         assert(o0.ms < 200 && o0.r.uid === u0 && Boolean(o0.r.subject) && (o0.r.text || o0.r.html) !== undefined && cmds103 === cmdsB,
@@ -7368,7 +7383,7 @@ async function imapCheck(fn) {
         // 開いたメールは裏で既読になり(他の PC にも反映)、未読の数も 1 つ減る
         const n3 = await httpJson(3958, '/api/unread-counts');
         const seen0 = await flagOf(u0);
-        assert(seen0 === true && n3[id103] === n1.r[id103] - 1, `控えから開いたメールも既読になり、未読の数が 1 つ減る (既読: ${seen0} / 未読 ${n1.r[id103]}→${n3[id103]})`);
+        assert(seen0 === true && n3[id103] === nBefore - 1, `控えから開いたメールも既読になり、未読の数が 1 つ減る (既読: ${seen0} / 未読 ${nBefore}→${n3[id103]})`);
         // 先読みしていないメールは、従来どおりメールサーバーから取る(今回の版でやり取りは減らしている)。2 回目からはすぐ開く
         const o1 = await timed(`/api/messages/${uOld}?account=${id103}&mailbox=INBOX`);
         const o2 = await timed(`/api/messages/${uOld}?account=${id103}&mailbox=INBOX`);
