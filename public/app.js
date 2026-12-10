@@ -4549,7 +4549,9 @@ function renderSyncStatus(st) {
       lines.push(
         x.kind === 'stall'
           ? `　${fmtSyncTime(x.at)} アプリが ${(x.ms / 1000).toFixed(1)} 秒応答できませんでした${x.what ? `: ${x.what}` : ''}`
-          : `　${fmtSyncTime(x.at)} ${(x.ms / 1000).toFixed(1)} 秒: ${x.what}`
+          : x.kind === 'sync'
+            ? `　${fmtSyncTime(x.at)} 　↳ 同期の内訳: ${x.what}`
+            : `　${fmtSyncTime(x.at)} ${(x.ms / 1000).toFixed(1)} 秒: ${x.what}`
       );
     }
   }
@@ -6192,7 +6194,9 @@ async function presencePing(reopen = false) {
     }
   } catch {}
 }
-presencePing();
+// (最初の合図は少し待ってから送る。二重に開いた窓なら、そのあいだに先の窓から返事が来て自分で閉じるので、
+//  開いている画面として数えられずに済む)
+setTimeout(presencePing, 600);
 setInterval(presencePing, 20 * 1000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) presencePing();
