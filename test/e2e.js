@@ -4360,6 +4360,13 @@ async function imapCheck(fn) {
       return btn ? btn.textContent : '';
     });
     assert(undoVisible.includes('元に戻す'), `「元に戻す」ボタンが出る (実際: ${undoVisible})`);
+    // 「元に戻す」が出ているあいだに別の知らせが来ても、ボタンは消えない(消えると取り消せなくなる)
+    const kept56 = await page.evaluate(() => {
+      toast('別の知らせ');
+      const el = document.querySelector('#toast');
+      return Boolean(el.querySelector('.toast-action')) && !/別の知らせ/.test(el.textContent);
+    });
+    assert(kept56, '「元に戻す」が出ているあいだは、ほかの知らせで上書きされない');
     const onServerDuringUndo = await imapCheck(async (client) => {
       const lock = await client.getMailboxLock('INBOX');
       try {
@@ -7367,9 +7374,34 @@ async function imapCheck(fn) {
         const o2 = await timed(`/api/messages/${uOld}?account=${id103}&mailbox=INBOX`);
         assert(o1.ms >= 450 && o2.ms < 200 && o2.r.subject === o1.r.subject && o2.r.text === o1.r.text && o2.r.html === o1.r.html,
           `初めて開くメールはメールサーバーから取り、2 回目からはすぐ開く(中身は同じ) (${o1.ms}ms → ${o2.ms}ms)`);
-        // アカウントを消すと、本文の控えも消える
-        await httpJson(3958, `/api/accounts/${id103}`, { method: 'DELETE' });
-        assert(cachedFiles().length === 0, 'アカウントを消すと、本文の控えも消える');
+        // 同期(「受信」や画面に戻ったときに動く): 同じ同期データを、取り込みと送信で 2 度読みに行かない
+        await httpJson(3958, '/api/sync/now', { method: 'POST' }); // 1 回目(同期データを作る)
+        await httpJson(3958, '/api/sync/now', { method: 'POST' }); // 2 回目(この PC の登録などが落ち着く)
+        await page.waitForTimeout(9000); // 読んだばかりの写しの期限が切れるのを待つ
+        const cmdsS = cmds103;
+        const s1 = await timed('/api/sync/now', { method: 'POST' });
+        const used1 = cmds103 - cmdsS;
+        // 同時に 3 回頼まれても、同期は 1 回だけ動かして結果を分け合う
+        await page.waitForTimeout(9000);
+        const cmdsT = cmds103;
+        const three = await Promise.all([1, 2, 3].map(() => timed('/api/sync/now', { method: 'POST' })));
+        const used3 = cmds103 - cmdsT;
+        assert(s1.r.ok === true && used1 <= 7 && three.every((x) => x.r.ok === true) && used3 <= used1 + 1,
+          `変更が無いときの同期は、同期データを 1 度だけ読む。同時に何度頼まれても 1 回分で済む (やり取り ${used1} 回・${s1.ms}ms / 同時 3 回で ${used3} 回)`);
+        // PC を起動した直後(まだメールサーバーにつながっていないうち)でも、控えのあるメールはすぐ開ける
+        app103.kill();
+        await page.waitForTimeout(500);
+        const app103b = await startApp({ PORT: '3958', DATA_DIR: dir103, HOME: dir103, NO_BROWSER: '1', SYNC_DISABLED: '1', IMAP_PREFETCH: '2', UNREAD_TTL_MS: '20000' });
+        try {
+          const cold = await timed(`/api/messages/${u0}?account=${id103}&mailbox=INBOX`);
+          assert(cold.ms < 200 && cold.r.subject === o0.r.subject && cold.r.text === o0.r.text,
+            `PC を起動した直後でも、控えのあるメールはメールサーバーを待たずに開ける (${cold.ms}ms)`);
+          // アカウントを消すと、本文の控えも消える
+          await httpJson(3958, `/api/accounts/${id103}`, { method: 'DELETE' });
+          assert(cachedFiles().length === 0, 'アカウントを消すと、本文の控えも消える');
+        } finally {
+          app103b.kill();
+        }
       } finally {
         app103.kill();
         slowProxy.close();

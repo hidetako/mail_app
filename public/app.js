@@ -261,7 +261,16 @@ function toast(message, opts = {}) {
     el.id = 'toast';
     document.body.appendChild(el);
   }
+  // 「元に戻す」などのボタンが付いた知らせが出ているあいだは、ほかの知らせで上書きしない
+  // (上書きするとボタンが消えて、取り消せなくなる)。ボタンの期限が過ぎてから出す
+  if (!opts.actionLabel && toast._actionUntil && Date.now() < toast._actionUntil && el.classList.contains('show')) {
+    clearTimeout(toast._deferred);
+    toast._deferred = setTimeout(() => toast(message, opts), toast._actionUntil - Date.now() + 150);
+    return;
+  }
+  clearTimeout(toast._deferred);
   el.textContent = message;
+  toast._actionUntil = 0;
   if (opts.actionLabel) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -269,9 +278,11 @@ function toast(message, opts = {}) {
     btn.textContent = opts.actionLabel;
     btn.onclick = () => {
       el.classList.remove('show');
+      toast._actionUntil = 0;
       if (opts.onAction) opts.onAction();
     };
     el.appendChild(btn);
+    toast._actionUntil = Date.now() + (opts.ms || 2500);
   }
   el.classList.add('show');
   clearTimeout(toast._timer);
@@ -6107,11 +6118,11 @@ init();
 const windowId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
 let closingAsDuplicate = false; // 二重に開いたメインの窓として、自分を閉じる途中(下の「二重に開いたメインの窓を片付ける」)
 let presenceSince = 0;
-async function presencePing() {
+async function presencePing(reopen = false) {
   if (state.standalone) return; // 別ウィンドウ(作成・メッセージ)は数えない
   if (closingAsDuplicate) return; // 二重に開いたので閉じる途中の窓は数えない
   try {
-    const r = await api('/api/presence', { method: 'POST', body: JSON.stringify({ id: windowId, since: presenceSince }) });
+    const r = await api('/api/presence', { method: 'POST', body: JSON.stringify({ id: windowId, since: presenceSince, ...(reopen === true ? { reopen: true } : {}) }) });
     if (r.focus) {
       presenceSince = r.focus;
       try {
@@ -6171,7 +6182,7 @@ function showDuplicateNotice() {
     box.close();
     box.remove();
     closingAsDuplicate = false;
-    presencePing();
+    presencePing(true); // (いったん「閉じる」と知らせてあるので、使い続けることを知らせ直す)
   });
   try {
     box.showModal();
