@@ -116,6 +116,8 @@ setInterval(() => {
 const UNREAD_TTL_MS = process.env.UNREAD_TTL_MS !== undefined ? Number(process.env.UNREAD_TTL_MS) : 20 * 1000;
 const unreadCache = new Map(); // accountId → { at, value }
 const unreadInflight = new Map(); // accountId → 数えている最中の処理
+const unreadLast = new Map(); // accountId → 最後に数え終えた数(数えるのに時間がかかるとき、代わりに返す)
+const UNREAD_WAIT_MS = Number(process.env.UNREAD_WAIT_MS) || 2500;
 const unreadDirtyAt = new Map(); // accountId → この PC の操作で数が変わった時刻
 let unreadDirtyAll = 0;
 function unreadChanged(accountId) {
@@ -161,6 +163,8 @@ app.post('/api/presence', (req, res) => {
   // 閉じたと知らせてきた窓の、遅れて届いた合図は数えない(reopen: その窓を使い続けることにした)
   if (presenceClosed.has(id) && !req.body?.reopen) return res.json({ ok: true, windows: presence.size, focus: 0, closed: true });
   presenceClosed.delete(id);
+  // 新しい画面が開いた(初めての合図): 「窓を開いている最中」の控えを外す(次にアイコンが押されたとき待たせない)
+  if (!presence.has(id)) require('./lib/find-window').clearWindowOpening();
   presence.set(id, Date.now());
   presencePurge();
   const since = Number(req.body?.since) || 0;
@@ -6647,6 +6651,7 @@ app.get('/api/search-all', async (req, res, next) => {
 app.get('/api/unread-counts', async (req, res) => {
   const config = loadConfig();
   const out = {};
+  const pending = [];
   await Promise.all(
     config.accounts
       .filter((a) => a.pass)
@@ -6663,10 +6668,26 @@ app.get('/api/unread-counts', async (req, res) => {
               out[a.id] = hit.value;
               return;
             }
+            // 数えるのに時間がかかる(メールサーバーの応答が遅い・スリープ明けで接続を張り直している)ときは、
+            // UNREAD_WAIT_MS で切り上げて、前に数えた数(無ければ「不明」)を返す。数え終えたら覚えておき、
+            // 画面は少しして聞き直す(pending)。以前は数え終わるまで 16〜23 秒待たせていた
+            const settle = (counting) =>
+              Promise.race([
+                counting.then((n) => ({ n })),
+                new Promise((resolve) => setTimeout(() => resolve(null), UNREAD_WAIT_MS)),
+              ]).then((r) => {
+                if (r) out[a.id] = r.n;
+                else {
+                  out[a.id] = unreadLast.has(a.id) ? unreadLast.get(a.id) : null;
+                  pending.push(a.id);
+                }
+              });
             if (unreadInflight.has(a.id)) {
-              out[a.id] = await unreadInflight.get(a.id);
+              await settle(unreadInflight.get(a.id));
               return;
             }
+            // (数えるのは同期用の接続で行う。メールを開く・一覧を出す接続を、数えているあいだ塞がないように。
+            //  同期用の接続は 1 分ごとの同期で少し使うだけなので、ほとんど空いている)
             const counting = withImapAccount(a, async (client) => {
               // 選択中のメールボックスへの STATUS は古い未読数が返ることがある
               // (使い回し接続+Gmail で顕著)。一覧の「未読のみ」と同じ SEARCH で
@@ -6690,22 +6711,28 @@ app.get('/api/unread-counts', async (req, res) => {
               } finally {
                 lock.release();
               }
-            });
+            }, 'sync');
             unreadInflight.set(a.id, counting);
             const startedAt = Date.now();
-            try {
-              out[a.id] = await counting;
-              // (数えているあいだにこの PC で操作があれば、その数は覚えない)
-              if (unreadDirtySince(a.id) < startedAt) unreadCache.set(a.id, { at: Date.now(), value: out[a.id] });
-            } finally {
-              if (unreadInflight.get(a.id) === counting) unreadInflight.delete(a.id);
-            }
+            counting
+              .then((n) => {
+                unreadLast.set(a.id, n);
+                // (数えているあいだにこの PC で操作があれば、その数は覚えない)
+                if (unreadDirtySince(a.id) < startedAt) unreadCache.set(a.id, { at: Date.now(), value: n });
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (unreadInflight.get(a.id) === counting) unreadInflight.delete(a.id);
+              });
+            await settle(counting);
           }
         } catch {
           out[a.id] = null;
         }
       })
   );
+  // detail=1: 数え終わっていないアカウント(pending)も返す。画面は少しして聞き直す
+  if (req.query.detail === '1') return res.json({ counts: out, pending });
   res.json(out);
 });
 
@@ -6793,10 +6820,15 @@ server.listen(PORT, HOST, () => {
     }
     // (窓の数を数えた直後なので、開く側ではもう一度数えない。ほかの起動口が開いている最中かどうかは開く側で見る)
     if (openAtStart) openBrowser(url, { checked: windows === 0, who: 'server-start' });
+    require('./lib/request-update').clearClickStamp(); // アイコンを押した控えを消す(次に押されたときは待たせない)
   } else if (process.env.MAILAPP_SUPERVISOR) {
     require('./lib/find-window').windowLog('server-start', '開かない: 立ち上げ直し、または画面を開かない起動(NO_BROWSER)');
   }
 
+
+  // アプリとして入れた Chrome のショートカットを、裏で探して控えておく(アイコンを押したときに探して待たせないため)
+  setTimeout(() => require('./lib/open-browser').warmPwaCache(), 15 * 1000).unref();
+  setInterval(() => require('./lib/open-browser').warmPwaCache(), 12 * 60 * 60 * 1000).unref();
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {

@@ -101,6 +101,62 @@ jobs:
           if ($n4 -ne '1') { Write-Error "二重に開いた窓が片付きません: $n4"; exit 1 }
           if (-not ($wl | Where-Object { $_ -match '二重に開いた窓が自分で閉じた' })) { Write-Error '二重に開いた窓を閉じた記録がありません'; exit 1 }
           exit 0
+      - name: アイコンを押してから画面が出るまでの時間 / 画面が出る前に続けて押しても処理を重ねない
+        shell: pwsh
+        run: |
+          $env:NO_UPDATE = '1'; $env:NO_BROWSER = $null; $env:SYNC_DISABLED = '1'
+          function Count-Windows {
+            $n = node -e "const n = require('./lib/find-window').findAppWindows({ focus: false }); console.log(n === null ? 'null' : n)"
+            return "$n".Trim()
+          }
+          function Click-Icon { Start-Process (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList "`"$((Resolve-Path MailApp-App.vbs).Path)`"" -PassThru }
+          function Close-Windows { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
+          Close-Windows
+          # アプリとして入れた Chrome のショートカット探しは、本体が起動後に裏で済ませておく(押したときに探さない)
+          $pwaCache = Join-Path ([IO.Path]::GetTempPath()) 'mailapp-pwa-shortcut.json'
+          foreach ($i in 1..40) { if (Test-Path $pwaCache) { break }; Start-Sleep 1 }
+          if (-not (Test-Path $pwaCache)) { Write-Error 'ショートカット探しの控えが、本体の起動後に作られていません'; exit 1 }
+          Write-Host "ショートカット探しの控え: $(Get-Content $pwaCache -Raw)"
+          # 窓を探す部品: 1 回目はコンパイルして残し、2 回目からは読み込むだけ(アイコンを押すたびのコンパイルをやめた)
+          Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'mailapp-findwin-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          $c1 = Measure-Command { $null = Count-Windows }
+          $c2 = Measure-Command { $null = Count-Windows }
+          Write-Host ("窓を探す時間: 1 回目 {0:N1} 秒 / 2 回目 {1:N1} 秒" -f $c1.TotalSeconds, $c2.TotalSeconds)
+          if (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'mailapp-findwin-*.dll')) { Write-Error 'コンパイルした部品が残っていません'; exit 1 }
+          # アイコンを押してから画面が出るまで(本体は動いている = 窓を閉じてまた開く、いちばん多い使い方)
+          foreach ($round in 1..2) {
+            Remove-Item mailapp-click.stamp -ErrorAction SilentlyContinue
+            $t0 = Get-Date
+            $null = Click-Icon
+            $n = '0'
+            foreach ($i in 1..60) { Start-Sleep -Milliseconds 300; $n = Count-Windows; if ($n -ne '0' -and $n -ne 'null') { break } }
+            $sec = ((Get-Date) - $t0).TotalSeconds
+            Write-Host ("アイコンを押してから画面が出るまで({0} 回目): 約 {1:N1} 秒 (窓の数 {2})" -f $round, $sec, $n)
+            # 内訳: アプリがブラウザを起動するまで(このアプリの処理)と、そのあと窓が出るまで(ブラウザの起動)
+            $opened = @(Get-Content mailapp-window.log -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '\[icon ' -and $_ -match '開いた' }) | Select-Object -Last 1
+            if ($opened -match '^(\S+) ') {
+              $appSec = ([DateTimeOffset]::Parse($Matches[1]).UtcDateTime - $t0.ToUniversalTime()).TotalSeconds
+              Write-Host ("  内訳: このアプリがブラウザを起動するまで 約 {0:N1} 秒 / そのあと窓が出るまで 約 {1:N1} 秒" -f $appSec, ($sec - $appSec))
+            }
+            if ($n -ne '1') { Get-Content mailapp-window.log -Tail 10 -ErrorAction SilentlyContinue; Write-Error "画面が出ませんでした: $n"; exit 1 }
+            if (Test-Path mailapp-click.stamp) { Write-Error '画面を開き終えても「押した」控えが残っています'; exit 1 }
+            if ($sec -gt 15) { Write-Error ("画面が出るまで時間がかかりすぎます: {0:N1} 秒" -f $sec); exit 1 }
+            Close-Windows
+          }
+          # 画面が出る前に続けて押された(控えが新しい)ときは、処理を重ねずに「お待ちください」とだけ出して終わる
+          $logBefore = @(Get-Content mailapp-window.log -ErrorAction SilentlyContinue).Count
+          Set-Content mailapp-click.stamp 'x'
+          $p = Click-Icon
+          $exited = $p.WaitForExit(15000)
+          Start-Sleep 2
+          $n = Count-Windows
+          $logAfter = @(Get-Content mailapp-window.log -ErrorAction SilentlyContinue).Count
+          Write-Host "続けて押したとき: 窓の数 $n / 記録の増加 $($logAfter - $logBefore) / お知らせが閉じて終わった: $exited"
+          if (-not $exited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          Remove-Item mailapp-click.stamp -ErrorAction SilentlyContinue
+          if ($n -ne '0' -or $logAfter -ne $logBefore) { Write-Error '続けて押したときに、もう一度画面を開く処理が走りました'; exit 1 }
+          if (-not $exited) { Write-Error 'お知らせが自動で閉じませんでした'; exit 1 }
+          exit 0
       - name: 起動の控えは、同時に何個の処理が取りに来ても 1 つだけが取れる
         run: node test/lock-race.js
       - name: PDF を開けるアプリを、この PC に入っているものから見つけられる
