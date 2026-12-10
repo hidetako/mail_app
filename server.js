@@ -143,6 +143,7 @@ app.get('/api/version', (req, res) => res.json({ version: require('./package.jso
 // アイコンを押し直したとき、すでに画面が開いていれば新しい窓を開かない(二重起動に見えるため)。
 // 画面は 20 秒ごとに合図を送り、閉じるときに知らせる。起動側は「前面に出して」と頼める
 const presence = new Map(); // windowId → 最後の合図の時刻
+const presenceClosed = new Map(); // 閉じた窓の windowId → 閉じた時刻
 let focusRequestAt = 0;
 // 本体が立ち上がった直後(更新の立ち上げ直しなど)は、開いている画面がまだ合図を送り直していないので、
 // 「画面は無い」とは言い切れない。合図が一巡するまで(画面は 20 秒ごとに送る)は settled: false を返し、
@@ -157,6 +158,9 @@ const presencePurge = () => {
 app.post('/api/presence', (req, res) => {
   const id = String(req.body?.id || '').slice(0, 80);
   if (!id) return res.status(400).json({ error: 'id が必要です' });
+  // 閉じたと知らせてきた窓の、遅れて届いた合図は数えない(reopen: その窓を使い続けることにした)
+  if (presenceClosed.has(id) && !req.body?.reopen) return res.json({ ok: true, windows: presence.size, focus: 0, closed: true });
+  presenceClosed.delete(id);
   presence.set(id, Date.now());
   presencePurge();
   const since = Number(req.body?.since) || 0;
@@ -164,6 +168,9 @@ app.post('/api/presence', (req, res) => {
 });
 app.post('/api/presence/:id/close', (req, res) => {
   presence.delete(String(req.params.id));
+  // 閉じた窓が閉じる直前に出した合図が、遅れて届くことがある。届いても数え直さないよう、閉じた窓を覚えておく
+  presenceClosed.set(String(req.params.id), Date.now());
+  for (const [k, t] of presenceClosed) if (Date.now() - t > 10 * 60 * 1000) presenceClosed.delete(k);
   res.json({ ok: true, windows: presence.size });
 });
 app.get('/api/presence', (req, res) => {
@@ -604,7 +611,30 @@ const imapPool = new Map();
 const BODY_CACHE_DIR = path.join(DATA_DIR, 'cache', 'body');
 const BODY_CACHE_MAX_BYTES = 3 * 1024 * 1024; // これより大きい本文は控えない
 const BODY_CACHE_KEEP_MS = 45 * 24 * 60 * 60 * 1000;
-const imapUidValidity = new Map(); // `${accountId}|${mailbox}` → そのフォルダの通し番号の世代(変わったら控えは使わない)
+// `${accountId}|${mailbox}` → そのフォルダの通し番号の世代(変わったら控えは使わない)。
+// PC を起動した直後(まだメールサーバーにつながっていないうち)から控えを使えるよう、ファイルにも残す
+const UID_VALIDITY_PATH = path.join(DATA_DIR, 'cache', 'body-validity.json');
+const imapUidValidity = new Map(
+  (() => {
+    try {
+      return Object.entries(JSON.parse(fs.readFileSync(UID_VALIDITY_PATH, 'utf8')));
+    } catch {
+      return [];
+    }
+  })()
+);
+let uidValiditySaveTimer = null;
+function rememberUidValidity(key, value) {
+  if (imapUidValidity.get(key) === value) return;
+  imapUidValidity.set(key, value);
+  clearTimeout(uidValiditySaveTimer);
+  uidValiditySaveTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(path.dirname(UID_VALIDITY_PATH), { recursive: true });
+      fs.writeFileSync(UID_VALIDITY_PATH, JSON.stringify(Object.fromEntries(imapUidValidity)));
+    } catch {}
+  }, 500);
+}
 function bodyCachePath(accountId, mailbox, uid) {
   const v = imapUidValidity.get(`${accountId}|${mailbox}`);
   if (!v || !/^\d+$/.test(String(uid))) return null;
@@ -636,6 +666,7 @@ function pruneBodyCache() {
   try {
     for (const acc of fs.readdirSync(BODY_CACHE_DIR)) {
       const dir = path.join(BODY_CACHE_DIR, acc);
+      if (!fs.statSync(dir).isDirectory()) continue; // (世代の控え validity.json など)
       for (const f of fs.readdirSync(dir)) {
         const file = path.join(dir, f);
         if (Date.now() - fs.statSync(file).mtimeMs > BODY_CACHE_KEEP_MS) fs.rmSync(file, { force: true });
@@ -690,7 +721,7 @@ async function pooledImapClient(account, lane = 'main') {
   const origGetLock = client.getMailboxLock.bind(client);
   const noteValidity = (box) => {
     const v = client.mailbox && client.mailbox.uidValidity;
-    if (v !== undefined && v !== null) imapUidValidity.set(`${account.id}|${box}`, String(v));
+    if (v !== undefined && v !== null) rememberUidValidity(`${account.id}|${box}`, String(v));
   };
   client.getMailboxLock = async (path, opts) => {
     const lock = await origGetLock(path, opts);
@@ -2705,7 +2736,20 @@ function parseSyncDoc(parsed) {
 // 台数が増えると Gmail の IMAP の通信量の上限(1 日 2.5 GB ほど)に届き、そのアカウントのメール全体が
 // 一時的に読めなくなるおそれがあった。一覧(件名と日付だけ)を見て、変わっていたときだけ中身を取る
 const syncDocCache = new Map(); // cacheKey → { uid, date, messageId, json, legacy }
-async function fetchRemoteSyncDoc(client, cacheKey) {
+// 同期データの「いま読んだばかりの写し」。同期 1 回のあいだに、同じアカウントの同期データを取り込みと送信で
+// 2 度読みに行っていた(1 回読むのにメールサーバーと 4〜5 往復)。読んでから数秒以内なら、その写しを使う。
+// 送信で実際に書き込むときだけは、書く直前に読み直す(ほかの PC の変更を上書きしないように)
+const SYNC_SNAPSHOT_MS = process.env.SYNC_SNAPSHOT_MS !== undefined ? Number(process.env.SYNC_SNAPSHOT_MS) : 8000;
+const syncSnapshots = new Map(); // accountId → { at, json, legacy, uids, latestUid, latestDate } | { at, error }
+function syncSnapshotOf(cacheKey) {
+  const snap = cacheKey ? syncSnapshots.get(cacheKey) : null;
+  return snap && Date.now() - snap.at < SYNC_SNAPSHOT_MS ? snap : null;
+}
+async function fetchRemoteSyncDoc(client, cacheKey, { fresh = false } = {}) {
+  const snap = fresh ? null : syncSnapshotOf(cacheKey);
+  if (snap && !snap.error) {
+    return { doc: snap.json ? JSON.parse(snap.json) : null, uids: [...snap.uids], latestUid: snap.latestUid, latestDate: snap.latestDate, legacy: snap.legacy, fromSnapshot: true };
+  }
   let lock;
   const box = client.syncMailbox || SYNC_MAILBOX;
   setSyncStage(`${box} フォルダを開く`);
@@ -2765,11 +2809,14 @@ async function fetchRemoteSyncDoc(client, cacheKey) {
     } else {
       setSyncStage('同期データなし(フォルダが空)');
     }
+    if (cacheKey) syncSnapshots.set(cacheKey, { at: Date.now(), json: doc ? JSON.stringify(doc) : '', legacy, uids: [...uids], latestUid, latestDate });
+    if (cacheKey) syncBoxReady.add(cacheKey);
     return { doc, uids, latestUid, latestDate, legacy };
   } finally {
     lock.release();
   }
 }
+const syncBoxReady = new Set(); // 同期用のフォルダがあると分かっているアカウント(送信のたびに作り直しを試さない)
 
 // サーバー → このPC(全アカウントのサーバーから取り込み、新しいセクションだけ適用)
 const SYNC_PULL_TIMEOUT_MS = Number(process.env.SYNC_PULL_TIMEOUT_MS) || 120 * 1000;
@@ -2884,10 +2931,28 @@ async function syncPull() {
   syncStatus.lastApplied = null;
   pullRemoteSeen = null;
   try {
+    // まず、全アカウントの同期データを同時に読みに行く(以前は 1 つずつ順番で、アカウントの数だけ時間がかかっていた)。
+    // 読んだものは写しとして数秒覚えておき、下の取り込み(1 つずつ順に反映)と、そのあとの送信が使う
+    setSyncStage('全アカウントの同期データを確認');
+    await Promise.all(
+      accounts.map((account) => {
+        let timer;
+        return Promise.race([
+          withImapAccount(account, (client) => fetchRemoteSyncDoc(client, account.id, { fresh: true }), 'sync'),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${SYNC_PULL_TIMEOUT_MS / 1000}秒以内に終わりませんでした(段階: 同期データの確認)`)), SYNC_PULL_TIMEOUT_MS);
+          }),
+        ])
+          .catch((error) => syncSnapshots.set(account.id, { at: Date.now(), error })) // 失敗は下の順番の処理で、従来どおり報告する
+          .finally(() => clearTimeout(timer));
+      })
+    );
     for (const account of accounts) {
       const label = account.email || account.user;
       setSyncStage(`${label}: 接続`);
       try {
+        const failed = syncSnapshotOf(account.id);
+        if (failed?.error) throw failed.error; // いま確かめて失敗したばかり(同じ接続をもう一度待たない)
         // 途中で止まったまま返ってこない(接続が固まった等)場合は、どこで止まったかを残して打ち切る
         let timer;
         const changed = await Promise.race([
@@ -3376,6 +3441,8 @@ async function syncPushOnce() {
       await withImapAccount(account, (client) => pushToClient(client, account), 'sync');
       pushed = true;
     } catch (e) {
+      syncBoxReady.delete(account.id); // (フォルダが消されていた場合に備えて、次回は作り直しを試す)
+      syncSnapshots.delete(account.id);
       errors.push(`${account.email || account.user}: ${describeConnError(e, account)}`);
       console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${describeConnError(e, account)}`);
     }
@@ -3385,10 +3452,11 @@ async function syncPushOnce() {
   return pushed;
 }
 
-async function pushToClient(client, account) {
+async function pushToClient(client, account, opts = {}) {
   {
-    await client.mailboxCreate(client.syncMailbox || SYNC_MAILBOX).catch(() => {});
-    const { doc: remoteDoc, uids: oldUids, latestUid } = await fetchRemoteSyncDoc(client, account.id);
+    if (!syncBoxReady.has(account.id)) await client.mailboxCreate(client.syncMailbox || SYNC_MAILBOX).catch(() => {});
+    // (opts.fresh: 写しを使わずに読み直す。写しで組み立てて「書き込みが要る」と分かったときの、書く直前の読み直し)
+    const { doc: remoteDoc, uids: oldUids, latestUid, fromSnapshot } = await fetchRemoteSyncDoc(client, account.id, { fresh: Boolean(opts.fresh) });
     const config = loadConfig();
     // アカウント定義は他PC分と統合して書き戻す(他PCで追加した分を消さない)
     const tombs = new Set((config.accountTombstones || []).map((e) => e.toLowerCase()));
@@ -3596,6 +3664,10 @@ async function pushToClient(client, account) {
       syncStatus.lastPushSkipped = true;
       return true;
     }
+    // 書き込みが要る。数秒前の写しをもとに組み立てていた場合は、ほかの PC がそのあいだに保存した分を
+    // 上書きしないよう、いまのサーバーの内容を読み直してから組み立て直す
+    if (fromSnapshot) return pushToClient(client, account, { fresh: true });
+    syncSnapshots.delete(account.id); // これから書き換えるので、写しは捨てる
     // 以前は差出人=宛先・本文が base64 の塊という形だったため Gmail に
     // 迷惑メール扱いされやすかった。説明文+添付(settings.json)の自然な形にする
     const addr = account.email || account.user;
@@ -3644,6 +3716,7 @@ async function pushToClient(client, account) {
       }
     }
     await cleanupSyncSpam(client, account).catch(() => {});
+    syncSnapshots.delete(account.id);
     return true;
   }
 }
@@ -3822,10 +3895,23 @@ app.get('/api/sync/status', (req, res) => {
 });
 
 // 手動同期(受信→送信)
+// (画面に戻ったとき・「受信」を押したときに呼ばれる。同時に何度も来ても、同期は 1 回だけ動かして結果を分け合う)
+let syncNowRunning = null;
+function syncNowOnce() {
+  if (!syncNowRunning) {
+    syncNowRunning = (async () => {
+      const r = await syncPull();
+      await syncPush();
+      return r;
+    })().finally(() => {
+      syncNowRunning = null;
+    });
+  }
+  return syncNowRunning;
+}
 app.post('/api/sync/now', async (req, res) => {
   try {
-    const r = await syncPull();
-    await syncPush();
+    const r = await syncNowOnce();
     res.json({
       ok: true,
       pulled: Boolean(r?.changed),
