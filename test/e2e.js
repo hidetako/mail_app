@@ -6893,8 +6893,14 @@ async function imapCheck(fn) {
       };
       const before99 = await count99();
       await httpJson(3975, '/api/sync/now', { method: 'POST' });
+      // (片付けは同期を待たせないよう裏で行う。片付け終わるのを待つ)
+      let st99 = {};
+      for (let i = 0; i < 40; i++) {
+        st99 = await httpJson(3975, '/api/sync/status');
+        if ((st99.legacyCleanups || []).some((c) => c.account === U99)) break;
+        await page.waitForTimeout(250);
+      }
       const after99 = await count99();
-      const st99 = await httpJson(3975, '/api/sync/status');
       assert(before99['All Mail'].length === 6 && after99['All Mail'].length === 3 && after99.Trash.filter((x) => x === `${U99}|simple-sync-mail-settings-v1`).length === 3,
         `「すべてのメール」に残っていた古い同期データ 3 通をゴミ箱へ移す (すべてのメール ${before99['All Mail'].length}→${after99['All Mail'].length} 通、ゴミ箱 ${after99.Trash.length} 通)`);
       assert(after99['All Mail'].includes(`${U99}|Re: simple-sync-mail-settings-v1`) && after99['All Mail'].includes('someone@example.org|simple-sync-mail-settings-v1') && after99['All Mail'].includes('friend@example.org|Lunch'),
@@ -7311,7 +7317,7 @@ async function imapCheck(fn) {
       await new Promise((r) => slowProxy.listen(3959, '127.0.0.1', r));
       const dir103 = path.join(tmp, 'data103');
       fs.mkdirSync(dir103, { recursive: true });
-      const app103 = await startApp({ PORT: '3958', DATA_DIR: dir103, HOME: dir103, NO_BROWSER: '1', SYNC_DISABLED: '1', IMAP_PREFETCH: '2', UNREAD_TTL_MS: '20000' });
+      const app103 = await startApp({ PORT: '3958', DATA_DIR: dir103, HOME: dir103, NO_BROWSER: '1', SYNC_DISABLED: '1', IMAP_PREFETCH: '2', UNREAD_TTL_MS: '20000', SLOW_REQUEST_MS: '500' });
       try {
         const timed = async (p, opts) => {
           const t = Date.now();
@@ -7361,8 +7367,15 @@ async function imapCheck(fn) {
           `一覧に出た新しいメールの本文が、開く前に裏で取り込まれる(先読み) (控え: ${pre.length} 通)`);
         await page.waitForTimeout(600);
         // 未読の数: 数えたばかりなら、もう一度メールサーバーへ数えに行かない
+        // (裏の処理(古い同期データの片付け・待ち受け(IDLE)の合図など)が落ち着くまで待ってから数える)
+        const quiet103 = async () => {
+          for (let last = -1, i = 0; last !== cmds103 && i < 20; i++) {
+            last = cmds103;
+            await page.waitForTimeout(1000);
+          }
+        };
         const n1 = await timed('/api/unread-counts');
-        await page.waitForTimeout(800); // (数え終えた接続が待ち受け(IDLE)に入る合図を、数に入れない)
+        await quiet103();
         const cmdsA = cmds103;
         const n2 = await timed('/api/unread-counts');
         assert(n1.r[id103] >= 2 && n2.r[id103] === n1.r[id103] && n2.ms < 150 && cmds103 === cmdsA,
@@ -7381,7 +7394,7 @@ async function imapCheck(fn) {
           `未読の数を数えているあいだも、メールを開く処理は待たされない (開く ${openWhileCounting.ms}ms / 数える ${sc.ms}ms)`);
         // 先読み済みのメールは、メールサーバーを待たずに開ける
         const nBefore = (await httpJson(3958, '/api/unread-counts'))[id103]; // (いまの未読の数)
-        await page.waitForTimeout(800); // (数え終えた接続が待ち受け(IDLE)に入る合図を、数に入れない)
+        await quiet103();
         const cmdsB = cmds103;
         const o0 = await timed(`/api/messages/${u0}?account=${id103}&mailbox=INBOX`);
         assert(o0.ms < 200 && o0.r.uid === u0 && Boolean(o0.r.subject) && (o0.r.text || o0.r.html) !== undefined && cmds103 === cmdsB,
@@ -7399,16 +7412,25 @@ async function imapCheck(fn) {
         await httpJson(3958, '/api/sync/now', { method: 'POST' }); // 1 回目(同期データを作る)
         await httpJson(3958, '/api/sync/now', { method: 'POST' }); // 2 回目(この PC の登録などが落ち着く)
         await page.waitForTimeout(9000); // 読んだばかりの写しの期限が切れるのを待つ
+        await quiet103();
         const cmdsS = cmds103;
         const s1 = await timed('/api/sync/now', { method: 'POST' });
         const used1 = cmds103 - cmdsS;
         // 同時に 3 回頼まれても、同期は 1 回だけ動かして結果を分け合う
         await page.waitForTimeout(9000);
+        await quiet103();
         const cmdsT = cmds103;
         const three = await Promise.all([1, 2, 3].map(() => timed('/api/sync/now', { method: 'POST' })));
         const used3 = cmds103 - cmdsT;
         assert(s1.r.ok === true && used1 <= 7 && three.every((x) => x.r.ok === true) && used3 <= used1 + 1,
           `変更が無いときの同期は、同期データを 1 度だけ読む。同時に何度頼まれても 1 回分で済む (やり取り ${used1} 回・${s1.ms}ms / 同時 3 回で ${used3} 回)`);
+        // 時間のかかった同期は、内訳(読み込み・反映・送信)が「同期の状況」に残る
+        await page.waitForTimeout(600);
+        const st103 = await httpJson(3958, '/api/sync/status');
+        const det103 = (st103.slow || []).filter((x) => x.kind === 'sync');
+        const lastDet = det103[det103.length - 1]?.what || '';
+        assert(/読み込み [\d.]+ 秒.*反映 [\d.]+ 秒.*送信 [\d.]+ 秒\(書き込み \d+ 件/.test(lastDet) && Array.isArray(st103.lastPushTimings) && st103.lastPushTimings.length >= 1,
+          `時間のかかった同期は、内訳が「同期の状況」に残る (${lastDet})`);
         // PC を起動した直後(まだメールサーバーにつながっていないうち)でも、控えのあるメールはすぐ開ける
         app103.kill();
         await page.waitForTimeout(500);

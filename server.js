@@ -78,7 +78,7 @@ app.use((req, res, next) => {
 // (設定画面の「同期の状況」に直近の分が出る)。記録するのは操作の種類とかかった時間だけで、メールの中身は含まない
 const slowLog = [];
 function noteSlow(kind, what, ms) {
-  slowLog.push({ at: Date.now(), kind, what: String(what).slice(0, 80), ms: Math.round(ms) });
+  slowLog.push({ at: Date.now(), kind, what: String(what).slice(0, kind === 'sync' ? 300 : 80), ms: Math.round(ms) });
   if (slowLog.length > 40) slowLog.splice(0, slowLog.length - 40);
 }
 const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 2000;
@@ -2938,9 +2938,12 @@ async function syncPull() {
     // まず、全アカウントの同期データを同時に読みに行く(以前は 1 つずつ順番で、アカウントの数だけ時間がかかっていた)。
     // 読んだものは写しとして数秒覚えておき、下の取り込み(1 つずつ順に反映)と、そのあとの送信が使う
     setSyncStage('全アカウントの同期データを確認');
+    const tRead = Date.now();
+    const readTimes = [];
     await Promise.all(
       accounts.map((account) => {
         let timer;
+        const t0 = Date.now();
         return Promise.race([
           withImapAccount(account, (client) => fetchRemoteSyncDoc(client, account.id, { fresh: true }), 'sync'),
           new Promise((_, reject) => {
@@ -2948,9 +2951,13 @@ async function syncPull() {
           }),
         ])
           .catch((error) => syncSnapshots.set(account.id, { at: Date.now(), error })) // 失敗は下の順番の処理で、従来どおり報告する
-          .finally(() => clearTimeout(timer));
+          .finally(() => {
+            clearTimeout(timer);
+            readTimes.push({ who: account.email || account.user, ms: Date.now() - t0 });
+          });
       })
     );
+    syncStatus.lastPullTimings = { readMs: Date.now() - tRead, reads: readTimes, applyStartedAt: Date.now() };
     for (const account of accounts) {
       const label = account.email || account.user;
       setSyncStage(`${label}: 接続`);
@@ -2962,12 +2969,7 @@ async function syncPull() {
         const changed = await Promise.race([
           withImapAccount(
             account,
-            async (client) => {
-              const r = await pullFromClient(client, account);
-              // 以前の版が「すべてのメール」に残した古い同期データを片付ける(アカウントごとに 1 回だけ)
-              await cleanupSyncAllMail(client, account).catch((e) => console.log(`古い同期データの片付けに失敗: ${e.message}`));
-              return r;
-            },
+            async (client) => pullFromClient(client, account),
             'sync'
           ),
           new Promise((_, reject) => {
@@ -3006,6 +3008,15 @@ async function syncPull() {
       }
     }
   } finally {
+    if (syncStatus.lastPullTimings?.applyStartedAt) syncStatus.lastPullTimings.applyMs = Date.now() - syncStatus.lastPullTimings.applyStartedAt;
+    // 以前の版が「すべてのメール」に残した古い同期データの片付け(アカウントごとに 1 回だけ)は、裏で行う
+    // (以前は取り込みの途中で 1 つずつ行い、起動して最初の同期を数秒遅らせていた)
+    for (const account of accounts) {
+      if (syncAllMailCleaned.has(account.id)) continue;
+      withImapAccount(account, (client) => cleanupSyncAllMail(client, account), 'sync').catch((e) =>
+        console.log(`古い同期データの片付けに失敗: ${e.message}`)
+      );
+    }
     setSyncStage('完了');
     syncStatus.pullRunning = false;
     syncStatus.lastPullAt = Date.now();
@@ -3436,21 +3447,28 @@ function syncPush() {
   return run;
 }
 
+// 全アカウントへ同時に送る(以前は 1 つずつ順番で、書き込みが要るときはアカウントの数だけ時間がかかっていた)。
+// アカウントごとに置き場(メールサーバー)が別なので、同時に送っても互いに影響しない
 async function syncPushOnce() {
-  let pushed = false;
   const errors = [];
-  syncStatus.lastPushSkipped = false;
-  for (const account of getSyncAccounts()) {
-    try {
-      await withImapAccount(account, (client) => pushToClient(client, account), 'sync');
-      pushed = true;
-    } catch (e) {
-      syncBoxReady.delete(account.id); // (フォルダが消されていた場合に備えて、次回は作り直しを試す)
-      syncSnapshots.delete(account.id);
-      errors.push(`${account.email || account.user}: ${describeConnError(e, account)}`);
-      console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${describeConnError(e, account)}`);
-    }
-  }
+  const results = await Promise.all(
+    getSyncAccounts().map(async (account) => {
+      const t0 = Date.now();
+      try {
+        const r = await withImapAccount(account, (client) => pushToClient(client, account), 'sync');
+        return { account, ok: true, written: r !== 'skipped', ms: Date.now() - t0 };
+      } catch (e) {
+        syncBoxReady.delete(account.id); // (フォルダが消されていた場合に備えて、次回は作り直しを試す)
+        syncSnapshots.delete(account.id);
+        errors.push(`${account.email || account.user}: ${describeConnError(e, account)}`);
+        console.log(`設定同期(送信)に失敗 (${account.email || account.user}): ${describeConnError(e, account)}`);
+        return { account, ok: false, ms: Date.now() - t0 };
+      }
+    })
+  );
+  const pushed = results.some((x) => x.ok);
+  syncStatus.lastPushSkipped = pushed && results.every((x) => !x.ok || !x.written);
+  syncStatus.lastPushTimings = results.map((x) => ({ who: x.account.email || x.account.user, ms: x.ms, written: Boolean(x.written), ok: x.ok }));
   if (pushed) syncStatus.lastPushAt = Date.now();
   syncStatus.lastPushError = errors.join(' / ');
   return pushed;
@@ -3665,8 +3683,7 @@ async function pushToClient(client, account, opts = {}) {
           lock.release();
         }
       }
-      syncStatus.lastPushSkipped = true;
-      return true;
+      return 'skipped';
     }
     // 書き込みが要る。数秒前の写しをもとに組み立てていた場合は、ほかの PC がそのあいだに保存した分を
     // 上書きしないよう、いまのサーバーの内容を読み直してから組み立て直す
@@ -3721,7 +3738,7 @@ async function pushToClient(client, account, opts = {}) {
     }
     await cleanupSyncSpam(client, account).catch(() => {});
     syncSnapshots.delete(account.id);
-    return true;
+    return 'written';
   }
 }
 
@@ -3904,9 +3921,33 @@ let syncNowRunning = null;
 function syncNowOnce() {
   if (!syncNowRunning) {
     syncNowRunning = (async () => {
-      const r = await syncPull();
-      await syncPush();
-      return r;
+      const t0 = Date.now();
+      let r;
+      let tPush = t0;
+      try {
+        r = await syncPull();
+        tPush = Date.now();
+        await syncPush();
+        return r;
+      } finally {
+        // 時間がかかったときは内訳を残す(どこで時間がかかったかを「同期の状況」で確かめられるように)
+        const total = Date.now() - t0;
+        if (total >= SLOW_REQUEST_MS) {
+          const sec = (ms) => `${(ms / 1000).toFixed(1)}`;
+          const p = syncStatus.lastPullTimings || {};
+          const slowest = (list) => [...(list || [])].sort((a, b) => b.ms - a.ms)[0];
+          const sr = slowest(p.reads);
+          const pushes = syncStatus.lastPushTimings || [];
+          const sp = slowest(pushes);
+          // (画面では「POST /api/sync/now」の行の下に出したいので、その記録(応答を返したあと)より後に残す)
+          setTimeout(() => noteSlow(
+            'sync',
+            `読み込み ${sec(p.readMs || 0)} 秒${sr ? `(最も遅い ${sr.who} ${sec(sr.ms)} 秒)` : ''} / 反映 ${sec(p.applyMs || 0)} 秒 / ` +
+              `送信 ${sec(Date.now() - tPush)} 秒(書き込み ${pushes.filter((x) => x.written).length} 件${sp ? `、最も遅い ${sp.who} ${sec(sp.ms)} 秒` : ''})`,
+            total
+          ), 300);
+        }
+      }
     })().finally(() => {
       syncNowRunning = null;
     });
@@ -6833,6 +6874,8 @@ server.listen(PORT, HOST, () => {
   // アプリとして入れた Chrome のショートカットを、裏で探して控えておく(アイコンを押したときに探して待たせないため)
   setTimeout(() => require('./lib/open-browser').warmPwaCache(), 15 * 1000).unref();
   setInterval(() => require('./lib/open-browser').warmPwaCache(), 12 * 60 * 60 * 1000).unref();
+  // PDF を開けるアプリの一覧も、裏で調べておく(設定画面や添付の「アプリを選んで開く」で待たせないため)
+  setTimeout(() => require('./lib/open-apps').listOpenApps('pdf').catch(() => {}), 25 * 1000).unref();
 
   // 設定の自動同期: 起動3秒後に取り込み、以後は定期的に確認
   if (!process.env.SYNC_DISABLED) {
