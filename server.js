@@ -78,7 +78,7 @@ app.use((req, res, next) => {
 // (設定画面の「同期の状況」に直近の分が出る)。記録するのは操作の種類とかかった時間だけで、メールの中身は含まない
 const slowLog = [];
 function noteSlow(kind, what, ms) {
-  slowLog.push({ at: Date.now(), kind, what: String(what).slice(0, kind === 'sync' ? 300 : 80), ms: Math.round(ms) });
+  slowLog.push({ at: Date.now(), kind, what: String(what).slice(0, kind === 'sync' ? 300 : 200), ms: Math.round(ms) });
   if (slowLog.length > 40) slowLog.splice(0, slowLog.length - 40);
 }
 const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 2000;
@@ -94,7 +94,9 @@ app.use((req, res, next) => {
       const a = req.query.account && loadConfig().accounts.find((x) => x.id === req.query.account);
       if (a) which = ` (${a.name || a.email || ''} ${isPop3(a) ? 'POP3' : 'IMAP'}${req.query.mailbox ? ` ${req.query.mailbox}` : ''})`;
     } catch {}
-    noteSlow('request', `${req.method} ${req.path.replace(/\/[0-9a-f-]{16,}|\/\d+(?=\/|$)/gi, '/…')}${which}`, ms);
+    // (処理の内訳があれば添える。例: 一覧なら「接続 / フォルダを開く / 一覧の取得」それぞれの時間)
+    const detail = res.locals.slowDetail ? ` — ${res.locals.slowDetail}` : '';
+    noteSlow('request', `${req.method} ${req.path.replace(/\/[0-9a-f-]{16,}|\/\d+(?=\/|$)/gi, '/…')}${which}${detail}`, ms);
   });
   next();
 });
@@ -134,6 +136,57 @@ app.use((req, res, next) => {
   if (req.method !== 'GET' && /^\/api\/(messages|mailboxes|send|drafts|accounts|sync)/.test(req.path)) {
     unreadChanged();
     res.on('finish', () => unreadChanged());
+  }
+  next();
+});
+
+// ---- IMAP の一覧の覚え ----
+// Gmail などの一覧は、出すたびにメールサーバーへ問い合わせる(数秒かかることがある)。同じ一覧を少しのあいだに
+// 何度も出す(フォルダを行き来する・画面に戻る・操作のあとに読み直す)たびに待たされていた。
+//   - 少し前(IMAP_LIST_FRESH_MS 以内)に取ったばかりなら、それを返す
+//   - それより古ければ、覚えている一覧をすぐ返し、裏で取り直す(refreshing: true。画面が少しして読み直す)
+//   - 「受信」ボタン(refresh=1)は、従来どおりメールサーバーに問い合わせて待つ
+//   - この PC での操作(削除・移動・既読・送信など)のあとは、覚えた一覧を捨てて問い合わせ直す
+const IMAP_LIST_CACHE = process.env.IMAP_LIST_CACHE !== '0';
+const IMAP_LIST_FRESH_MS = Number(process.env.IMAP_LIST_FRESH_MS) || 20 * 1000;
+const imapListCache = new Map(); // key → { at, value }
+const imapListInflight = new Map(); // key → 取り直している最中の処理
+function imapListDrop(accountId) {
+  for (const k of [...imapListCache.keys()]) if (!accountId || k.startsWith(`${accountId}|`)) imapListCache.delete(k);
+}
+// メールを開いて既読にしたときは、覚えた一覧の印も既読にする(一覧に戻ったとき未読に戻って見えないように)
+function imapListMarkSeen(accountId, mailbox, uid) {
+  for (const [k, hit] of imapListCache) {
+    if (!k.startsWith(`${accountId}|${mailbox}|`)) continue;
+    for (const m of hit.value?.messages || []) if (String(m.uid) === String(uid)) m.seen = true;
+  }
+}
+// fetch: 実際にメールサーバーへ問い合わせる処理。戻り値: { value, refreshing }
+async function cachedImapList(key, fetch, { force = false } = {}) {
+  const run = () => {
+    if (imapListInflight.has(key)) return imapListInflight.get(key);
+    const p = fetch()
+      .then((value) => {
+        imapListCache.set(key, { at: Date.now(), value });
+        if (imapListCache.size > 300) imapListCache.delete(imapListCache.keys().next().value);
+        return value;
+      })
+      .finally(() => imapListInflight.delete(key));
+    imapListInflight.set(key, p);
+    return p;
+  };
+  const hit = IMAP_LIST_CACHE && !force ? imapListCache.get(key) : null;
+  if (hit) {
+    if (Date.now() - hit.at < IMAP_LIST_FRESH_MS) return { value: hit.value, refreshing: imapListInflight.has(key) };
+    run().catch(() => {}); // 裏で取り直す(画面は少しして読み直す)
+    return { value: hit.value, refreshing: true };
+  }
+  return { value: await run(), refreshing: false };
+}
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && /^\/api\/(messages|mailboxes|send|drafts|accounts|outbox)/.test(req.path)) {
+    imapListDrop();
+    res.on('finish', () => imapListDrop());
   }
   next();
 });
@@ -2745,6 +2798,7 @@ const syncDocCache = new Map(); // cacheKey → { uid, date, messageId, json, le
 // 送信で実際に書き込むときだけは、書く直前に読み直す(ほかの PC の変更を上書きしないように)
 const SYNC_SNAPSHOT_MS = process.env.SYNC_SNAPSHOT_MS !== undefined ? Number(process.env.SYNC_SNAPSHOT_MS) : 8000;
 const syncSnapshots = new Map(); // accountId → { at, json, legacy, uids, latestUid, latestDate } | { at, error }
+const syncReadDetail = new Map(); // accountId → { count: 同期用フォルダのメールの数, downloaded: 中身を取り直したか }
 function syncSnapshotOf(cacheKey) {
   const snap = cacheKey ? syncSnapshots.get(cacheKey) : null;
   return snap && Date.now() - snap.at < SYNC_SNAPSHOT_MS ? snap : null;
@@ -2772,6 +2826,7 @@ async function fetchRemoteSyncDoc(client, cacheKey, { fresh = false } = {}) {
     // 手元の件数に頼らずサーバーに全件を検索して確かめる
     setSyncStage('同期データの一覧を取得');
     const all = (await client.search({ all: true }, { uid: true }).catch(() => [])) || [];
+    if (cacheKey) syncReadDetail.set(cacheKey, { count: all.length, downloaded: false });
     let latestUid = 0;
     if (all.length) {
       const found = [];
@@ -2801,6 +2856,7 @@ async function fetchRemoteSyncDoc(client, cacheKey, { fresh = false } = {}) {
           const parsed = await simpleParser(dl.content);
           ({ doc, legacy } = parseSyncDoc(parsed));
           syncStatus.docDownloads = (syncStatus.docDownloads || 0) + 1;
+          if (cacheKey) syncReadDetail.set(cacheKey, { count: all.length, downloaded: true });
           if (cacheKey) {
             if (doc) syncDocCache.set(cacheKey, { uid: latest.uid, date: latest.date, messageId: latest.messageId, json: JSON.stringify(doc), legacy });
             else syncDocCache.delete(cacheKey);
@@ -2953,7 +3009,8 @@ async function syncPull() {
           .catch((error) => syncSnapshots.set(account.id, { at: Date.now(), error })) // 失敗は下の順番の処理で、従来どおり報告する
           .finally(() => {
             clearTimeout(timer);
-            readTimes.push({ who: account.email || account.user, ms: Date.now() - t0 });
+            const d = syncReadDetail.get(account.id) || {};
+            readTimes.push({ who: account.email || account.user, ms: Date.now() - t0, count: d.count, downloaded: d.downloaded });
           });
       })
     );
@@ -2985,7 +3042,10 @@ async function syncPull() {
           }),
         ]).finally(() => clearTimeout(timer));
         result.via.push(label);
-        if (changed) result.changed = true;
+        if (changed) {
+          result.changed = true;
+          imapListDrop(); // 他の PC での変更を取り込んだので、覚えた一覧は使わず問い合わせ直す
+        }
       } catch (e) {
         let msg = describeConnError(e, account);
         if (isAuthError(e)) {
@@ -3942,7 +4002,7 @@ function syncNowOnce() {
           // (画面では「POST /api/sync/now」の行の下に出したいので、その記録(応答を返したあと)より後に残す)
           setTimeout(() => noteSlow(
             'sync',
-            `読み込み ${sec(p.readMs || 0)} 秒${sr ? `(最も遅い ${sr.who} ${sec(sr.ms)} 秒)` : ''} / 反映 ${sec(p.applyMs || 0)} 秒 / ` +
+            `読み込み ${sec(p.readMs || 0)} 秒${sr ? `(最も遅い ${sr.who} ${sec(sr.ms)} 秒${sr.count !== undefined ? `・同期用フォルダ ${sr.count} 通${sr.downloaded ? '・中身を取り直し' : ''}` : ''})` : ''} / 反映 ${sec(p.applyMs || 0)} 秒 / ` +
               `送信 ${sec(Date.now() - tPush)} 秒(書き込み ${pushes.filter((x) => x.written).length} 件${sp ? `、最も遅い ${sp.who} ${sec(sp.ms)} 秒` : ''})`,
             total
           ), 300);
@@ -5185,8 +5245,15 @@ app.get('/api/messages', async (req, res, next) => {
       }));
       return res.json({ total, page, pageSize, messages, refreshing });
     }
-    const result = await withImap(req.query.account, async (client) => {
+    const listKey = [account.id, mailbox, page, q, JSON.stringify(listFilter || ''), JSON.stringify(listSort || '')].join('|');
+    const tReq = Date.now();
+    const timing = {};
+    const { value: result, refreshing } = await cachedImapList(listKey, () => withImap(req.query.account, async (client) => {
+      timing.conn = Date.now() - tReq;
+      const tLock = Date.now();
       const lock = await client.getMailboxLock(mailbox);
+      timing.lock = Date.now() - tLock;
+      const tFetch = Date.now();
       try {
         // 検索・未読フィルタ時はUID検索してから取得(添付ファイル名も対象)
         if (q || listFilter) {
@@ -5225,10 +5292,15 @@ app.get('/api/messages', async (req, res, next) => {
         if (page === 1) scheduleBodyPrefetch(account, mailbox, messages.map((m) => m.uid)); // 新しいメールの本文を先読み
         return { total, page, pageSize, messages };
       } finally {
+        timing.fetch = Date.now() - tFetch;
         lock.release();
       }
-    });
-    res.json(result);
+    }), { force: req.query.refresh === '1' });
+    if (timing.conn !== undefined) {
+      const sec = (ms) => (ms / 1000).toFixed(1);
+      res.locals.slowDetail = `接続 ${sec(timing.conn)} 秒 / フォルダを開く ${sec(timing.lock || 0)} 秒 / 一覧の取得 ${sec(timing.fetch || 0)} 秒`;
+    }
+    res.json({ ...result, refreshing });
   } catch (err) {
     next(err);
   }
@@ -5295,6 +5367,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
           }
           // 既読の印は、応答を待たずに本文を返す(フォルダを押さえたまま付け終える)
           release = false;
+          imapListMarkSeen(account.id, mailbox, uid);
           client
             .messageFlagsAdd(String(uid), ['\\Seen'], { uid: true })
             .catch(() => {})
@@ -5370,6 +5443,7 @@ async function fetchImapBody(client, uid) {
 const imapOpenWaiting = new Map(); // accountId → メールを開こうとして、メールサーバーの応答を待っている数
 const pendingSeen = new Map(); // accountId → 既読の印を付けている最中の処理
 function markSeenInBackground(account, mailbox, uid) {
+  imapListMarkSeen(account.id, mailbox, uid);
   const prev = pendingSeen.get(account.id) || Promise.resolve();
   const p = prev
     .then(() =>
@@ -5956,7 +6030,7 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null,
   // 1つのアカウントが固まっても統合受信トレイ全体を止めない(時間切れは失敗扱いにして他を返す)
   let timer;
   return Promise.race([
-    listInboxMessagesImap(account, limit, q, listFilter, listSort),
+    listInboxMessagesImap(account, limit, q, listFilter, listSort, force),
     new Promise((_, reject) => {
       timer = setTimeout(
         () => reject(new Error(`${IMAP_LIST_WAIT_MS / 1000}秒以内に応答がありません`)),
@@ -5966,7 +6040,12 @@ async function listInboxMessages(account, limit = 50, q = '', listFilter = null,
   ]).finally(() => clearTimeout(timer));
 }
 
-async function listInboxMessagesImap(account, limit, q, listFilter, listSort = null) {
+async function listInboxMessagesImap(account, limit, q, listFilter, listSort = null, force = false) {
+  const key = [account.id, 'INBOX', 'unified', limit, q, JSON.stringify(listFilter || ''), JSON.stringify(listSort || '')].join('|');
+  const { value, refreshing } = await cachedImapList(key, () => listInboxMessagesImapNow(account, limit, q, listFilter, listSort), { force });
+  return { ...value, refreshing };
+}
+async function listInboxMessagesImapNow(account, limit, q, listFilter, listSort = null) {
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
     try {

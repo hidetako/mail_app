@@ -443,7 +443,7 @@ function startApp(env) {
   const proc = spawn('node', [path.join(ROOT, 'server.js')], {
     // (本文の先読みと未読の数の覚えは、既定では切っておく。開いた直後に既読の印や数を確かめる場面が多く、
     //  裏の処理と競り合うと結果が揺れるため。これらの動きは専用の場面で、有効にして確かめる)
-    env: { ...process.env, IMAP_PREFETCH: '0', UNREAD_TTL_MS: '0', UNREAD_WAIT_MS: '60000', ...env },
+    env: { ...process.env, IMAP_PREFETCH: '0', IMAP_LIST_CACHE: '0', UNREAD_TTL_MS: '0', UNREAD_WAIT_MS: '60000', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', (d) => process.stderr.write(`[app] ${d}`));
@@ -7524,6 +7524,94 @@ async function imapCheck(fn) {
       assert(pickedBefore > 0 && after.n === after.all && after.n > 0 && after.bar && after.box,
         `一覧の読み込みを待つあいだに選んだメールは、読み込みが終わっても選んだまま (${pickedBefore} → ${after.n}/${after.all} 件)`);
       await page.click('#mail-bulk-clear');
+    }
+
+    // ---- 106. IMAP の一覧は、少し前に取ったものをすぐ出し、最新は裏で取り直す / 時間の内訳を記録に残す ----
+    console.log('== 106. IMAP の一覧は直前の結果をすぐ出し、最新は裏で取り直す / 一覧の時間の内訳を残す ==');
+    {
+      // メールサーバーとのやり取り 1 回ごとに 0.2 秒かかる回線(中継)
+      const slowProxy106 = net.createServer((client) => {
+        const up = net.connect(IMAP_PORT, '127.0.0.1');
+        let q = Promise.resolve();
+        client.on('data', (d) => {
+          q = q.then(() => new Promise((r) => setTimeout(() => (up.write(d), r()), 200)));
+        });
+        up.on('data', (d) => client.write(d));
+        up.on('end', () => client.end());
+        client.on('end', () => up.end());
+        client.on('error', () => {});
+        up.on('error', () => {});
+      });
+      await new Promise((r) => slowProxy106.listen(3972, '127.0.0.1', r));
+      const dir106 = path.join(tmp, 'data106');
+      fs.mkdirSync(dir106, { recursive: true });
+      const app106 = await startApp({ PORT: '3971', DATA_DIR: dir106, HOME: dir106, NO_BROWSER: '1', SYNC_DISABLED: '1', IMAP_LIST_CACHE: '1', IMAP_LIST_FRESH_MS: '1500', SLOW_REQUEST_MS: '300' });
+      try {
+        const timed = async (p, opts) => {
+          const t = Date.now();
+          const r = await httpJson(3971, p, opts);
+          return { r, ms: Date.now() - t };
+        };
+        const add106 = await httpJson(3971, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: '遅い回線2', email: USER, user: USER, pass: PASS, imap: { host: '127.0.0.1', port: 3972, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }),
+        });
+        const id106 = add106.account.id;
+        const listUrl = `/api/messages?account=${id106}&mailbox=INBOX`;
+        // いちばん新しいメールを未読にしておく(別の PC から)
+        const first = await httpJson(3971, listUrl);
+        const u0 = first.messages[0].uid;
+        await imapCheck(async (client) => {
+          const lock = await client.getMailboxLock('INBOX');
+          try {
+            await client.messageFlagsRemove(String(u0), ['\\Seen'], { uid: true });
+          } finally {
+            lock.release();
+          }
+        });
+        const forced = await timed(listUrl); // (「受信」と同じ: メールサーバーへ問い合わせて待つ)
+        const c1 = await timed(listUrl, { cached: true });
+        assert(forced.ms >= 300 && c1.ms < 200 && c1.r.refreshing === false && c1.r.messages.length === forced.r.messages.length && c1.r.messages[0].seen === false,
+          `少し前に取ったばかりの一覧は、メールサーバーを待たずにすぐ出る (${forced.ms}ms → ${c1.ms}ms)`);
+        // 時間のかかった一覧は、「接続・フォルダを開く・一覧の取得」の内訳が記録に残る
+        const st106 = await httpJson(3971, '/api/sync/status');
+        const slow106 = (st106.slow || []).filter((x) => x.kind === 'request' && /GET \/api\/messages/.test(x.what));
+        const lastSlow = slow106[slow106.length - 1]?.what || '';
+        assert(/接続 [\d.]+ 秒 \/ フォルダを開く [\d.]+ 秒 \/ 一覧の取得 [\d.]+ 秒/.test(lastSlow), `時間のかかった一覧は、内訳が記録に残る (${lastSlow})`);
+        // メールを開いて既読にすると、覚えた一覧でも既読になる(一覧に戻って未読に見えない)
+        await httpJson(3971, `/api/messages/${u0}?account=${id106}&mailbox=INBOX`);
+        const c2 = await timed(listUrl, { cached: true });
+        assert(c2.ms < 200 && c2.r.messages.find((m) => m.uid === u0)?.seen === true, `開いたメールは、すぐ出す一覧でも既読になっている (${c2.ms}ms)`);
+        // しばらくたってから届いたメール: まず覚えた一覧をすぐ出し(新着を確認中)、裏で取り直したあとは新着も出る
+        await imapCheck(async (client) => {
+          await client.append('INBOX', ['From: someone@example.com', `To: ${USER}`, 'Subject: 106 new arrival', 'Content-Type: text/plain; charset=utf-8', '', 'hello'].join('\r\n'));
+        });
+        await page.waitForTimeout(1700); // (取ってから時間がたった)
+        const c3 = await timed(listUrl, { cached: true });
+        assert(c3.ms < 200 && c3.r.refreshing === true && !c3.r.messages.some((m) => m.subject === '106 new arrival'),
+          `時間がたった一覧も、まずすぐ出し、新着は裏で確かめる (${c3.ms}ms / 確認中: ${c3.r.refreshing})`);
+        let c4 = null;
+        for (let i = 0; i < 40; i++) {
+          await page.waitForTimeout(300);
+          c4 = await timed(listUrl, { cached: true });
+          if (!c4.r.refreshing) break;
+        }
+        assert(c4 && c4.r.refreshing === false && c4.r.messages.some((m) => m.subject === '106 new arrival') && c4.r.total === c3.r.total + 1,
+          `裏で取り直したあとは、新着も一覧に出る (${c3.r.total} → ${c4?.r.total} 通)`);
+        // この PC で操作(★を付けるなど)したあとは、覚えた一覧を使わずに問い合わせ直す
+        const u1 = c4.r.messages.find((m) => !m.flagged).uid;
+        await httpJson(3971, `/api/messages/${u1}/flags?account=${id106}&mailbox=INBOX`, { method: 'POST', body: JSON.stringify({ flagged: true }) });
+        const c5 = await timed(listUrl, { cached: true });
+        assert(c5.r.refreshing === false && c5.r.messages.find((m) => m.uid === u1)?.flagged === true && c5.ms >= 300,
+          `この PC で操作したあとは、問い合わせ直した一覧を出す (★: ${c5.r.messages.find((m) => m.uid === u1)?.flagged} / ${c5.ms}ms)`);
+        // 「すべての受信トレイ」も同じように、少し前の結果をすぐ出す
+        await timed(`/api/unified?limit=50`);
+        const u2 = await timed(`/api/unified?limit=50`, { cached: true });
+        assert(u2.ms < 200 && u2.r.messages.some((m) => m.subject === '106 new arrival'), `「すべての受信トレイ」も、少し前の結果をすぐ出す (${u2.ms}ms)`);
+      } finally {
+        app106.kill();
+        slowProxy106.close();
+      }
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
