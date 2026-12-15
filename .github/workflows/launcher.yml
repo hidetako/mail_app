@@ -86,16 +86,22 @@ jobs:
           Write-Host "after open-window: $n3"
           if ($n3 -ne '1') { Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Error "アイコンの押し直しで窓が増えました: $n3"; exit 1 }
           # 起動する側の確認をすり抜けて二つ目の窓が開いても(ここでは無理に開く)、新しい側が先の窓を見つけて自分で閉じ、一つに戻る
-          Start-Process $edge -ArgumentList '--app=http://localhost:3000','--no-first-run','--no-default-browser-check',"--user-data-dir=$edgeProfile"
-          $n4 = '?'; $sawTwo = $false
-          foreach ($i in 1..20) {
-            Start-Sleep -Seconds 2
-            $n4 = Count-Windows 'false'
-            if ($n4 -eq '2') { $sawTwo = $true }
-            if ($i -ge 4 -and $n4 -eq '1') { break }
+          # (ブラウザが二つ目の窓を開くのが遅れる・開かずに終わることがあるので、閉じた記録が出るまで待ち、出なければもう一度無理に開く)
+          $closed = { @(Get-Content mailapp-window.log -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '二重に開いた窓が自分で閉じた' }).Count -gt 0 }
+          $n4 = '?'; $sawTwo = $false; $tries = 0
+          foreach ($attempt in 1..2) {
+            $tries = $attempt
+            Start-Process $edge -ArgumentList '--app=http://localhost:3000','--no-first-run','--no-default-browser-check',"--user-data-dir=$edgeProfile"
+            foreach ($i in 1..15) {
+              Start-Sleep -Seconds 2
+              $n4 = Count-Windows 'false'
+              if ($n4 -eq '2') { $sawTwo = $true }
+              if ($i -ge 4 -and $n4 -eq '1' -and (& $closed)) { break }
+            }
+            if (& $closed) { break }
           }
           $wl = @(Get-Content mailapp-window.log -Encoding utf8 -ErrorAction SilentlyContinue)
-          Write-Host "after forced second window: $n4 (二つに見えた瞬間があった: $sawTwo)"
+          Write-Host "after forced second window: $n4 (二つに見えた瞬間があった: $sawTwo / 無理に開いた回数: $tries)"
           $wl | Select-Object -Last 8 | ForEach-Object { Write-Host "  log: $_" }
           Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if ($n4 -ne '1') { Write-Error "二重に開いた窓が片付きません: $n4"; exit 1 }
