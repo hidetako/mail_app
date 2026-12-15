@@ -406,6 +406,14 @@ async function version() {
     await fetch(`http://127.0.0.1:${P2}/api/presence`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ id: 'win-new', since: 0 }) });
     assert(/すでに起動しています/.test(second2) && stampBefore && !fs.existsSync(stampFile),
       '開いた画面が読み込まれて合図を送ってきたら、「開いている最中」の控えが外れる(窓を閉じてすぐ押しても待たされない)');
+    // 合図を待たずに、メインの画面が読み込みを始めた時点で外れる(合図の前に窓が閉じられても、次に押したとき待たされない)。
+    // 別ウィンドウ(作成・メール表示)の読み込みでは外さない
+    execFileSync(process.execPath, ['-e', "require('./lib/find-window').markWindowOpening()"], { cwd: app, env: env2 });
+    await fetch(`http://127.0.0.1:${P2}/?standalone=compose`, { headers: { Connection: 'close' } }).then((r) => r.text());
+    const keptForSub = fs.existsSync(stampFile);
+    await fetch(`http://127.0.0.1:${P2}/`, { headers: { Connection: 'close' } }).then((r) => r.text());
+    assert(keptForSub && !fs.existsSync(stampFile),
+      `メインの画面が読み込みを始めたら、合図を待たずに「開いている最中」の控えが外れる(別ウィンドウでは外さない: ${keptForSub})`);
     const wlog = fs.existsSync(path.join(app, 'mailapp-window.log')) ? fs.readFileSync(path.join(app, 'mailapp-window.log'), 'utf8') : '';
     assert(/server-start[^\n]*開いた/.test(wlog) && /port-in-use[^\n]*開かない/.test(wlog), '窓を開いた・開かなかった判断が記録に残る(mailapp-window.log)');
     logs.push(a.log, b.log);

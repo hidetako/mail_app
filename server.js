@@ -345,6 +345,15 @@ if (process.env.LAN_PIN) {
   });
 }
 
+// メインの画面が読み込みを始めた(= 窓が開いた): 「窓を開いている最中」の控えを外す。
+// これまでは画面からの最初の合図(読み込み後 0.6 秒)で外していたため、それより前に窓が閉じられると
+// (すぐ閉じた・二重に開いた窓が自分で閉じた など)控えが 15 秒残り、次にアイコンを押したときに待たされていた
+app.use((req, res, next) => {
+  if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html') && !req.query.standalone) {
+    require('./lib/find-window').clearWindowOpening();
+  }
+  next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ---- 設定の読み書き ----
