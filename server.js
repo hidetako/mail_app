@@ -328,7 +328,7 @@ if (process.env.LAN_PIN) {
     if (loadAuthSessions().has(parseCookies(req).sid)) return next();
     // Google でログインの戻り先は、Google から 127.0.0.1 宛に戻ってくるため、画面(localhost)の
     // Cookie が付かない。このPC自身からの呼び出しに限り PIN なしで通す(state は使い捨ての乱数)
-    if (req.path === '/api/oauth/google/callback' && isLoopbackRequest(req)) return next();
+    if (['/api/oauth/google/callback', '/api/oauth/microsoft/callback'].includes(req.path) && isLoopbackRequest(req)) return next();
     // 起動スクリプト(同じPC)からの問い合わせ: 版・放置時間・画面の有無。秘密は含まない
     if (['/api/version', '/api/idle', '/api/presence/focus'].includes(req.path) && isLoopbackRequest(req)) return next();
     // Basic認証(curl等の互換用)
@@ -431,7 +431,8 @@ function accountSummary(a) {
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
     smtp: { host: a.smtp.host, port: a.smtp.port, secure: a.smtp.secure !== false },
     hasPass: Boolean(a.pass),
-    auth: a.auth === 'oauth' ? 'oauth' : 'password', // 認証方式(パスワード / Google でログイン)
+    auth: a.auth === 'oauth' ? 'oauth' : 'password', // 認証方式(パスワード / Google・Microsoft でログイン)
+    oauthProvider: oauthProviderOf(a),
     oauthEmail: a.oauthEmail || '',
     signature: a.signature || '',
   };
@@ -455,19 +456,54 @@ const GOOGLE_TOKENINFO_URL = process.env.GOOGLE_OAUTH_TOKENINFO_URL || 'https://
 // Google が ID トークンに付ける署名を確かめるための公開鍵の置き場所
 const GOOGLE_CERTS_URL = process.env.GOOGLE_OAUTH_CERTS_URL || 'https://www.googleapis.com/oauth2/v3/certs';
 const OAUTH_SCOPES = 'https://mail.google.com/ openid email';
-const oauthPending = new Map(); // state → { accountId, verifier, createdAt }
+
+// ---- Microsoft でログイン(Hotmail / Outlook.com / Microsoft 365) ----
+// Microsoft の個人アカウント(hotmail.com・outlook.com・live.com など)は、パスワードでの IMAP/SMTP 接続が
+// 廃止され、OAuth(XOAUTH2)でしか入れない。仕組みは Google と同じで、違いは次のとおり:
+//  - クライアント ID は Microsoft Entra(Azure)の「アプリの登録」で作る。シークレットは使わない
+//    (デスクトップ アプリ = パブリック クライアント。PKCE で守る)。ID は秘密ではないので本体に組み込める
+//  - 戻り先は http://localhost:<ポート>/api/oauth/microsoft/callback(Microsoft は localhost のポート番号を無視して照合する)
+//  - 更新トークンは使うたびに新しいものが返る(古いものもしばらく使えるが、最長 90 日で切れる)。
+//    新しいものはこの PC に覚えておき、週に 1 回はアカウントの鍵(pass)にも移して他の PC へ届ける
+const MS_AUTHORITY = process.env.MS_OAUTH_AUTHORITY || 'https://login.microsoftonline.com/common';
+const MS_AUTH_URL = process.env.MS_OAUTH_AUTH_URL || `${MS_AUTHORITY}/oauth2/v2.0/authorize`;
+const MS_TOKEN_URL = process.env.MS_OAUTH_TOKEN_URL || `${MS_AUTHORITY}/oauth2/v2.0/token`;
+const MS_CERTS_URL = process.env.MS_OAUTH_CERTS_URL || 'https://login.microsoftonline.com/common/discovery/v2.0/keys';
+const MS_SCOPES = 'offline_access openid email https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send';
+// 本体に組み込みの Microsoft のクライアント ID(アプリの登録で作ったもの)。設定画面で別の ID も入れられる
+const MS_BUILTIN_CLIENT_ID = process.env.MS_OAUTH_CLIENT_ID !== undefined ? process.env.MS_OAUTH_CLIENT_ID : '';
+const MS_HOST_RE = /(^|\.)(office365\.com|outlook\.com|hotmail\.com|live\.com)$/i;
+const MS_RT_PROMOTE_MS = Number(process.env.MS_RT_PROMOTE_MS) || 7 * 24 * 3600 * 1000; // 新しい更新トークンを鍵(pass)へ移す間隔
+const OAUTH_PROVIDERS = ['google', 'microsoft'];
+const OAUTH_LABEL = { google: 'Google', microsoft: 'Microsoft' };
+
+const oauthPending = new Map(); // state → { accountId, verifier, createdAt, provider }
 const oauthTokens = new Map(); // accountId → { accessToken, expiresAt, refreshToken }
 
 function isOauth(account) {
   return account?.auth === 'oauth';
 }
 
-function oauthClient(config) {
-  const g = (config || loadConfig()).oauth?.google || {};
+// OAuth の相手(google / microsoft)。ログインした相手を覚えていればそれ、無ければ受信サーバーから決める
+function oauthProviderOf(account) {
+  if (OAUTH_PROVIDERS.includes(account?.oauthProvider)) return account.oauthProvider;
+  return MS_HOST_RE.test(String(account?.imap?.host || '').trim()) ? 'microsoft' : 'google';
+}
+const oauthLabelOf = (account) => OAUTH_LABEL[oauthProviderOf(account)];
+
+function oauthClient(config, provider = 'google') {
+  const cfg = config || loadConfig();
+  if (provider === 'microsoft') {
+    const m = cfg.oauth?.microsoft || {};
+    const own = String(m.clientId || '').trim();
+    return { clientId: own || MS_BUILTIN_CLIENT_ID, clientSecret: '', builtIn: !own && Boolean(MS_BUILTIN_CLIENT_ID) };
+  }
+  const g = cfg.oauth?.google || {};
   return { clientId: String(g.clientId || '').trim(), clientSecret: String(g.clientSecret || '').trim() };
 }
 
-function oauthRedirectUri() {
+function oauthRedirectUri(provider = 'google') {
+  if (provider === 'microsoft') return `http://localhost:${PORT}/api/oauth/microsoft/callback`;
   return `http://127.0.0.1:${PORT}/api/oauth/google/callback`;
 }
 
@@ -479,7 +515,8 @@ function oauthError(message, extra = {}) {
   return err;
 }
 
-async function oauthTokenRequest(params) {
+async function oauthTokenRequest(params, provider = 'google') {
+  if (provider === 'microsoft') return msTokenRequest(params);
   const body = new URLSearchParams(params);
   let res;
   try {
@@ -510,29 +547,114 @@ async function oauthTokenRequest(params) {
   return json;
 }
 
-// id_token(JWT)の中身からメールアドレスを取り出す(署名検証は Google から直接受け取った応答なので省く)
-function emailFromIdToken(idToken) {
+async function msTokenRequest(params) {
+  let res;
   try {
-    const payload = JSON.parse(Buffer.from(String(idToken).split('.')[1], 'base64url').toString('utf8'));
-    return String(payload.email || '').toLowerCase();
-  } catch {
-    return '';
+    res = await fetch(MS_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params),
+      signal: AbortSignal.timeout(20 * 1000),
+    });
+  } catch (e) {
+    throw new Error(`Microsoft のトークンサーバーに接続できません: ${e.message}`);
   }
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.error) {
+    const code = json.error || `HTTP ${res.status}`;
+    // 説明文は長い(Trace ID などが続く)ので、最初の 1 文(AADSTS の番号つき)だけにする
+    const desc = String(json.error_description || '').split(/\r?\n/)[0].slice(0, 300);
+    if (code === 'invalid_grant' || code === 'interaction_required') {
+      throw oauthError(
+        'Microsoft のログインが無効になりました(アクセスの取り消し・パスワード変更・長く使わなかった など)。設定画面で「Microsoft でログイン」をやり直してください',
+        { code }
+      );
+    }
+    if (code === 'invalid_client' || code === 'unauthorized_client' || /AADSTS700016|AADSTS50011|AADSTS7000218/.test(desc)) {
+      throw oauthError(`Microsoft のアプリ登録(クライアント ID)が正しくありません(${code}${desc ? ': ' + desc : ''})`, { code });
+    }
+    throw oauthError(`Microsoft のトークン取得に失敗しました: ${code}${desc ? ' ' + desc : ''}`, { code });
+  }
+  return json;
+}
+
+// id_token(JWT)の中身を取り出す(署名検証は、トークンサーバーから直接受け取った応答なので省く)
+function idTokenClaims(idToken) {
+  try {
+    return JSON.parse(Buffer.from(String(idToken).split('.')[1], 'base64url').toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+// id_token のメールアドレス。Microsoft は email が無いことがあり、そのときはサインイン名(preferred_username)
+function emailFromIdToken(idToken) {
+  const c = idTokenClaims(idToken);
+  return String(c.email || c.preferred_username || '').toLowerCase();
+}
+
+// Microsoft の更新トークンは使うたびに新しいものが返る。この PC が最後に受け取ったもの
+// (アカウントの鍵 pass が変わったら使わない)
+function msLatestRefreshToken(account) {
+  const r = account?.oauthRt;
+  return r && r.base === account.pass && r.rt ? r.rt : '';
+}
+// 新しく受け取った更新トークンを覚える。鍵(pass)の更新から 1 週間以上たっていれば鍵そのものを入れ替えて
+// 他の PC へも届ける(最初の更新トークンは 90 日で切れるので、同期で配る鍵も新しく保つ)
+function msRememberRefreshToken(accountId, base, rt) {
+  const config = loadConfig();
+  const a = config.accounts.find((x) => x.id === accountId);
+  if (!a || a.pass !== base || !rt || rt === base) return;
+  if (Date.now() - (a.passTs || 0) > MS_RT_PROMOTE_MS) {
+    rememberPrevSecret(a);
+    a.pass = rt;
+    a.passTs = Date.now();
+    delete a.oauthRt;
+    const cached = oauthTokens.get(a.id);
+    if (cached && cached.refreshToken === base) cached.refreshToken = rt;
+    saveConfig(config);
+    markSync('passwords');
+    return;
+  }
+  if (a.oauthRt?.rt === rt) return;
+  a.oauthRt = { base, rt, at: Date.now() };
+  saveConfig(config);
 }
 
 // 接続に使うアクセストークン(期限が近ければ更新トークンで取り直す)
 async function getAccessToken(account) {
-  if (!account?.pass) throw oauthError('Google でログインしていません。設定画面で「Google でログイン」を押してください');
+  if (account?.accessTokenOverride) return account.accessTokenOverride; // 受け取った証明を確かめるとき(そのトークンで入れるか)
+  const provider = oauthProviderOf(account);
+  const label = OAUTH_LABEL[provider];
+  if (!account?.pass) throw oauthError(`${label} でログインしていません。設定画面で「${label} でログイン」を押してください`);
   const cached = oauthTokens.get(account.id);
   if (cached && cached.refreshToken === account.pass && cached.expiresAt - 60 * 1000 > Date.now()) return cached.accessToken;
-  const { clientId, clientSecret } = oauthClient();
-  if (!clientId) throw oauthError('Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください');
-  const json = await oauthTokenRequest({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: account.pass,
-    grant_type: 'refresh_token',
-  });
+  const { clientId, clientSecret } = oauthClient(null, provider);
+  if (!clientId) {
+    throw oauthError(
+      provider === 'microsoft'
+        ? 'Microsoft のクライアント ID が設定されていません。設定画面の「Microsoft のアプリ登録」に入力してください'
+        : 'Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください'
+    );
+  }
+  let json;
+  if (provider === 'microsoft') {
+    const latest = msLatestRefreshToken(account);
+    const req = (rt) => oauthTokenRequest({ client_id: clientId, refresh_token: rt, grant_type: 'refresh_token', scope: MS_SCOPES }, 'microsoft');
+    try {
+      json = await req(latest || account.pass);
+    } catch (e) {
+      if (!latest || e.code !== 'invalid_grant') throw e;
+      json = await req(account.pass); // 覚えていた新しい方が使えなければ、元の鍵で
+    }
+    if (json.refresh_token) msRememberRefreshToken(account.id, account.pass, json.refresh_token);
+  } else {
+    json = await oauthTokenRequest({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: account.pass,
+      grant_type: 'refresh_token',
+    });
+  }
   const entry = {
     accessToken: json.access_token,
     expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
@@ -559,15 +681,45 @@ async function getIdToken(account) {
 // ID トークン(JWT)が本物かを、Google の公開鍵で確かめる。本物なら中身(claims)を、違えば null を返す。
 // 有効期限(1 時間)は見ない: 「いつ・どのアカウントで・どのアプリからログインしたか」を Google が署名した事実は
 // 期限が過ぎても変わらないので、発行時刻(iat)が maxAgeMs 以内なら証明として受け入れる
-let googleCerts = { at: 0, keys: [] };
-async function googleCertFor(kid) {
-  const find = () => googleCerts.keys.find((k) => k.kid === kid);
-  if (find() && Date.now() - googleCerts.at < 6 * 3600 * 1000) return find();
+const certCache = new Map(); // 公開鍵の置き場所 → { at, keys }
+async function certFor(url, kid) {
+  const find = () => (certCache.get(url)?.keys || []).find((k) => k.kid === kid);
+  if (find() && Date.now() - (certCache.get(url)?.at || 0) < 6 * 3600 * 1000) return find();
   try {
-    const r = await fetch(GOOGLE_CERTS_URL, { signal: AbortSignal.timeout(15 * 1000) });
-    if (r.ok) googleCerts = { at: Date.now(), keys: (await r.json()).keys || [] };
+    const r = await fetch(url, { signal: AbortSignal.timeout(15 * 1000) });
+    if (r.ok) certCache.set(url, { at: Date.now(), keys: (await r.json()).keys || [] });
   } catch {}
   return find() || null;
+}
+const googleCertFor = (kid) => certFor(GOOGLE_CERTS_URL, kid);
+
+// Microsoft の ID トークンを Microsoft の公開鍵で確かめる(考え方は Google と同じ)。
+// 発行元はテナントごと(個人アカウントは 9188040d-… の固定テナント)なので、トークン内の tid と突き合わせる
+async function verifyMicrosoftIdToken(idToken, { clientId, email, maxAgeMs }) {
+  try {
+    const [h, p, sig] = String(idToken || '').split('.');
+    if (!h || !p || !sig) return null;
+    const header = JSON.parse(Buffer.from(h, 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const jwk = await certFor(MS_CERTS_URL, header.kid);
+    if (!jwk) return null;
+    const key = crypto.createPublicKey({ key: { kty: jwk.kty, n: jwk.n, e: jwk.e }, format: 'jwk' });
+    if (!crypto.verify('RSA-SHA256', Buffer.from(`${h}.${p}`), key, Buffer.from(sig, 'base64url'))) return null;
+    const iat = Number(claims.iat) * 1000;
+    const who = String(claims.email || claims.preferred_username || '').toLowerCase();
+    const ok =
+      /^[0-9a-f-]{36}$/i.test(String(claims.tid || '')) &&
+      claims.iss === `https://login.microsoftonline.com/${claims.tid}/v2.0` &&
+      claims.aud === clientId &&
+      who === String(email || '').toLowerCase() &&
+      iat > 0 &&
+      iat <= Date.now() + 5 * 60 * 1000 &&
+      Date.now() - iat <= maxAgeMs;
+    return ok ? claims : null;
+  } catch {
+    return null;
+  }
 }
 async function verifyGoogleIdToken(idToken, { clientId, email, maxAgeMs }) {
   try {
@@ -1086,7 +1238,12 @@ function describeConnError(err, account) {
     msg = `認証に失敗しました(ユーザー名かパスワードが拒否されました): ${msg}`;
     const host = `${account?.imap?.host || ''} ${account?.smtp?.host || ''}`;
     if (account?.auth === 'oauth') {
-      msg += '\nGoogle でログインした許可が無効になった可能性があります。設定画面でこのアカウントの「Google でログイン」をやり直してください';
+      const label = oauthLabelOf(account);
+      msg += `\n${label} でログインした許可が無効になった可能性があります。設定画面でこのアカウントの「${label} でログイン」をやり直してください`;
+    } else if (/office365\.com|outlook\.com|hotmail\.com|live\.com/i.test(host)) {
+      msg +=
+        '\nHotmail・Outlook.com など Microsoft のメールは、パスワードでの接続が廃止されています。' +
+        '設定画面の「認証方式」を「Google / Microsoft でログイン」にして「Microsoft でログイン」を押してください';
     } else if (/gmail\.com|google/i.test(host)) {
       msg +=
         '\nGoogle のアプリパスワードが無効になった可能性があります(Google 側でのパスワード変更・' +
@@ -2196,6 +2353,7 @@ function accountDefs(config) {
     user: a.user,
     type: a.type || 'imap',
     auth: a.auth === 'oauth' ? 'oauth' : 'password',
+    ...(OAUTH_PROVIDERS.includes(a.oauthProvider) ? { oauthProvider: a.oauthProvider } : {}),
     avatarColor: a.avatarColor || '',
     avatarText: a.avatarText || '',
     imap: { host: a.imap.host, port: a.imap.port, secure: a.imap.secure !== false },
@@ -2704,6 +2862,24 @@ async function loginProofFor(account) {
 async function verifyLoginProof(proof, config) {
   const acc = config.accounts.find((a) => accountSyncKey(a) === proof?.account && syncEndpoint(a));
   if (!acc) return false;
+  if (proof.type === 'oauth' && oauthProviderOf(acc) === 'microsoft') {
+    const { clientId } = oauthClient(config, 'microsoft');
+    if (!clientId) return false;
+    // (1) Microsoft のアクセストークンは中身を照合する窓口が無いので、そのトークンで実際にメールサーバーへ入れるかで確かめる
+    if (proof.accessToken) {
+      try {
+        const client = await createImapClient({ ...acc, auth: 'oauth', accessTokenOverride: String(proof.accessToken) });
+        await client.connect();
+        await client.logout().catch(() => {});
+        return true;
+      } catch {}
+    }
+    // (2) 署名つきの ID トークン(Google と同じく、依頼の有効期間内に発行されたものなら受け入れる)
+    if (proof.idToken) {
+      return Boolean(await verifyMicrosoftIdToken(proof.idToken, { clientId, email: proof.account, maxAgeMs: JOIN_TTL_MS }));
+    }
+    return false;
+  }
   if (proof.type === 'oauth') {
     const { clientId } = oauthClient(config);
     if (!clientId) return false;
@@ -3153,6 +3329,7 @@ async function pullFromClient(client, viaAccount) {
             user: r.user || key,
             type: r.type === 'pop3' ? 'pop3' : 'imap',
             auth: r.auth === 'oauth' ? 'oauth' : 'password',
+            ...(OAUTH_PROVIDERS.includes(r.oauthProvider) ? { oauthProvider: r.oauthProvider } : {}),
             pass: '', // パスワードは同期しない(このPCで入力)
             imap: r.imap,
             smtp: r.smtp,
@@ -3166,6 +3343,7 @@ async function pullFromClient(client, viaAccount) {
           if (r.name) local.name = r.name;
           local.type = r.type === 'pop3' ? 'pop3' : 'imap';
           if (r.auth) local.auth = r.auth === 'oauth' ? 'oauth' : 'password';
+          if (OAUTH_PROVIDERS.includes(r.oauthProvider)) local.oauthProvider = r.oauthProvider;
           local.imap = r.imap;
           local.smtp = r.smtp;
           if (r.avatarColor !== undefined) local.avatarColor = r.avatarColor;
@@ -4109,9 +4287,10 @@ app.post('/api/accounts/diagnose', async (req, res) => {
   const pass = String(b.pass || '') || existing?.pass || '';
   if (!user || !b.imap?.host) return res.status(400).json({ error: 'メールアドレスと受信サーバーを入力してください' });
   const useOauth = !String(b.pass || '') && isOauth(existing);
+  const label = oauthLabelOf(existing || { oauthProvider: b.oauthProvider, imap: b.imap });
   if (!pass) {
     return res.status(400).json({
-      error: existing?.auth === 'oauth' || b.auth === 'oauth' ? 'まだ Google でログインしていません。「Google でログイン」を押してください' : 'パスワードを入力してください',
+      error: existing?.auth === 'oauth' || b.auth === 'oauth' ? `まだ ${label} でログインしていません。「${label} でログイン」を押してください` : 'パスワードを入力してください',
     });
   }
   let accessToken = '';
@@ -4119,11 +4298,11 @@ app.post('/api/accounts/diagnose', async (req, res) => {
   if (useOauth) {
     try {
       accessToken = await getAccessToken(existing);
-      oauthCheck = { name: `Google のアクセストークン取得(${existing.oauthEmail || user})`, ok: true, detail: '' };
+      oauthCheck = { name: `${label} のアクセストークン取得(${existing.oauthEmail || user})`, ok: true, detail: '' };
     } catch (e) {
       return res.json({
-        checks: [{ name: 'Google のアクセストークン取得', ok: false, detail: e.message }],
-        verdict: { title: 'Google のログインが使えません', severity: 'error', kind: 'account', steps: [e.message, 'この画面の「Google でログイン」を押して、' + user + ' でログインし直してください'] },
+        checks: [{ name: `${label} のアクセストークン取得`, ok: false, detail: e.message }],
+        verdict: { title: `${label} のログインが使えません`, severity: 'error', kind: 'account', steps: [e.message, `この画面の「${label} でログイン」を押して、${user} でログインし直してください`] },
       });
     }
   }
@@ -4131,6 +4310,7 @@ app.post('/api/accounts/diagnose', async (req, res) => {
     user,
     pass,
     auth: useOauth ? 'oauth' : 'password',
+    oauthProvider: useOauth ? oauthProviderOf(existing) : '',
     accessToken,
     type: b.type === 'pop3' ? 'pop3' : 'imap',
     imap: {
@@ -4155,51 +4335,85 @@ app.post('/api/accounts/diagnose', async (req, res) => {
   }
 });
 
-// ---- Google でログイン(OAuth) の入口 ----
-app.get('/api/oauth/google', (req, res) => {
-  const { clientId } = oauthClient();
-  res.json({ configured: Boolean(clientId), clientId, redirectUri: oauthRedirectUri(), authUrl: GOOGLE_AUTH_URL });
+// ---- Google / Microsoft でログイン(OAuth) の入口 ----
+// :provider は google か microsoft。仕組みは同じで、許可画面の場所・スコープ・シークレットの有無だけが違う
+const OAUTH_PROVIDER_PATH = '/api/oauth/:provider(google|microsoft)';
+
+app.get(OAUTH_PROVIDER_PATH, (req, res) => {
+  const provider = req.params.provider;
+  const { clientId, builtIn } = oauthClient(null, provider);
+  res.json({
+    provider,
+    configured: Boolean(clientId),
+    clientId,
+    builtIn: Boolean(builtIn),
+    redirectUri: oauthRedirectUri(provider),
+    authUrl: provider === 'microsoft' ? MS_AUTH_URL : GOOGLE_AUTH_URL,
+  });
 });
 
-app.post('/api/oauth/google', (req, res) => {
+app.post(OAUTH_PROVIDER_PATH, (req, res) => {
+  const provider = req.params.provider;
   const clientId = String(req.body?.clientId || '').trim();
   const clientSecret = String(req.body?.clientSecret || '').trim();
-  if (!clientId) return res.status(400).json({ error: 'クライアント ID を入力してください' });
   const config = loadConfig();
-  config.oauth = { ...(config.oauth || {}), google: { clientId, clientSecret, updatedAt: Date.now() } };
+  if (provider === 'microsoft') {
+    // 空欄で保存したら本体に組み込みの ID に戻す
+    if (clientId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientId)) {
+      return res.status(400).json({ error: 'Microsoft のクライアント ID(アプリケーション ID)は 8-4-4-4-12 桁の形です(例: 1234abcd-…)' });
+    }
+    if (!clientId && !MS_BUILTIN_CLIENT_ID) return res.status(400).json({ error: 'クライアント ID を入力してください' });
+    config.oauth = { ...(config.oauth || {}), microsoft: { clientId, updatedAt: Date.now() } };
+  } else {
+    if (!clientId) return res.status(400).json({ error: 'クライアント ID を入力してください' });
+    config.oauth = { ...(config.oauth || {}), google: { clientId, clientSecret, updatedAt: Date.now() } };
+  }
   saveConfig(config);
   oauthTokens.clear();
   markSync('oauth');
-  res.json({ ok: true, configured: true, clientId });
+  const now = oauthClient(config, provider);
+  res.json({ ok: true, configured: Boolean(now.clientId), clientId: now.clientId, builtIn: Boolean(now.builtIn) });
 });
 
-// ログイン開始: ブラウザを Google の許可画面へ送る(このPCのブラウザからだけ)
-app.get('/api/oauth/google/start', (req, res) => {
+// ログイン開始: ブラウザを許可画面へ送る(このPCのブラウザからだけ)
+app.get(`${OAUTH_PROVIDER_PATH}/start`, (req, res) => {
+  const provider = req.params.provider;
+  const label = OAUTH_LABEL[provider];
   if (!isLoopbackRequest(req)) return res.status(403).send('このPCのブラウザから開いてください');
   const config = loadConfig();
   const account = config.accounts.find((a) => a.id === String(req.query.account || ''));
   if (!account) return res.status(404).send('アカウントが見つかりません');
-  const { clientId } = oauthClient(config);
-  if (!clientId) return res.status(400).send('Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください');
+  const { clientId } = oauthClient(config, provider);
+  if (!clientId) {
+    return res
+      .status(400)
+      .send(
+        provider === 'microsoft'
+          ? 'Microsoft のクライアント ID が設定されていません。設定画面の「Microsoft のアプリ登録」に入力してください'
+          : 'Google のクライアント ID が設定されていません。設定画面の「Google Cloud のクライアント設定」に入力してください'
+      );
+  }
   for (const [k, v] of oauthPending) if (Date.now() - v.createdAt > 15 * 60 * 1000) oauthPending.delete(k);
   const state = crypto.randomBytes(16).toString('base64url');
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-  oauthPending.set(state, { accountId: account.id, verifier, createdAt: Date.now() });
-  const url = new URL(GOOGLE_AUTH_URL);
-  url.search = new URLSearchParams({
+  oauthPending.set(state, { accountId: account.id, verifier, createdAt: Date.now(), provider });
+  const common = {
     client_id: clientId,
-    redirect_uri: oauthRedirectUri(),
+    redirect_uri: oauthRedirectUri(provider),
     response_type: 'code',
-    scope: OAUTH_SCOPES,
-    access_type: 'offline',
-    prompt: 'consent',
-    include_granted_scopes: 'true',
     login_hint: account.email || account.user, // 正しいアカウントを選んだ状態で開く
     state,
     code_challenge: challenge,
     code_challenge_method: 'S256',
-  }).toString();
+  };
+  const url = new URL(provider === 'microsoft' ? MS_AUTH_URL : GOOGLE_AUTH_URL);
+  url.search = new URLSearchParams(
+    provider === 'microsoft'
+      ? { ...common, scope: MS_SCOPES, response_mode: 'query' }
+      : { ...common, scope: OAUTH_SCOPES, access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' }
+  ).toString();
+  console.log(`${label} ログイン: ${account.email || account.user} の許可画面を開きます`);
   res.redirect(url.toString());
 });
 
@@ -4213,48 +4427,86 @@ function oauthResultPage(ok, title, detail) {
 ${ok ? '<script>setTimeout(function(){window.close()},1500)</script>' : ''}</body></html>`;
 }
 
-app.get('/api/oauth/google/callback', async (req, res) => {
+app.get(`${OAUTH_PROVIDER_PATH}/callback`, async (req, res) => {
+  const provider = req.params.provider;
+  const label = OAUTH_LABEL[provider];
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
   const pending = oauthPending.get(String(req.query.state || ''));
   oauthPending.delete(String(req.query.state || ''));
-  if (req.query.error) return res.status(400).send(oauthResultPage(false, 'Google でログインできませんでした', esc(`Google からの応答: ${req.query.error}`)));
-  if (!pending || !req.query.code) return res.status(400).send(oauthResultPage(false, 'ログインの手続きが見つかりません', '時間切れか、別の窓で始めた手続きです。設定画面から「Google でログイン」をやり直してください'));
+  if (req.query.error) {
+    const desc = String(req.query.error_description || '').split(/\r?\n/)[0].slice(0, 300);
+    const cancelled = /access_denied|consent_required/.test(String(req.query.error));
+    return res
+      .status(400)
+      .send(
+        oauthResultPage(
+          false,
+          `${label} でログインできませんでした`,
+          esc(`${label} からの応答: ${req.query.error}${desc ? `\n${desc}` : ''}${cancelled ? '\n許可の画面で「キャンセル」や「いいえ」を押した場合は、もう一度ログインして「はい(許可)」を押してください。' : ''}`)
+        )
+      );
+  }
+  if (!pending || !req.query.code || pending.provider !== provider) {
+    return res.status(400).send(oauthResultPage(false, 'ログインの手続きが見つかりません', `時間切れか、別の窓で始めた手続きです。設定画面から「${label} でログイン」をやり直してください`));
+  }
   const config = loadConfig();
   const account = config.accounts.find((a) => a.id === pending.accountId);
   if (!account) return res.status(404).send(oauthResultPage(false, 'アカウントが見つかりません', ''));
-  const { clientId, clientSecret } = oauthClient(config);
+  const { clientId, clientSecret } = oauthClient(config, provider);
   let json;
   try {
-    json = await oauthTokenRequest({
-      client_id: clientId,
-      client_secret: clientSecret,
-      code: String(req.query.code),
-      code_verifier: pending.verifier,
-      grant_type: 'authorization_code',
-      redirect_uri: oauthRedirectUri(),
-    });
+    json = await oauthTokenRequest(
+      provider === 'microsoft'
+        ? {
+            client_id: clientId,
+            scope: MS_SCOPES,
+            code: String(req.query.code),
+            code_verifier: pending.verifier,
+            grant_type: 'authorization_code',
+            redirect_uri: oauthRedirectUri(provider),
+          }
+        : {
+            client_id: clientId,
+            client_secret: clientSecret,
+            code: String(req.query.code),
+            code_verifier: pending.verifier,
+            grant_type: 'authorization_code',
+            redirect_uri: oauthRedirectUri(provider),
+          },
+      provider
+    );
   } catch (e) {
-    return res.status(400).send(oauthResultPage(false, 'Google からトークンを受け取れませんでした', esc(e.message)));
+    return res.status(400).send(oauthResultPage(false, `${label} からトークンを受け取れませんでした`, esc(e.message)));
   }
   const email = emailFromIdToken(json.id_token);
   const want = String(account.email || account.user || '').toLowerCase();
   if (email && want && email !== want) {
-    console.log(`Google ログイン: 別のアカウント(${email})でログインされたため拒否しました(必要: ${want})`);
+    console.log(`${label} ログイン: 別のアカウント(${email})でログインされたため拒否しました(必要: ${want})`);
     return res.status(400).send(
       oauthResultPage(
         false,
-        '別の Google アカウントでログインされました',
-        esc(`ログインしたのは「${email}」ですが、このアカウントは「${want}」です。\nもう一度「Google でログイン」を押し、Google の画面で ${want} を選んでください(違うアカウントが出たら「別のアカウントを使用」を選びます)。`)
+        `別の ${label} アカウントでログインされました`,
+        esc(`ログインしたのは「${email}」ですが、このアカウントは「${want}」です。\nもう一度「${label} でログイン」を押し、${label} の画面で ${want} を選んでください(違うアカウントが出たら「別のアカウントを使用」を選びます)。`)
       )
     );
   }
   if (!json.refresh_token) {
-    return res.status(400).send(oauthResultPage(false, 'Google から更新トークンが届きませんでした', '許可画面で「許可」を押したか確認し、もう一度お試しください。それでも出ない場合は myaccount.google.com/permissions でこのアプリのアクセスを削除してからやり直してください'));
+    return res.status(400).send(
+      oauthResultPage(
+        false,
+        `${label} から更新トークンが届きませんでした`,
+        provider === 'microsoft'
+          ? '許可画面で「はい」を押したか確認し、もう一度お試しください。それでも出ない場合は account.live.com/consent/Manage でこのアプリのアクセスを削除してからやり直してください'
+          : '許可画面で「許可」を押したか確認し、もう一度お試しください。それでも出ない場合は myaccount.google.com/permissions でこのアプリのアクセスを削除してからやり直してください'
+      )
+    );
   }
   if (account.pass && account.pass !== json.refresh_token) rememberPrevSecret(account);
   account.auth = 'oauth';
+  account.oauthProvider = provider;
   account.pass = json.refresh_token;
   account.passTs = Date.now();
+  delete account.oauthRt;
   account.oauthEmail = email || want;
   oauthTokens.set(account.id, {
     accessToken: json.access_token,
@@ -4267,9 +4519,9 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   noteAccountOk(account);
   markSync('passwords');
   markSync('accounts');
-  console.log(`Google ログイン: ${account.email || account.user} を OAuth に切り替えました`);
+  console.log(`${label} ログイン: ${account.email || account.user} を OAuth に切り替えました`);
   if (!process.env.SYNC_DISABLED) setTimeout(() => syncPull().catch(() => {}), 300);
-  res.send(oauthResultPage(true, 'Google でログインできました', esc(`${account.email || account.user} をこの方式で使います。他の PC にも同期で届きます。`)));
+  res.send(oauthResultPage(true, `${label} でログインできました`, esc(`${account.email || account.user} をこの方式で使います。他の PC にも同期で届きます。`)));
 });
 
 // ---- アプリの更新用トークン(GitHub の読み取り専用。全PC共通) ----
@@ -4492,6 +4744,10 @@ app.post('/api/accounts', async (req, res) => {
     user,
     type: recvType,
     auth: wantOauth ? 'oauth' : 'password',
+    // どちらでログインするか(Google / Microsoft)。指定が無ければ受信サーバーから決める
+    oauthProvider: wantOauth
+      ? (OAUTH_PROVIDERS.includes(req.body?.oauthProvider) ? req.body.oauthProvider : keepOauth ? existing.oauthProvider : undefined)
+      : undefined,
     oauthEmail: keepOauth ? existing.oauthEmail || '' : '',
     pass: pass || (keepOauth ? existing.pass : '') || (!wantOauth ? existing?.pass || '' : ''),
     signature: signature !== undefined ? String(signature) : existing?.signature || '',
@@ -6263,6 +6519,9 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
           hasAttachment: (attachments || []).length > 0,
         };
       });
+    } else if (MS_HOST_RE.test(String(account.smtp?.host || '').trim())) {
+      // Microsoft(Outlook.com / Microsoft 365)は SMTP で送ると自分で「送信済みアイテム」に控えを置く。
+      // ここでも入れると同じメールが 2 通並ぶので、何もしない
     } else {
       await withImap(account.id, async (client) => {
         const list = await client.list();

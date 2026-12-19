@@ -4226,6 +4226,19 @@ const DOMAIN_PRESETS = {
     note: 'GMOサーバーの設定を自動入力しました(受信はPOP3です)',
   },
 };
+// Hotmail・Outlook.com など Microsoft の個人向けメール。パスワードでの接続は Microsoft が廃止したので、
+// サーバーと一緒に「Microsoft でログイン」の方式に切り替える
+const MS_DOMAINS = ['outlook.com', 'outlook.jp', 'hotmail.com', 'hotmail.co.jp', 'live.com', 'live.jp', 'msn.com'];
+const MS_HOST_RE = /(^|\.)(office365\.com|outlook\.com|hotmail\.com|live\.com)$/i;
+for (const d of MS_DOMAINS) {
+  DOMAIN_PRESETS[d] = {
+    imap: ['outlook.office365.com', 993, 'ssl'],
+    smtp: ['smtp.office365.com', 587, 'plain'], // 587 は STARTTLS で暗号化してから送る
+    type: 'imap',
+    auth: 'oauth',
+    note: 'Hotmail / Outlook.com の設定を自動入力しました。「Microsoft でログイン」を押してください(パスワードは不要です)',
+  };
+}
 
 const PRESET_HOSTS = new Set(
   Object.values(DOMAIN_PRESETS).flatMap((p) => [p.imap[0], p.smtp[0]])
@@ -4243,6 +4256,7 @@ function orgDomainPreset(domain) {
   };
 }
 
+let autoOauthSwitched = false; // アドレスから自動で「Microsoft でログイン」に切り替えたか
 function applyDomainPreset() {
   const email = $('#cfg-user').value.trim().toLowerCase();
   const domain = email.split('@')[1];
@@ -4259,11 +4273,25 @@ function applyDomainPreset() {
   $('#cfg-smtp-host').value = preset.smtp[0];
   $('#cfg-smtp-port').value = preset.smtp[1];
   $('#cfg-smtp-sec').value = preset.smtp[2];
+  // Hotmail などは「Microsoft でログイン」しか使えないので、方式も切り替える。
+  // その後で別のサービスのアドレスに直されたら、自動で切り替えた分は元(パスワード)に戻す
+  if (preset.auth === 'oauth' && $('#cfg-auth').value !== 'oauth') {
+    $('#cfg-auth').value = 'oauth';
+    autoOauthSwitched = true;
+  } else if (preset.auth !== 'oauth' && autoOauthSwitched && $('#cfg-auth').value === 'oauth') {
+    $('#cfg-auth').value = 'password';
+    autoOauthSwitched = false;
+  }
+  updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
   toast(preset.note);
 }
 
 $('#cfg-user').addEventListener('change', applyDomainPreset);
 $('#cfg-user').addEventListener('blur', applyDomainPreset);
+// 受信サーバーを手で変えたら、「Google / Microsoft でログイン」のどちらを出すかも合わせる
+$('#cfg-imap-host').addEventListener('change', () => {
+  if ($('#cfg-auth').value === 'oauth') updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
+});
 
 // ---- 組織(病院)のメールのかんたん設定: 頭の部分とパスワードだけ ----
 let orgPreset = null;
@@ -4728,7 +4756,7 @@ function renderAccountList(editId) {
       </span>
       <span>👤 ${escapeHtml(acc.name || acc.email)}</span>
       <span class="mail">${escapeHtml(acc.email)}</span>
-      ${acc.auth === 'oauth' ? '<span class="nopass" title="Google でログイン(OAuth)">🔐 Google</span>' : ''}${acc.hasPass ? '' : acc.auth === 'oauth' ? '<span class="nopass">⚠️ Google でログインが必要</span>' : '<span class="nopass">🔑 パスワード未設定</span>'}`;
+      ${acc.auth === 'oauth' ? `<span class="nopass" title="${oauthLabel(acc.oauthProvider)} でログイン(OAuth)">🔐 ${oauthLabel(acc.oauthProvider)}</span>` : ''}${acc.hasPass ? '' : acc.auth === 'oauth' ? `<span class="nopass">⚠️ ${oauthLabel(acc.oauthProvider)} でログインが必要</span>` : '<span class="nopass">🔑 パスワード未設定</span>'}`;
     div.onclick = () => openSettings(acc.id);
     div.querySelector('.order-up').onclick = (e) => {
       e.stopPropagation();
@@ -4786,6 +4814,7 @@ async function moveAccount(id, delta) {
 }
 
 function fillSettingsForm(acc) {
+  autoOauthSwitched = false;
   $('#cfg-id').value = acc?.id || '';
   $('#cfg-name').value = acc?.name || '';
   $('#cfg-user').value = acc?.user || '';
@@ -4837,28 +4866,46 @@ $('#update-token-save').onclick = async () => {
 
 // ---- Google でログイン(OAuth) ----
 // 認証方式の切り替えに合わせて、パスワード欄と「Google でログイン」の表示を切り替える
+const oauthLabel = (provider) => (provider === 'microsoft' ? 'Microsoft' : 'Google');
+// 設定画面の入力から、どちらでログインするか(受信サーバーかメールアドレスの @ の後ろで決める)
+function formOauthProvider() {
+  if (MS_HOST_RE.test($('#cfg-imap-host').value.trim())) return 'microsoft';
+  if ($('#cfg-imap-host').value.trim()) return 'google';
+  const domain = ($('#cfg-user').value.trim().toLowerCase().split('@')[1] || '');
+  return MS_DOMAINS.includes(domain) ? 'microsoft' : 'google';
+}
+// 保存済みでログインも済んでいればその相手、そうでなければ入力中の内容から
+function settingsOauthProvider(acc) {
+  if (acc?.auth === 'oauth' && acc.hasPass && acc.oauthProvider) return acc.oauthProvider;
+  return formOauthProvider();
+}
 function updateAuthUi(acc) {
   const oauth = $('#cfg-auth').value === 'oauth';
   $('#cfg-pass-label').hidden = oauth;
   $('#oauth-block').hidden = !oauth;
+  const provider = settingsOauthProvider(acc);
+  const label = oauthLabel(provider);
   const st = $('#oauth-status');
   const loggedIn = acc?.auth === 'oauth' && acc?.hasPass;
   st.textContent = loggedIn
-    ? `✅ Google でログイン済み(${acc.oauthEmail || acc.email})。アプリパスワードは不要です`
+    ? `✅ ${label} でログイン済み(${acc.oauthEmail || acc.email})。${provider === 'microsoft' ? 'パスワード' : 'アプリパスワード'}は不要です`
     : acc?.auth === 'oauth'
-      ? '⚠️ まだログインしていません。「Google でログイン」を押してください'
-      : 'アプリパスワードの代わりに、ブラウザで Google にログインして許可する方式です。「Google でログイン」を押すと手続きが始まります';
+      ? `⚠️ まだログインしていません。「${label} でログイン」を押してください`
+      : provider === 'microsoft'
+        ? 'Hotmail・Outlook.com は、ブラウザで Microsoft にログインして許可する方式で使います(パスワードはこのアプリに入れません)。「Microsoft でログイン」を押すと手続きが始まります'
+        : 'アプリパスワードの代わりに、ブラウザで Google にログインして許可する方式です。「Google でログイン」を押すと手続きが始まります';
   st.classList.toggle('ok', Boolean(loggedIn));
-  $('#oauth-login-btn').textContent = loggedIn ? '🔐 Google でログインし直す' : '🔐 Google でログイン';
+  $('#oauth-login-btn').textContent = loggedIn ? `🔐 ${label} でログインし直す` : `🔐 ${label} でログイン`;
   $('#oauth-login-btn').classList.toggle('oauth-primary', !loggedIn); // ※ 'primary' は使わない(フォームの送信ボタンと紛れる)
   $('#oauth-revert-btn').hidden = acc?.auth !== 'oauth';
   renderOauthClient();
 }
 // 「Google でログイン」は Google のアカウント専用。独自ドメイン(Google Workspace)のアドレスは
 // ドメインからサーバーを決められないので、受信/送信サーバーの欄が空なら Gmail の設定を入れる
-function fillGoogleServersIfEmpty() {
+// (Microsoft のときは Outlook.com / Microsoft 365 の設定)
+function fillGoogleServersIfEmpty(provider = 'google') {
   if ($('#cfg-imap-host').value.trim() && $('#cfg-smtp-host').value.trim()) return false;
-  const g = DOMAIN_PRESETS['gmail.com'];
+  const g = DOMAIN_PRESETS[provider === 'microsoft' ? 'outlook.com' : 'gmail.com'];
   $('#cfg-recv-type').value = 'imap';
   $('#pop3-hint').hidden = true;
   $('#cfg-imap-host').value = g.imap[0];
@@ -4879,30 +4926,52 @@ function showSettingsError(message) {
   }
 }
 $('#cfg-auth').onchange = () => {
-  if ($('#cfg-auth').value === 'oauth' && $('#cfg-user').value.trim() && fillGoogleServersIfEmpty()) {
-    toast('Google(Gmail)のサーバー設定を自動入力しました');
+  const provider = formOauthProvider();
+  if ($('#cfg-auth').value === 'oauth' && $('#cfg-user').value.trim() && fillGoogleServersIfEmpty(provider)) {
+    toast(provider === 'microsoft' ? 'Hotmail / Outlook.com のサーバー設定を自動入力しました' : 'Google(Gmail)のサーバー設定を自動入力しました');
   }
   updateAuthUi(state.accounts.find((a) => a.id === $('#cfg-id').value));
 };
 
 function renderOauthClient() {
+  const provider = settingsOauthProvider(state.accounts.find((a) => a.id === $('#cfg-id').value));
   const c = state.oauthCfg || {};
+  $('#oauth-client-details').hidden = provider === 'microsoft';
   $('#oauth-client-status').textContent = c.configured
     ? `✅ 設定済み(クライアント ID: ${c.clientId.slice(0, 12)}…)。全PCに同期されます`
     : '⚠️ 未設定です。最初の 1 回だけ、下の手順で作ったクライアント ID とシークレットを入れてください';
-  $('#oauth-client-details').open = !c.configured && $('#cfg-auth').value === 'oauth';
+  $('#oauth-client-details').open = !c.configured && $('#cfg-auth').value === 'oauth' && provider === 'google';
   $('#oauth-redirect-uri').textContent = c.redirectUri || '';
   if (c.configured && !$('#oauth-client-id').value) $('#oauth-client-id').value = c.clientId || '';
+  const m = state.msOauthCfg || {};
+  $('#ms-client-details').hidden = provider !== 'microsoft';
+  $('#ms-client-status').textContent = !m.configured
+    ? '⚠️ まだ登録がありません。最初の 1 回だけ、下の手順で作ったアプリケーション ID を入れてください'
+    : m.builtIn
+      ? '✅ アプリに組み込みの登録を使います(ここは空欄のままで大丈夫です)'
+      : `✅ 設定済み(ID: ${m.clientId.slice(0, 8)}…)。全PCに同期されます。空欄で保存すると組み込みの登録に戻します`;
+  $('#ms-client-details').open = !m.configured && $('#cfg-auth').value === 'oauth' && provider === 'microsoft';
+  $('#ms-redirect-uri').textContent = String(m.redirectUri || '').replace(/:\d+\//, '/');
+  if (m.configured && !m.builtIn && !$('#ms-client-id').value) $('#ms-client-id').value = m.clientId || '';
 }
 
 async function reloadOauthCfg() {
-  try {
-    state.oauthCfg = await api('/api/oauth/google');
-  } catch {
-    state.oauthCfg = null;
-  }
+  const [g, m] = await Promise.all([api('/api/oauth/google').catch(() => null), api('/api/oauth/microsoft').catch(() => null)]);
+  state.oauthCfg = g;
+  state.msOauthCfg = m;
   renderOauthClient();
 }
+
+$('#ms-client-save').onclick = async () => {
+  try {
+    await api('/api/oauth/microsoft', { method: 'POST', body: JSON.stringify({ clientId: $('#ms-client-id').value.trim() }) });
+    toast('Microsoft のアプリ登録を保存しました(他のPCにも同期されます)');
+    if (!$('#ms-client-id').value.trim()) $('#ms-client-id').value = '';
+    await reloadOauthCfg();
+  } catch (err) {
+    toast(`⚠️ ${err.message}`, { ms: 6000 });
+  }
+};
 
 $('#oauth-client-save').onclick = async () => {
   try {
@@ -4922,38 +4991,48 @@ $('#oauth-client-save').onclick = async () => {
 // 許可が済むと本体が更新トークンを保存するので、それを待って画面を更新する
 let oauthLoginRunning = false;
 let oauthWindow = null; // 開いている Google のログイン画面
-async function startOauthLogin(accId, { fromSettings = true } = {}) {
+async function startOauthLogin(accId, { fromSettings = true, provider: given } = {}) {
+  const accNow = state.accounts.find((a) => a.id === accId);
+  const provider = given || (fromSettings ? settingsOauthProvider(accNow) : accNow?.oauthProvider) || 'google';
+  const label = oauthLabel(provider);
   if (oauthLoginRunning) {
     // すでにログイン画面を開いている。黙って何もしないと「押しても動かない」ように見えるので、
     // その画面を前に出す。閉じられていたら、待たずにやり直せるようにする
     if (oauthWindow && !oauthWindow.closed) {
       oauthWindow.focus();
-      toast('Google のログイン画面がすでに開いています(別の窓)。そちらで続けてください', { ms: 6000 });
+      toast(`${label} のログイン画面がすでに開いています(別の窓)。そちらで続けてください`, { ms: 6000 });
       return;
     }
     oauthLoginRunning = false;
   }
-  if (!state.oauthCfg) await reloadOauthCfg();
-  if (!state.oauthCfg?.configured) {
+  if (!state.oauthCfg || !state.msOauthCfg) await reloadOauthCfg();
+  const cfgNow = provider === 'microsoft' ? state.msOauthCfg : state.oauthCfg;
+  if (!cfgNow?.configured) {
     if (fromSettings) {
       $('#cfg-auth').value = 'oauth';
-      updateAuthUi(state.accounts.find((a) => a.id === accId));
-      $('#oauth-client-details').open = true;
-      $('#oauth-client-id').focus();
+      updateAuthUi(accNow);
+      const det = provider === 'microsoft' ? '#ms-client-details' : '#oauth-client-details';
+      $(det).open = true;
+      $(provider === 'microsoft' ? '#ms-client-id' : '#oauth-client-id').focus();
     }
-    toast('先に「Google Cloud のクライアント設定」(クライアント ID とシークレット)を入れてください', { ms: 6000 });
+    toast(
+      provider === 'microsoft'
+        ? '先に「Microsoft のアプリ登録」(アプリケーション ID)を入れてください'
+        : '先に「Google Cloud のクライアント設定」(クライアント ID とシークレット)を入れてください',
+      { ms: 6000 }
+    );
     return;
   }
   let id = accId;
   if (!id) {
     // 新規アカウント: ログイン待ちの状態で先に保存する(メールアドレスとサーバーが必要)
     if (!$('#cfg-user').value.trim()) {
-      showSettingsError('メールアドレスを入力してから「Google でログイン」を押してください');
+      showSettingsError(`メールアドレスを入力してから「${label} でログイン」を押してください`);
       $('#cfg-user').focus();
       return;
     }
-    fillGoogleServersIfEmpty(); // 独自ドメインの Google アカウントでも、サーバーの入力なしで進める
-    const payload = { ...settingsFormPayload(), auth: 'oauth', pass: '' };
+    fillGoogleServersIfEmpty(provider); // 独自ドメインのアカウントでも、サーバーの入力なしで進める
+    const payload = { ...settingsFormPayload(), auth: 'oauth', pass: '', oauthProvider: provider };
     try {
       const r = await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
       id = r.account.id;
@@ -4966,14 +5045,14 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
     }
   }
   const acc = state.accounts.find((a) => a.id === id);
-  const w = window.open(`/api/oauth/google/start?account=${encodeURIComponent(id)}`, 'mailapp-oauth', 'width=560,height=720');
+  const w = window.open(`/api/oauth/${provider}/start?account=${encodeURIComponent(id)}`, 'mailapp-oauth', 'width=560,height=720');
   if (!w) {
     toast('⚠️ ポップアップがブロックされました。許可してからもう一度押してください', { ms: 6000 });
     return;
   }
   oauthLoginRunning = true;
   oauthWindow = w;
-  toast(`Google の画面で ${acc?.email || ''} を選んで許可してください。終わるとここに戻ります`, { ms: 8000 });
+  toast(`${label} の画面で ${acc?.email || ''} を選んで許可してください。終わるとここに戻ります`, { ms: 8000 });
   const started = Date.now();
   const before = acc ? `${acc.auth}:${acc.hasPass}:${acc.oauthEmail || ''}` : '';
   const poll = setInterval(async () => {
@@ -4985,7 +5064,7 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
         clearInterval(poll);
         oauthLoginRunning = false;
         state.accounts = cfg.accounts;
-        toast(`✅ ${now.email} で Google にログインしました`);
+        toast(`✅ ${now.email} で ${oauthLabel(now.oauthProvider)} にログインしました`);
         if ($('#settings-dialog').open) {
           renderAccountList(id);
           fillSettingsForm(now);
@@ -5007,7 +5086,7 @@ async function startOauthLogin(accId, { fromSettings = true } = {}) {
 $('#oauth-login-btn').onclick = () => startOauthLogin($('#cfg-id').value || null);
 $('#oauth-revert-btn').onclick = async () => {
   const id = $('#cfg-id').value;
-  if (!id || !confirm('パスワード(アプリパスワード)方式に戻しますか? 戻した後はパスワードの入力が必要です')) return;
+  if (!id || !confirm('パスワード(アプリパスワード)方式に戻しますか? 戻した後はパスワードの入力が必要です(Hotmail・Outlook.com はパスワードでは接続できません)')) return;
   try {
     await api(`/api/accounts/${id}/auth-method`, { method: 'POST', body: JSON.stringify({ auth: 'password' }) });
     await reloadConfig();
@@ -5019,7 +5098,7 @@ $('#oauth-revert-btn').onclick = async () => {
   }
 };
 $('#password-oauth-btn').onclick = () => {
-  if (passwordDialogAccount) startOauthLogin(passwordDialogAccount.id, { fromSettings: false });
+  if (passwordDialogAccount) startOauthLogin(passwordDialogAccount.id, { fromSettings: false, provider: $('#password-oauth-btn').dataset.provider || 'google' });
 };
 
 // 設定画面の入力内容(アカウント1件分)。保存と診断で共通
@@ -5032,6 +5111,7 @@ function settingsFormPayload() {
     user,
     type: $('#cfg-recv-type').value,
     auth: $('#cfg-auth').value === 'oauth' ? 'oauth' : 'password',
+    ...($('#cfg-auth').value === 'oauth' ? { oauthProvider: formOauthProvider() } : {}),
     pass: $('#cfg-auth').value === 'oauth' ? '' : $('#cfg-pass').value ? normalizePassword($('#cfg-pass').value) : '',
     signature: $('#cfg-signature').value.trim(),
     avatarColor: $('#cfg-avatar-color').value,
@@ -5163,8 +5243,11 @@ function openPasswordDialog(acc) {
   $('#password-account-label').textContent = acc.email;
   $('#password-input').value = '';
   $('#password-error').textContent = '';
-  const google = acc.auth === 'oauth' || /gmail\.com|googlemail\.com|google\.com$/i.test(acc.imap?.host || '');
-  $('#password-oauth-row').hidden = !google;
+  const ms = (acc.auth === 'oauth' && acc.oauthProvider === 'microsoft') || MS_HOST_RE.test(acc.imap?.host || '');
+  const google = !ms && (acc.auth === 'oauth' || /gmail\.com|googlemail\.com|google\.com$/i.test(acc.imap?.host || ''));
+  $('#password-oauth-row').hidden = !google && !ms;
+  $('#password-oauth-btn').textContent = ms ? '🔐 Microsoft でログイン(Hotmail・Outlook.com はこちら)' : '🔐 Google でログイン(アプリパスワード不要)';
+  $('#password-oauth-btn').dataset.provider = ms ? 'microsoft' : 'google';
   $('#password-dialog').showModal();
 }
 
