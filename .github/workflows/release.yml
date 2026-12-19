@@ -17,6 +17,12 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    # 電子署名(Azure Artifact Signing)を使う。Azure 側は「このリポジトリの signing 環境で動く処理」だけに
+    # 署名を許可している(パスワードや鍵は使わず、GitHub がその場で発行する一時的な証明でログインする)
+    environment: signing
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +31,55 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # ---- 電子署名の準備
+      # 職員の PC で「スマート アプリ コントロール」にインストーラーを止められたため、発行元(医療法人慈善会)の
+      # 署名を付ける。署名の部品(Microsoft の dlib)は .NET 10 で動く
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Azure にログイン(署名用)
+        uses: azure/login@v2
+        with:
+          # (どれも登録の番号で、鍵ではない。ログインできるのは、このリポジトリの signing 環境からだけ)
+          client-id: 7d21baee-e240-4f02-9100-036b0955a037
+          tenant-id: 22bc728f-532a-4e97-bd16-5c05de6ebdeb
+          subscription-id: 9c006eb8-16ad-45bd-94d2-290ef794c654
+      - name: 署名の道具をそろえる
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'artifact-signing'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          # Microsoft の署名部品(版を固定)
+          $pkg = Join-Path $dir 'client.zip'
+          curl.exe -fsSL --retry 3 -o $pkg 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg'
+          Expand-Archive -LiteralPath $pkg -DestinationPath (Join-Path $dir 'client') -Force
+          $dlib = Join-Path $dir 'client\bin\x64\Azure.CodeSigning.Dlib.dll'
+          if (-not (Test-Path $dlib)) { Write-Error '署名部品(dlib)が見つかりません'; exit 1 }
+          # 署名先(Japan East の署名アカウントと証明書プロファイル)。ログインは上の Azure CLI のものだけを使う
+          # (ほかの方法を順に試して待たされないように)
+          $meta = Join-Path $dir 'metadata.json'
+          @{
+            Endpoint = 'https://jpe.codesigning.azure.net/'
+            CodeSigningAccountName = 'andohp-signing'
+            CertificateProfileName = 'mailapp-public'
+            CorrelationId = "mailapp-$env:GITHUB_RUN_ID"
+            ExcludeCredentials = @('EnvironmentCredential', 'WorkloadIdentityCredential', 'ManagedIdentityCredential', 'SharedTokenCacheCredential', 'VisualStudioCredential', 'VisualStudioCodeCredential', 'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
+          } | ConvertTo-Json | Set-Content -Path $meta -Encoding utf8
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $signtool) { Write-Error 'signtool.exe が見つかりません'; exit 1 }
+          Write-Host "signtool: $($signtool.FullName)"
+          # scripts/build-installer.js がこのコマンドで署名する({file} に対象のファイルが入る)
+          $cmd = "`"$($signtool.FullName)`" sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib `"$dlib`" /dmdf `"$meta`" {file}"
+          "MAILAPP_SIGN_CMD=$cmd" >> $env:GITHUB_ENV
+          # 試しに 1 つ署名して、ログイン・権限・署名先の設定が正しいことを先に確かめる
+          $probe = Join-Path $dir 'probe.exe'
+          Copy-Item (Get-Command node).Source $probe
+          & $signtool.FullName sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $meta $probe
+          if ($LASTEXITCODE -ne 0) { Write-Error '試しの署名に失敗しました(ログイン・権限・署名先の設定を確認)'; exit 1 }
+          $sig = Get-AuthenticodeSignature $probe
+          Write-Host "試しの署名: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { Write-Error "試しの署名が有効になりません: $($sig.Status) $($sig.StatusMessage)"; exit 1 }
       - name: タグ名を決める
         id: tag
         shell: pwsh
@@ -35,6 +90,14 @@ jobs:
           Write-Host "tag: $tag"
       - name: インストーラーを組み立てる
         run: node scripts/build-installer.js
+      - name: インストーラーに発行元の署名が付いていることを確認
+        shell: pwsh
+        run: |
+          foreach ($f in @(Get-ChildItem dist/*.exe)) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            Write-Host "$($f.Name): $($s.Status) / $($s.SignerCertificate.Subject) / 時刻証明: $([bool]$s.TimeStamperCertificate)"
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '医療法人慈善会' -or -not $s.TimeStamperCertificate) { Write-Error "$($f.Name) の署名が正しくありません"; exit 1 }
+          }
       - name: 同梱物に認証情報が無いことを確認
         shell: pwsh
         run: |
