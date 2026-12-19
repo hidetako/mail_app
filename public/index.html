@@ -176,7 +176,7 @@
     <button id="welcome-easy" class="primary welcome-btn">
       ✉️ メールアドレスとパスワードで設定(かんたん)
     </button>
-    <p class="hint">Gmail・Yahoo!メールなどはサーバー設定を自動入力します。</p>
+    <p class="hint">Gmail・Hotmail(Outlook.com)・Yahoo!メールなどはサーバー設定を自動入力します。</p>
     <button id="welcome-import" class="welcome-btn">📦 Thunderbird から取り込む</button>
     <p class="hint">
       💡 2台目以降のPCなら「かんたん設定」で Gmail を1つ設定するだけ。
@@ -228,9 +228,9 @@
       </div>
       <div class="row">
         <label class="narrow">認証方式
-          <select id="cfg-auth" title="Google は「Google でログイン」も選べます(アプリパスワード不要)">
+          <select id="cfg-auth" title="Google・Microsoft(Hotmail / Outlook.com)は、ブラウザでログインする方式も選べます(パスワード不要)">
             <option value="password">パスワード(アプリパスワード)</option>
-            <option value="oauth">Google でログイン(OAuth)</option>
+            <option value="oauth">Google / Microsoft でログイン(OAuth)</option>
           </select>
         </label>
         <label id="cfg-pass-label">パスワード(アプリパスワード)
@@ -261,6 +261,23 @@
             「認証情報」で OAuth クライアント ID を種類「デスクトップ アプリ」で作成 → ID とシークレットをここに貼る →
             同意画面の公開ステータスを「本番」にする(「テスト」のままだと 7 日でログインが切れます)。
             リダイレクト先は <code id="oauth-redirect-uri"></code> です(デスクトップ アプリでは登録不要)。
+          </p>
+        </details>
+        <details id="ms-client-details" hidden>
+          <summary>Microsoft のアプリ登録(全PC共通・ふつうは不要)</summary>
+          <p class="hint" id="ms-client-status"></p>
+          <div class="row">
+            <label>アプリケーション(クライアント)ID
+              <input type="text" id="ms-client-id" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autocomplete="off" spellcheck="false">
+            </label>
+            <button type="button" id="ms-client-save">💾 保存</button>
+          </div>
+          <p class="hint">
+            Hotmail・Outlook.com は Microsoft の仕様でパスワードでは接続できないため、ブラウザで Microsoft にログインして許可します。
+            アプリに組み込みの登録があればここは空欄のままで使えます。自分で登録する場合は、Microsoft Entra 管理センターの「アプリの登録」で
+            サポートされるアカウントを「任意の組織ディレクトリ内のアカウントと個人の Microsoft アカウント」、
+            プラットフォームを「モバイル アプリケーションとデスクトップ アプリケーション」、
+            リダイレクト URI を <code id="ms-redirect-uri"></code>(ポート番号なし)にして作り、ID を貼ってください(シークレットは不要)。
           </p>
         </details>
       </div>
@@ -378,7 +395,7 @@
       <h2>🔑 パスワードの入力</h2>
       <p>アカウント <strong id="password-account-label"></strong> のパスワードを入力してください。</p>
       <p class="row" id="password-oauth-row" hidden>
-        <button type="button" id="password-oauth-btn" title="アプリパスワードの代わりに、ブラウザで Google にログインして許可します">🔐 Google でログイン(アプリパスワード不要)</button>
+        <button type="button" id="password-oauth-btn" title="パスワードの代わりに、ブラウザでログインして許可します">🔐 Google でログイン(アプリパスワード不要)</button>
       </p>
       <p class="hint">
         Gmail の場合、<strong>通常の Google パスワードでは接続できません</strong>。

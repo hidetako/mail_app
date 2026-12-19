@@ -50,6 +50,24 @@ process.env.GOOGLE_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/token`;
 process.env.GOOGLE_OAUTH_TOKENINFO_URL = `http://127.0.0.1:${OAUTH_PORT}/tokeninfo`;
 process.env.GOOGLE_OAUTH_CERTS_URL = `http://127.0.0.1:${OAUTH_PORT}/certs`;
 process.env.GITHUB_API_URL = `http://127.0.0.1:${OAUTH_PORT}/gh`; // 更新用トークンの確認先(モック)
+// 「Microsoft でログイン」(Hotmail / Outlook.com)の入口もモックに向ける。組み込みのクライアント ID も差し替える
+process.env.MS_OAUTH_AUTH_URL = `http://127.0.0.1:${OAUTH_PORT}/ms/authorize`;
+process.env.MS_OAUTH_TOKEN_URL = `http://127.0.0.1:${OAUTH_PORT}/ms/token`;
+process.env.MS_OAUTH_CERTS_URL = `http://127.0.0.1:${OAUTH_PORT}/ms/keys`;
+process.env.MS_OAUTH_CLIENT_ID = '11111111-2222-3333-4444-555555555555';
+const MS_USER = 'msuser@hotmail-example.com';
+const MS_TOKEN = 'ms-tok-1';
+const MS_TID = '9188040d-6c67-4c5b-b112-36a304b66dad'; // Microsoft の個人アカウントのテナント
+const msMock = { email: MS_USER, codes: new Map(), issued: new Set(), n: 0, lastAuth: null, lastTokenReq: null, refreshUsed: [], revoked: false, expiresIn: 1 };
+msMock.key = require('crypto').generateKeyPairSync('rsa', { modulusLength: 2048 });
+function signMsIdToken(email, aud = process.env.MS_OAUTH_CLIENT_ID) {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const iat = Math.floor(Date.now() / 1000);
+  const head = b64({ alg: 'RS256', kid: 'ms-key-1', typ: 'JWT' });
+  const body = b64({ iss: `https://login.microsoftonline.com/${MS_TID}/v2.0`, tid: MS_TID, aud, preferred_username: email, email, iat, exp: iat + 3600 });
+  const sig = require('crypto').sign('RSA-SHA256', Buffer.from(`${head}.${body}`), msMock.key.privateKey).toString('base64url');
+  return `${head}.${body}.${sig}`;
+}
 const OAUTH3 = 'oauth3@example.net'; // §94 用の Google アカウント(アクセストークンも別)
 const OAUTH3_TOKEN = 'tok-3';
 const accessTokenFor = (email) => (email === OAUTH3 ? OAUTH3_TOKEN : OAUTH_TOKEN);
@@ -81,6 +99,55 @@ function startOauthMock() {
       oauthMock.codes.set(code, { challenge: u.searchParams.get('code_challenge') });
       res.writeHead(302, { Location: `${u.searchParams.get('redirect_uri')}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(u.searchParams.get('state'))}` });
       res.end();
+      return;
+    }
+    if (u.pathname === '/ms/authorize') {
+      // Microsoft の許可画面の代わり: すぐに許可したことにしてアプリへ戻す(拒否も試せる)
+      msMock.lastAuth = Object.fromEntries(u.searchParams);
+      const back = new URL(u.searchParams.get('redirect_uri'));
+      if (msMock.deny) {
+        back.search = new URLSearchParams({ error: 'access_denied', error_description: 'AADSTS65004: User declined to consent.', state: u.searchParams.get('state') }).toString();
+      } else {
+        const code = `mscode-${Date.now()}-${Math.random()}`;
+        msMock.codes.set(code, { challenge: u.searchParams.get('code_challenge'), redirect: u.searchParams.get('redirect_uri') });
+        back.search = new URLSearchParams({ code, state: u.searchParams.get('state') }).toString();
+      }
+      res.writeHead(302, { Location: back.toString() });
+      res.end();
+      return;
+    }
+    if (u.pathname === '/ms/keys') {
+      // Microsoft の公開鍵の置き場所の代わり(本物と同じく x5c などの余分な項目も付ける)
+      return json({ keys: [{ ...msMock.key.publicKey.export({ format: 'jwk' }), kid: 'ms-key-1', use: 'sig', x5t: 'ms-key-1', issuer: 'https://login.microsoftonline.com/{tenantid}/v2.0' }] });
+    }
+    if (u.pathname === '/ms/token' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        const p = new URLSearchParams(body);
+        msMock.lastTokenReq = Object.fromEntries(p);
+        // パブリック クライアント: シークレットは送らない。IMAP のスコープ付きで頼む
+        if (p.get('client_id') !== process.env.MS_OAUTH_CLIENT_ID || p.has('client_secret')) return json({ error: 'invalid_client', error_description: 'AADSTS700016: Application not found.\r\nTrace ID: x' }, 400);
+        if (!/IMAP\.AccessAsUser\.All/.test(p.get('scope') || '')) return json({ error: 'invalid_scope' }, 400);
+        const issue = (email) => {
+          const rt = `msrt-${++msMock.n}`; // 本物と同じく、使うたびに新しい更新トークンを返す
+          msMock.issued.add(rt);
+          return json({ token_type: 'Bearer', access_token: MS_TOKEN, refresh_token: rt, expires_in: msMock.expiresIn, id_token: signMsIdToken(email), scope: p.get('scope') });
+        };
+        if (p.get('grant_type') === 'authorization_code') {
+          const c = msMock.codes.get(p.get('code'));
+          if (!c || c.redirect !== p.get('redirect_uri')) return json({ error: 'invalid_grant' }, 400);
+          const expect = crypto.createHash('sha256').update(p.get('code_verifier') || '').digest('base64url');
+          if (expect !== c.challenge) return json({ error: 'invalid_grant', error_description: 'AADSTS501481: PKCE mismatch' }, 400);
+          return issue(msMock.email);
+        }
+        if (p.get('grant_type') === 'refresh_token') {
+          msMock.refreshUsed.push(p.get('refresh_token'));
+          if (msMock.revoked || !msMock.issued.has(p.get('refresh_token'))) return json({ error: 'invalid_grant', error_description: 'AADSTS70000: The refresh token has expired.' }, 400);
+          return issue(MS_USER);
+        }
+        json({ error: 'unsupported_grant_type' }, 400);
+      });
       return;
     }
     if (u.pathname === '/gh/repos/hidetako/mail_app') {
@@ -268,6 +335,8 @@ function startImap() {
       [USER]: { password: PASS },
       // 「Google でログイン」用: パスワードでは入れず、XOAUTH2(アクセストークン)でだけ入れる
       [OAUTH_USER]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: OAUTH_TOKEN } },
+      // 「Microsoft でログイン」用(Hotmail と同じく、パスワードでは入れない)
+      [MS_USER]: { password: 'no-password-login-' + Math.random(), xoauth2: { accessToken: MS_TOKEN } },
     },
   });
   return new Promise((resolve) =>
@@ -284,6 +353,7 @@ function startSmtp(received) {
     onAuth(auth, session, cb) {
       if (auth.method === 'XOAUTH2') {
         if (auth.username === OAUTH_USER && auth.accessToken === OAUTH_TOKEN) return cb(null, { user: auth.username });
+        if (auth.username === MS_USER && auth.accessToken === MS_TOKEN) return cb(null, { user: auth.username });
         return cb(null, { data: { status: '401', schemes: 'bearer', scope: 'https://mail.google.com/' } });
       }
       if (
@@ -7118,8 +7188,14 @@ async function imapCheck(fn) {
       assert(toast100, '先に開いていた窓に「二重に開いた窓を閉じました」と出る');
       await page.waitForTimeout(800);
       assert((await count100()) === before100, `開いている画面の数は増えない (前: ${before100} / 後: ${await count100()})`);
-      const st100 = await httpJson(APP_PORT, '/api/sync/status');
-      assert((st100.windowLog || []).some((l) => /二重に開いた窓が自分で閉じた/.test(l)), '二重に開いた窓を閉じたことが記録に残る');
+      // (閉じる窓が送る記録は、閉じた後に届くことがある。少し待って確かめる)
+      let logged100 = false;
+      for (let i = 0; i < 20 && !logged100; i++) {
+        const st100 = await httpJson(APP_PORT, '/api/sync/status');
+        logged100 = (st100.windowLog || []).some((l) => /二重に開いた窓が自分で閉じた/.test(l));
+        if (!logged100) await page.waitForTimeout(250);
+      }
+      assert(logged100, '二重に開いた窓を閉じたことが記録に残る');
       if (!didClose) await dup.close().catch(() => {});
       assert(dupErrors.length === 0, `二つ目の窓で JS エラーなし (${dupErrors.join(' / ') || 'なし'})`);
       // 先に開いていた窓はそのまま使える(閉じない・案内も出ない)
@@ -7612,6 +7688,131 @@ async function imapCheck(fn) {
         app106.kill();
         slowProxy106.close();
       }
+    }
+
+    console.log('== 107. Hotmail / Outlook.com: 「Microsoft でログイン」でパスワード無しに受信・送信できる ==');
+    {
+      const dir107 = path.join(tmp, 'data107');
+      fs.mkdirSync(dir107, { recursive: true });
+      const app107 = await startApp({ PORT: '3969', DATA_DIR: dir107, HOME: dir107, NO_BROWSER: '1', SYNC_DISABLED: '1', MS_RT_PROMOTE_MS: '600000' });
+      let app107c = null; // (途中で設定を変えて立ち上げ直した本体)
+      try {
+        const srv = { imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } };
+        const cfgM = await httpJson(3969, '/api/oauth/microsoft');
+        assert(cfgM.configured === true && cfgM.builtIn === true && cfgM.redirectUri === 'http://localhost:3969/api/oauth/microsoft/callback',
+          `Microsoft は組み込みの登録で最初から使え、戻り先は localhost (実際: ${JSON.stringify(cfgM)})`);
+        const badId = await fetch('http://127.0.0.1:3969/api/oauth/microsoft', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: 'not-a-guid' }) });
+        assert(badId.status === 400, '形の違うクライアント ID は保存しない');
+        const addM = await httpJson(3969, '/api/accounts', { method: 'POST', body: JSON.stringify({ name: 'Hotmail 花子', email: MS_USER, user: MS_USER, auth: 'oauth', oauthProvider: 'microsoft', pass: '', ...srv }) });
+        assert(addM.ok === true && addM.account.auth === 'oauth' && addM.account.oauthProvider === 'microsoft' && addM.account.hasPass === false, 'Microsoft でログインするアカウントをログイン待ちで作れる');
+        const mid = addM.account.id;
+        const runMs = async () => {
+          const start = await fetch(`http://127.0.0.1:3969/api/oauth/microsoft/start?account=${mid}`, { redirect: 'manual' });
+          if (start.status !== 302) return { status: start.status, text: await start.text() };
+          const auth = await fetch(start.headers.get('location'), { redirect: 'manual' });
+          const back = await fetch(auth.headers.get('location'), { redirect: 'manual' });
+          return { status: back.status, text: await back.text() };
+        };
+        const f1 = await runMs();
+        const qa = msMock.lastAuth || {};
+        assert(f1.status === 200 && /Microsoft でログインできました/.test(f1.text), `許可の後、戻り先(localhost)で保存されて完了画面が出る (実際: ${f1.status} ${f1.text.slice(0, 80)})`);
+        assert(qa.client_id === process.env.MS_OAUTH_CLIENT_ID && qa.login_hint === MS_USER && qa.code_challenge_method === 'S256' && /offline_access/.test(qa.scope) && /IMAP\.AccessAsUser\.All/.test(qa.scope) && /SMTP\.Send/.test(qa.scope) && qa.redirect_uri === 'http://localhost:3969/api/oauth/microsoft/callback',
+          'Microsoft へは正しいアカウントの指定・PKCE・IMAP/SMTP とオフラインのスコープ付きで送る');
+        assert(msMock.lastTokenReq && !('client_secret' in msMock.lastTokenReq), 'シークレットは送らない(パブリック クライアント)');
+        const accM = (await httpJson(3969, '/api/config')).accounts.find((a) => a.id === mid);
+        assert(accM.auth === 'oauth' && accM.hasPass === true && accM.oauthEmail === MS_USER && accM.oauthProvider === 'microsoft', 'ログイン後は Microsoft の OAuth で使える状態になる');
+        const listM = await httpJson(3969, `/api/messages?account=${mid}&mailbox=INBOX`);
+        assert(Array.isArray(listM.messages), `パスワード無しで受信できる(IMAP XOAUTH2) (実際: ${listM.error || ''})`);
+        const sentBefore = smtpReceived.length;
+        const sendM = await httpJson(3969, '/api/send', { method: 'POST', body: JSON.stringify({ account: mid, to: 'ms-dest@example.org', subject: 'Hotmail 送信', text: 'XOAUTH2 で送る', sendId: 'send-107' }) });
+        assert(sendM.ok === true && smtpReceived.length === sentBefore + 1, `パスワード無しで送信できる(SMTP XOAUTH2) (実際: ${sendM.error || ''})`);
+        // 更新トークンは使うたびに新しくなる。次の更新には、直前に受け取った新しい方を使う
+        // (接続は使い回されるので、毎回トークンを取り直す診断で確かめる。アクセストークンは 1 秒で切れる)
+        const used0 = msMock.refreshUsed.length;
+        for (let i = 0; i < 2; i++) {
+          await new Promise((r) => setTimeout(r, 1200));
+          await httpJson(3969, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: mid, user: MS_USER, ...srv }) });
+        }
+        const usedNow = msMock.refreshUsed.slice(used0);
+        const nums = usedNow.map((t) => Number(t.split('-')[1]));
+        assert(usedNow.length >= 2 && nums[1] > nums[0], `新しく受け取った更新トークンを次から使う (実際: ${usedNow.join(', ')})`);
+        const onDisk = JSON.parse(fs.readFileSync(path.join(dir107, 'config.json'), 'utf8')).accounts.find((a) => a.id === mid);
+        assert(onDisk.oauthRt?.rt && onDisk.oauthRt.base === onDisk.pass, '新しい更新トークンはこの PC に覚えておく(鍵そのものは週 1 回入れ替える)');
+        const diagM = await httpJson(3969, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: mid, user: MS_USER, ...srv }) });
+        assert(diagM.verdict?.severity === 'ok' && diagM.checks.some((c) => /Microsoft のアクセストークン/.test(c.name) && c.ok) && diagM.checks.some((c) => /Microsoft でログイン/.test(c.name) && c.ok),
+          `診断も Microsoft の OAuth で通る (実際: ${diagM.verdict?.title})`);
+        // 鍵(pass)が古くなったら(ここでは 1 秒)、新しい更新トークンを鍵そのものに入れ替えて、前の鍵も覚えておく
+        // (最初の更新トークンは 90 日で切れるので、他の PC へ配る鍵も新しく保つ)
+        {
+          app107.kill();
+          await new Promise((r) => setTimeout(r, 500));
+          const app107b = await startApp({ PORT: '3969', DATA_DIR: dir107, HOME: dir107, NO_BROWSER: '1', SYNC_DISABLED: '1', MS_RT_PROMOTE_MS: '1000' });
+          try {
+            const before = JSON.parse(fs.readFileSync(path.join(dir107, 'config.json'), 'utf8')).accounts.find((a) => a.id === mid);
+            await new Promise((r) => setTimeout(r, 1200));
+            await httpJson(3969, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: mid, user: MS_USER, ...srv }) });
+            const after = JSON.parse(fs.readFileSync(path.join(dir107, 'config.json'), 'utf8')).accounts.find((a) => a.id === mid);
+            assert(after.pass !== before.pass && msMock.issued.has(after.pass) && after.passTs > before.passTs && !after.oauthRt && (after.prevSecrets || []).some((x) => x.secret === before.pass),
+              `鍵が古くなったら新しい更新トークンに入れ替え、前の鍵も覚えておく (前: ${before.pass} → 後: ${after.pass})`);
+            const listAfter = await httpJson(3969, `/api/messages?account=${mid}&mailbox=INBOX`);
+            assert(Array.isArray(listAfter.messages), '入れ替えた後も受信できる');
+          } finally {
+            app107b.kill();
+            await new Promise((r) => setTimeout(r, 500));
+          }
+          app107c = await startApp({ PORT: '3969', DATA_DIR: dir107, HOME: dir107, NO_BROWSER: '1', SYNC_DISABLED: '1', MS_RT_PROMOTE_MS: '600000' });
+        }
+        // 別の Microsoft アカウントでログインしたら拒否(元の状態は壊さない)
+        msMock.email = 'other@outlook-example.com';
+        const f2 = await runMs();
+        msMock.email = MS_USER;
+        assert(f2.status === 400 && /別の Microsoft アカウント/.test(f2.text) && /other@outlook-example\.com/.test(f2.text), '別のアカウントでログインすると拒否される');
+        // 許可の画面で断ったら、わけと次にすることが出る
+        msMock.deny = true;
+        const f3 = await runMs();
+        msMock.deny = false;
+        assert(f3.status === 400 && /access_denied/.test(f3.text) && /はい\(許可\)/.test(f3.text), '許可を断ったときは、もう一度ログインして許可するよう案内する');
+        // 許可が取り消されたら、「Microsoft でログインし直す」が案内される
+        msMock.revoked = true;
+        await new Promise((r) => setTimeout(r, 1200));
+        const diagR = await httpJson(3969, '/api/accounts/diagnose', { method: 'POST', body: JSON.stringify({ id: mid, user: MS_USER, ...srv }) });
+        msMock.revoked = false;
+        assert(/Microsoft のログインが使えません/.test(diagR.verdict?.title || '') && diagR.verdict.steps.some((t) => /Microsoft でログイン/.test(t)), `許可が取り消されると Microsoft でのログインし直しが案内される (実際: ${diagR.verdict?.title})`);
+        // パスワードで入れようとしたとき(Microsoft のサーバー)は、パスワードが廃止されていることを案内する
+        const { explainFailure } = require(path.join(ROOT, 'lib/diagnose.js'));
+        const ex = explainFailure({ recvHost: 'outlook.office365.com', user: 'a@hotmail.com', pass: 'x', loginText: 'NO AUTHENTICATE failed.', loginOk: false, type: 'imap', auth: 'password' });
+        assert(/パスワードでは接続できません/.test(ex.title) && ex.steps.some((t) => /Microsoft でログイン/.test(t)), `Hotmail をパスワードで設定しようとすると、Microsoft でログインするよう案内する (実際: ${ex.title})`);
+      } finally {
+        app107.kill();
+        if (app107c) app107c.kill();
+      }
+      // 画面: Hotmail のアドレスを入れるだけで、サーバーと「Microsoft でログイン」が自動で選ばれる
+      await page.evaluate(() => openSettings(null));
+      await page.fill('#cfg-user', 'someone@hotmail.co.jp');
+      await page.locator('#cfg-user').blur();
+      await page.waitForFunction(() => document.querySelector('#cfg-imap-host').value === 'outlook.office365.com', null, { timeout: 5000 }).catch(() => {});
+      const ui107 = await page.evaluate(() => ({
+        imap: document.querySelector('#cfg-imap-host').value,
+        smtp: `${document.querySelector('#cfg-smtp-host').value}:${document.querySelector('#cfg-smtp-port').value}`,
+        auth: document.querySelector('#cfg-auth').value,
+        btn: document.querySelector('#oauth-login-btn').textContent,
+        passHidden: document.querySelector('#cfg-pass-label').hidden,
+        msShown: !document.querySelector('#ms-client-details').hidden,
+        googleHidden: document.querySelector('#oauth-client-details').hidden,
+        msStatus: document.querySelector('#ms-client-status').textContent,
+      }));
+      assert(ui107.imap === 'outlook.office365.com' && ui107.smtp === 'smtp.office365.com:587' && ui107.auth === 'oauth' && /Microsoft でログイン/.test(ui107.btn) && ui107.passHidden,
+        `Hotmail のアドレスで、サーバーと「Microsoft でログイン」が自動で入り、パスワード欄は出ない (実際: ${JSON.stringify(ui107)})`);
+      assert(ui107.msShown && ui107.googleHidden && /組み込み/.test(ui107.msStatus), 'Google 用の設定欄は出さず、Microsoft は組み込みの登録を使うと出る');
+      // Gmail のアドレスに直すと、Google のサーバーと元の方式(パスワード)に戻る。そこで OAuth を選べば Google になる
+      await page.fill('#cfg-user', 'someone@gmail.com');
+      await page.locator('#cfg-user').blur();
+      await page.waitForFunction(() => document.querySelector('#cfg-imap-host').value === 'imap.gmail.com', null, { timeout: 5000 }).catch(() => {});
+      assert((await page.inputValue('#cfg-imap-host')) === 'imap.gmail.com' && (await page.inputValue('#cfg-auth')) === 'password' && !(await page.$eval('#cfg-pass-label', (el) => el.hidden)),
+        'Gmail のアドレスに直すと Google のサーバーに変わり、自動で切り替えた方式はパスワードに戻る');
+      await page.selectOption('#cfg-auth', 'oauth');
+      assert(/Google でログイン/.test(await page.textContent('#oauth-login-btn')) && !(await page.$eval('#oauth-client-details', (el) => el.hidden)), 'Gmail で OAuth を選ぶと「Google でログイン」になる');
+      await page.click('#settings-dialog .cancel');
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
