@@ -471,7 +471,8 @@ const MS_TOKEN_URL = process.env.MS_OAUTH_TOKEN_URL || `${MS_AUTHORITY}/oauth2/v
 const MS_CERTS_URL = process.env.MS_OAUTH_CERTS_URL || 'https://login.microsoftonline.com/common/discovery/v2.0/keys';
 const MS_SCOPES = 'offline_access openid email https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send';
 // 本体に組み込みの Microsoft のクライアント ID(アプリの登録で作ったもの)。設定画面で別の ID も入れられる
-const MS_BUILTIN_CLIENT_ID = process.env.MS_OAUTH_CLIENT_ID !== undefined ? process.env.MS_OAUTH_CLIENT_ID : '';
+// (アプリの登録の ID は秘密ではない。シークレットは無く、戻り先は利用者の PC の localhost に限られる)
+const MS_BUILTIN_CLIENT_ID = process.env.MS_OAUTH_CLIENT_ID !== undefined ? process.env.MS_OAUTH_CLIENT_ID : 'eca40b31-9d08-4e52-92af-29f607cb3db8';
 const MS_HOST_RE = /(^|\.)(office365\.com|outlook\.com|hotmail\.com|live\.com)$/i;
 const MS_RT_PROMOTE_MS = Number(process.env.MS_RT_PROMOTE_MS) || 7 * 24 * 3600 * 1000; // 新しい更新トークンを鍵(pass)へ移す間隔
 const OAUTH_PROVIDERS = ['google', 'microsoft'];
