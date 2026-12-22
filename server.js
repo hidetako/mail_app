@@ -4259,6 +4259,7 @@ app.get('/api/config', (req, res) => {
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
     version: APP_VERSION, // 動作中のバージョン(更新の反映確認用)
+    update: readUpdateStatus(), // 新しい版があるか(右下の版数に「最新版 / クリックで更新」を最初から出すため)
     // 本体が起動するたびに変わる印。別ウィンドウ(メール表示・作成)は開いたときの印を持っておき、
     // Chrome が前回の窓を開き直したもの(残りもの)かどうかを見分ける
     bootId: BOOT_ID,

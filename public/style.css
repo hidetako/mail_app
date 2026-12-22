@@ -739,6 +739,10 @@ body.dark .mail-body a { color: #6ea8ff; }
 #app-version { margin-left: auto; background: none; border: none; padding: 0 2px; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; }
 #app-version:hover { color: var(--accent-text, #1a5fb4); }
 #app-version:disabled { cursor: progress; text-decoration: none; }
+/* 新しい版があるとき: 赤地に白い字で目立たせる(押すと更新する) */
+#app-version.update-available { background: #c62828; color: #fff; font-weight: bold; text-decoration: none; padding: 1px 8px; border-radius: 4px; }
+#app-version.update-available:hover { background: #a61b1b; color: #fff; }
+#app-version.update-available:disabled { background: none; color: inherit; font-weight: normal; padding: 0 2px; }
 #compose-open {
   color: var(--accent);
   cursor: pointer;

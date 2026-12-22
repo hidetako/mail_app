@@ -6448,10 +6448,21 @@ async function imapCheck(fn) {
         /新しい版 v9\.9\.9-test/.test(updText) && updText.includes(verOnly) && /今すぐ更新して立ち上げ直す/.test(updText),
         `上部に「新しい版 v○」と現在の版、「今すぐ更新」ボタンが出る (実際: ${updText.replace(/\s+/g, ' ').slice(0, 100)})`
       );
+      // 右下の版数: 新しい版があるあいだは「いまの版 (クリックで更新)」を赤地に白い字で出す
+      const ver91 = await page.$eval('#app-version', (el) => {
+        const cs = getComputedStyle(el);
+        return { text: el.textContent, bg: cs.backgroundColor, color: cs.color, title: el.title };
+      });
+      assert(
+        ver91.text === `${verText} (クリックで更新)` && ver91.bg === 'rgb(198, 40, 40)' && ver91.color === 'rgb(255, 255, 255)' && /新しい版 v9\.9\.9-test/.test(ver91.title),
+        `新しい版があるとき、右下の版数は「いまの版 (クリックで更新)」を赤地に白い字で出す (実際: ${JSON.stringify(ver91).slice(0, 150)})`
+      );
+      await page.screenshot({ path: path.join(SHOT_DIR, '91-version-update.png') });
       await page.click('#update-banner-later');
       await page.evaluate(() => refreshHealth());
       await new Promise((r) => setTimeout(r, 500));
       assert(await page.$eval('#update-banner', (el) => el.hidden), '「あとで」を押すと同じ版のうちは出てこない');
+      assert((await page.textContent('#app-version')) === `${verText} (クリックで更新)`, '「あとで」にしても、右下の版数は「クリックで更新」のまま(あとから押して更新できる)');
       // 設定画面の「同期の状況」にも版数つきで出る
       await page.click('#settings-btn');
       await page.waitForSelector('#settings-dialog[open]');
@@ -6460,6 +6471,20 @@ async function imapCheck(fn) {
       await page.click('#settings-dialog .cancel');
       // 新しい版が無い(最新版)ときも「いま更新を確認する」ボタンがあり、1時間ごとの確認を待たずに確かめられる
       fs.writeFileSync(updPath, JSON.stringify({ available: false, availableVersion: '', checkedAt: Date.now() }));
+      await page.evaluate(() => refreshHealth());
+      const ver91l = await page.$eval('#app-version', (el) => ({ text: el.textContent, bg: getComputedStyle(el).backgroundColor, cls: el.className }));
+      assert(ver91l.text === `${verText} (最新版)` && ver91l.bg !== 'rgb(198, 40, 40)' && !/update-available/.test(ver91l.cls), `最新版と確かめられているときは「いまの版 (最新版)」と出す(赤くしない) (実際: ${JSON.stringify(ver91l)})`);
+      await page.screenshot({ path: path.join(SHOT_DIR, '91-version-latest.png') });
+      // 読み込み直した直後から出る(最初の確認を待たない)
+      await page.reload();
+      await page.waitForFunction(() => /最新版/.test(document.querySelector('#app-version')?.textContent || ''), null, { timeout: 10000 }).catch(() => {});
+      assert((await page.textContent('#app-version')) === `${verText} (最新版)`, '画面を開いた直後から「(最新版)」が出る');
+      // 確かめられなかったとき(失敗)は、最新かどうか分からないので版数だけ
+      fs.writeFileSync(updPath, JSON.stringify({ available: null, error: 'network', checkedAt: Date.now() }));
+      await page.evaluate(() => refreshHealth());
+      assert((await page.textContent('#app-version')) === verText, '更新を確かめられなかったときは、版数だけを出す(「最新版」とは出さない)');
+      fs.writeFileSync(updPath, JSON.stringify({ available: false, availableVersion: '', checkedAt: Date.now() }));
+      await page.evaluate(() => refreshHealth());
       await page.click('#settings-btn');
       await page.waitForSelector('#settings-dialog[open]');
       await page.waitForFunction(() => document.querySelector('#update-check-btn'), null, { timeout: 10000 });
@@ -6479,7 +6504,7 @@ async function imapCheck(fn) {
         await page.waitForFunction(() => /^v\d/.test(document.querySelector('#app-version')?.textContent || ''), null, { timeout: 5000 });
         versionRestored = true;
       } catch {}
-      assert(versionRestored, `確認が終わると右下の表示は「更新しています…」のままにならず版数に戻る (実際: ${await page.textContent('#app-version')})`);
+      assert(versionRestored && (await page.textContent('#app-version')) === `${verText} (最新版)`, `確認が終わると右下の表示は「更新しています…」のままにならず版数に戻る (実際: ${await page.textContent('#app-version')})`);
     } finally {
       if (updBackup) fs.writeFileSync(updPath, updBackup);
       else fs.rmSync(updPath, { force: true });

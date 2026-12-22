@@ -3045,6 +3045,7 @@ async function refreshHealth() {
   }
   state.update = h.update || null;
   renderUpdateBanner();
+  renderVersionLabel();
   state.join = h.join || null;
   renderJoinBanner();
   // 本体が新しい版に入れ替わっていたら(深夜の更新・アイコンの押し直し・他の窓からの「今すぐ更新」)、
@@ -3179,6 +3180,26 @@ function renderJoinBanner() {
 }
 
 const updateDismissed = new Set(); // 「あとで」にした版(同じ版のうちは出さない)
+
+// 右下の版数の表示。いまの版が最新かどうかを、版数と並べて出す
+//  - 新しい版がある: 「v1.14.93 (クリックで更新)」を赤地に白い字で(押すと、その場で更新する)
+//  - 最新版と確かめられている: 「v1.14.95 (最新版)」
+//  - まだ確かめていない・確かめられなかった: 版数だけ(最新かどうか分からないのに「最新版」とは出さない)
+function renderVersionLabel() {
+  const el = $('#app-version');
+  if (!el || !state.versionText) return;
+  if (el.disabled) return; // 更新の途中(「更新しています…」を出している)は書き換えない
+  const u = state.update;
+  const newer = u?.available === true;
+  const latest = !newer && u?.available === false && Boolean(u.checkedAt) && !u.error;
+  el.textContent = `${state.versionText}${newer ? ' (クリックで更新)' : latest ? ' (最新版)' : ''}`;
+  el.classList.toggle('update-available', newer);
+  el.title = newer
+    ? `新しい版${u.availableVersion ? ` v${u.availableVersion}` : ''}があります。クリックすると、いま取り込んで立ち上げ直します(数十秒。設定やメールはそのまま残ります)`
+    : latest
+      ? '動作中のアプリのバージョン(最新版です)。クリックすると、いま新しい版があるか確かめ直します'
+      : '動作中のアプリのバージョン。クリックすると、いま新しい版があるか確かめ、あれば取り込んで立ち上げ直します';
+}
 
 // 新しい版があるときの画面上部の案内(設定を開かなくても気づけるように)
 function renderUpdateBanner() {
@@ -4926,6 +4947,7 @@ async function updateNow(btn) {
     updatingNow = false;
     btn.disabled = false;
     btn.textContent = label;
+    renderVersionLabel(); // (右下の版数: 確かめた結果(最新版 / 新しい版がある)で出し直す)
   };
   let updating = false; // 監視役が「更新した」と記録した(立ち上げ直し待ち)
   let installing = false; // 通常の更新ができず、インストーラーで入れ直している(数分かかる)
@@ -4952,6 +4974,7 @@ async function updateNow(btn) {
           if (su.result === 'updated' || su.result === 'installing') updating = true;
           else {
             clearInterval(poll);
+            if (st.update) state.update = st.update;
             restore();
             if (st.update) renderSyncStatus(st);
             toast(su.result === 'uptodate' ? `✅ すでに最新版です(v${su.version})` : `⚠️ 更新できませんでした: ${explainUpdateProblem(su.result, su.error)}`, { ms: 12000 });
@@ -6425,7 +6448,9 @@ async function init() {
   await reloadAiConfig();
   state.accounts = config.accounts;
   // 職員用の版は呼び名(例: 「安藤病院職員用」)を添える(メイン用と職員用のどちらが入っているか、ひと目で分かるように)
-  if (config.version) $('#app-version').textContent = `v${config.version}${config.edition === 'staff' ? ` ${config.editionLabel || '職員用'}` : ''}`;
+  state.versionText = config.version ? `v${config.version}${config.edition === 'staff' ? ` ${config.editionLabel || '職員用'}` : ''}` : '';
+  if (config.update) state.update = config.update; // (最新かどうかを、最初の表示から出す)
+  renderVersionLabel();
   state.loadedVersion = config.version || '';
   state.bootId = config.bootId || '';
   state.orgPresets = config.orgPresets || [];
