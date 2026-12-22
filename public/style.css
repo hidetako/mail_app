@@ -1070,6 +1070,36 @@ body[data-view="msgtab"] .mail-only, body[data-view="msgtab"] .abook-only { disp
 .html-banner label { display: flex; align-items: center; gap: 4px; margin: 0; }
 .text-fallback { white-space: pre-wrap; }
 
+/* 危険なメールの見分け: メールの上に出す注意の帯 */
+.mail-risk:empty { display: none; }
+.mail-risk {
+  margin: 12px 18px 0;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid #e0b100;
+  border-left-width: 5px;
+  background: #fff8db;
+  color: #4a3b00;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.mail-risk.risk-danger { border-color: #d92d20; background: #fdecea; color: #5c1410; }
+.mail-risk .risk-title { font-weight: 700; font-size: 14px; }
+.mail-risk ul { margin: 4px 0 6px; padding-left: 20px; }
+.mail-risk li { margin: 2px 0; overflow-wrap: anywhere; }
+.mail-risk .risk-advice { font-size: 12px; }
+.mail-risk .risk-trust-btn { margin-top: 8px; font-size: 12px; padding: 3px 10px; background: transparent; border: 1px solid currentColor; color: inherit; border-radius: 4px; cursor: pointer; opacity: 0.85; }
+.mail-risk .risk-trust-btn:hover { opacity: 1; }
+.html-banner.remote-blocked { margin-bottom: 8px; }
+/* 危険な種類の添付に付ける印 */
+.att-risk { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; white-space: nowrap; cursor: help; }
+.att-risk.risk-warn { background: #fff1b8; color: #6b5200; }
+.att-risk.risk-danger { background: #fbd5d0; color: #8a1c13; }
+body.dark .mail-risk { background: #3a3110; color: #f5e6a8; border-color: #a88600; }
+body.dark .mail-risk.risk-danger { background: #40161a; color: #ffd0cb; border-color: #d92d20; }
+body.dark .att-risk.risk-warn { background: #4a3f12; color: #f5e6a8; }
+body.dark .att-risk.risk-danger { background: #5a1d1f; color: #ffd0cb; }
+
 /* 添付ファイル */
 .attachment-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 .attachment-row a { color: var(--accent-text); }

@@ -5602,6 +5602,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         date: parsed.date,
         text: parsed.text || '',
         html: parsed.html || null,
+        ...riskHeadersOf(parsed.replyTo?.text, (parsed.headerLines || []).map((h) => h.line).join('\r\n')),
         attachments: (parsed.attachments || []).map((a) => ({
           filename: a.filename,
           size: a.size,
@@ -5696,6 +5697,7 @@ async function fetchImapBody(client, uid) {
     date: meta.envelope?.date,
     text: text || '',
     html: html || null,
+    ...riskHeadersOf(addressToText(meta.envelope?.replyTo), meta.headers ? meta.headers.toString('utf8') : ''),
     partFailed,
     attachments: st.attachments.map((a) => ({
       filename: a.filename,
@@ -5883,12 +5885,30 @@ async function downloadPartText(client, uid, info) {
 async function fetchStructure(client, uid) {
   for await (const m of client.fetch(
     String(uid),
-    { uid: true, envelope: true, bodyStructure: true },
+    // (headers: 危険なメールの見分けに使う、受信サーバーによる差出人の確認の結果。同じ問い合わせで一緒に取る)
+    { uid: true, envelope: true, bodyStructure: true, headers: ['authentication-results', 'received-spf'] },
     { uid: true }
   )) {
     return m;
   }
   return null;
+}
+
+// 危険なメールの見分け(public/mail-risk.js)に渡す材料: 返信先と、受信サーバーが付けた差出人の確認の結果。
+// どちらも、いちばん上(= 最後に受け取ったサーバーが付けたもの)だけを使う。下にあるものは送る側が書き足せる
+function riskHeadersOf(replyTo, rawHeaders) {
+  const out = {};
+  if (replyTo) out.replyTo = String(replyTo).slice(0, 500);
+  const text = String(rawHeaders || '').replace(/\r?\n[ \t]+/g, ' ');
+  const first = (name) => {
+    const m = text.match(new RegExp(`^${name}:[ \\t]*(.*)$`, 'im'));
+    return m ? m[1].trim().slice(0, 2000) : '';
+  };
+  const auth = first('authentication-results');
+  const spf = first('received-spf');
+  if (auth) out.authResults = auth;
+  if (spf) out.receivedSpf = spf;
+  return out;
 }
 
 async function parseFullMessage(account, uidParam, mailbox) {

@@ -225,6 +225,8 @@ jobs:
           pkill -f 'server\.js' || true
       - name: 起動の控えは、同時に何個の処理が取りに来ても 1 つだけが取れる
         run: node test/lock-race.js
+      - name: 危険なメールの見分け(なりすまし・偽のリンク・危険な添付)が正しく働く
+        run: node test/mail-risk.js
       - name: 起動しっぱなしでも新しい版を取り込んで立ち上げ直す
         run: node test/launcher-update.js
       - name: 通常の更新ができない PC でも、アプリ内の更新だけで入れ直せる(模擬)
