@@ -547,11 +547,13 @@ async function loadTabContent(tab) {
           </div>
         </div>
       </div>
+      <div class="mail-risk"></div>
       <div class="mail-body"></div>
       <div class="mail-attachments"></div>`;
     if (state.standalone === 'msg') {
       document.title = `${msg.subject || '(件名なし)'} - シンプル同期メール`;
     }
+    renderRiskBanner(box.querySelector('.mail-risk'), msg, () => renderMailBody(box.querySelector('.mail-body'), msg));
     renderMailBody(box.querySelector('.mail-body'), msg);
     renderAttachments(box.querySelector('.mail-attachments'), msg, tab.accId, tab.mailbox);
     const tabAddAll = box.querySelector('.add-all-btn');
@@ -1037,19 +1039,134 @@ function senderAvatarHtml(fromText) {
 // URL とメールアドレスにマッチ(split の捕捉グループとして使う)
 const LINK_RE = /(https?:\/\/[^\s<>"']+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})/g;
 
-// リンクを開く(mailto はこのアプリの作成画面で開く)
-function openLink(href) {
+// ---- 危険なメールの見分け(なりすまし・行き先を偽ったリンク・危険な添付) ----
+// 判断は public/mail-risk.js(外部とは通信しない)。ここは、その結果を画面に出す・開く前に確かめる部分
+
+// そのメールの見分けの結果 { level: '' | 'warn' | 'danger', reasons: [{level, code, text}] }(メールごとに 1 回だけ計算)
+function mailRiskOf(msg) {
+  if (!msg) return { level: '', reasons: [] };
+  if (msg._risk) return msg._risk;
+  let links;
+  let passwordForm;
+  if (msg.html) {
+    // DOMParser は読み取るだけ(スクリプトは動かず、画像も読み込まれない)
+    try {
+      const doc = new DOMParser().parseFromString(msg.html, 'text/html');
+      links = [...doc.querySelectorAll('a[href], area[href]')].slice(0, 2000).map((a) => ({ href: a.getAttribute('href') || '', text: a.textContent || '' }));
+      passwordForm = Boolean(doc.querySelector('input[type="password" i]'));
+    } catch {}
+  } else {
+    links = (String(msg.text || '').match(/https?:\/\/[^\s<>"']+/g) || []).slice(0, 2000).map((u) => ({ href: u, text: u }));
+    passwordForm = false;
+  }
+  const sender = extractEmail(msg.from).toLowerCase();
+  let risk = { level: '', reasons: [] };
+  try {
+    risk = MailRisk.analyze(msg, {
+      ownDomains: state.accounts.map((a) => String(a.email || a.user || '').split('@')[1]).filter(Boolean),
+      knownSender: Boolean(sender) && state.contacts.some((c) => String(c.email || '').toLowerCase() === sender),
+      links,
+      passwordForm,
+    });
+  } catch {}
+  // 「この差出人では出さない」にした相手: 注意(黄色)のうち、メールの書き方から来るものは出さない。
+  // 危険(赤)と、受信サーバーが差出人を確認できていないという注意は、相手を信用していても出す(その名前をかたった別人かもしれないため)
+  risk.canTrust = false;
+  if (risk.level === 'warn' && sender) {
+    const keep = risk.reasons.filter((r) => RISK_ALWAYS_SHOWN.has(r.code));
+    if ((state.ui.riskTrusted || []).includes(sender)) {
+      risk = { level: keep.length ? 'warn' : '', reasons: keep, canTrust: false };
+    } else {
+      risk.canTrust = keep.length < risk.reasons.length;
+    }
+  }
+  Object.defineProperty(msg, '_risk', { value: risk, enumerable: false, configurable: true }); // (下書きや転送に写らないように、数えない項目として持つ)
+  return risk;
+}
+const RISK_ALWAYS_SHOWN = new Set(['dmarc-fail', 'spf-fail']);
+
+// メールの上に、注意の帯を出す(問題が無ければ何も出さない)。
+// rerender: 「この差出人では出さない」を押した後に、本文を描き直す処理
+function renderRiskBanner(el, msg, rerender) {
+  if (!el) return;
+  const risk = mailRiskOf(msg);
+  el.innerHTML = '';
+  el.className = 'mail-risk';
+  if (!risk.level) return;
+  el.classList.add(risk.level === 'danger' ? 'risk-danger' : 'risk-warn');
+  const title = document.createElement('div');
+  title.className = 'risk-title';
+  title.textContent = risk.level === 'danger' ? '🚨 このメールは危険な可能性が高いです' : '⚠️ このメールには注意が必要です';
+  const list = document.createElement('ul');
+  for (const r of risk.reasons.slice(0, 6)) {
+    const li = document.createElement('li');
+    li.textContent = r.text;
+    list.appendChild(li);
+  }
+  const advice = document.createElement('div');
+  advice.className = 'risk-advice';
+  advice.textContent =
+    risk.level === 'danger'
+      ? '心当たりがあっても、リンクを押す・添付を開く・返信する前に、電話など別の方法で相手に確かめてください。パスワードや個人情報は入力しないでください。'
+      : '心当たりのないメールなら、リンクや添付は開かないでください。迷ったら、電話など別の方法で相手に確かめてください。';
+  el.append(title, list, advice);
+  // 注意(黄色)だけのとき: よく知っている相手なら、今後は出さないようにできる(この PC の設定)
+  if (risk.canTrust) {
+    const sender = extractEmail(msg.from).toLowerCase();
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'risk-trust-btn';
+    btn.textContent = `${sender} からのメールでは、この注意を出さない`;
+    btn.title = 'よく知っている相手のメールで毎回出るときに。危険(赤)の知らせと、差出人を確認できないという注意は、これを押しても出ます';
+    btn.onclick = () => {
+      if (!confirm(`${sender} からのメールでは、今後この注意を出しません。\n\nよく知っている相手で、このメールにも心当たりがある場合だけ押してください。よろしいですか?`)) return;
+      state.ui.riskTrusted = [...new Set([...(state.ui.riskTrusted || []), sender])].slice(-500);
+      saveUi();
+      delete msg._risk;
+      renderRiskBanner(el, msg, rerender);
+      if (rerender) rerender();
+    };
+    el.appendChild(btn);
+  }
+}
+
+// リンクを開く(mailto はこのアプリの作成画面で開く)。
+// ctx: { text: メールに表示されていた文字, risk: そのメールの見分けの結果 }
+// 行き先に問題があるリンクと、注意の出ているメールのリンクは、本当の行き先を見せて確かめてから開く
+function openLink(href, ctx = {}) {
   if (/^mailto:/i.test(href)) {
     const to = decodeURIComponent(href.slice(7).split('?')[0]);
     openCompose({ to });
     return;
   }
-  if (/^https?:/i.test(href)) window.open(href, '_blank', 'noopener');
+  let found = null;
+  try {
+    found = MailRisk.checkLink(href, ctx.text || '');
+  } catch {}
+  if (found && found.block) {
+    toast('⚠️ このリンクは Web ページではないため、開きません(開くとプログラムが動くことがあります)', { ms: 8000 });
+    return;
+  }
+  if (!/^https?:/i.test(href)) return;
+  if (found || ctx.risk?.level) {
+    let host = '';
+    try {
+      host = new URL(href).hostname;
+    } catch {}
+    const lines = ['このリンクを開きますか?', '', `行き先: ${host || href}`];
+    if (found?.shown) lines.push(`(メールの表示: ${found.shown})`);
+    lines.push('');
+    if (found) lines.push(`⚠ ${found.text}`);
+    else lines.push('⚠ このメールには注意が出ています。');
+    lines.push('心当たりがなければ開かないでください。');
+    if (!confirm(lines.join('\n'))) return;
+  }
+  window.open(href, '_blank', 'noopener');
 }
 
 // テキスト本文の URL・メールアドレスをクリックできるリンクにする
 // (innerHTML は使わず DOM を組み立てる = 本文の HTML が実行されることはない)
-function linkifyInto(container, text) {
+function linkifyInto(container, text, ctx = {}) {
   container.innerHTML = '';
   for (const part of String(text || '').split(LINK_RE)) {
     if (!part) continue;
@@ -1062,6 +1179,10 @@ function linkifyInto(container, text) {
       a.textContent = url;
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
+      a.onclick = (e) => {
+        e.preventDefault(); // 行き先を確かめてから開く(問題が無ければ、そのまま開く)
+        openLink(url, { text: url, risk: ctx.risk });
+      };
       container.appendChild(a);
       if (tail) container.appendChild(document.createTextNode(tail));
     } else if (/^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$/.test(part)) {
@@ -1079,15 +1200,34 @@ function linkifyInto(container, text) {
   }
 }
 
+// HTML メールに「外部のものを読み込まない」決まり(CSP)を付ける。メールの中に埋め込まれた画像(data:)は出る
+function withRemoteBlocked(html) {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:">`;
+  const src = String(html || '');
+  // (決まりは <head> の中に置く。<head> が無ければ <html> の直後、どちらも無ければ先頭)
+  if (/<head[^>]*>/i.test(src)) return src.replace(/<head[^>]*>/i, (m) => m + meta);
+  if (/<html[^>]*>/i.test(src)) return src.replace(/<html[^>]*>/i, (m) => `${m}<head>${meta}</head>`);
+  return meta + src;
+}
+
 // 本文表示。HTMLメールは確認してから表示(「常にHTMLで表示」も選べる)
 function renderMailBody(container, msg) {
-  const showHtml = () => {
+  const risk = mailRiskOf(msg);
+  // 注意の出ているメールは、外部の画像などを読み込まない(開いたことが相手に伝わる・偽の画面を見せられる、を防ぐ)
+  const showHtml = (blockRemote = Boolean(risk.level)) => {
     container.innerHTML = '';
+    if (blockRemote) {
+      const bar = document.createElement('div');
+      bar.className = 'html-banner remote-blocked';
+      bar.innerHTML = '🛡 安全のため、外部の画像は読み込んでいません <button type="button" class="load-remote-btn">画像を読み込む</button>';
+      bar.querySelector('.load-remote-btn').onclick = () => showHtml(false);
+      container.appendChild(bar);
+    }
     const iframe = document.createElement('iframe');
     // allow-same-origin は高さの自動調整(中身の計測)のために必要。
     // allow-scripts は付けないのでスクリプトは実行されない
     iframe.setAttribute('sandbox', 'allow-same-origin');
-    iframe.srcdoc = msg.html;
+    iframe.srcdoc = blockRemote ? withRemoteBlocked(msg.html) : msg.html;
     // 中身の高さに合わせて iframe を伸ばす(画像の読み込みでも再計測)
     const fit = () => {
       try {
@@ -1106,12 +1246,17 @@ function renderMailBody(container, msg) {
         for (const img of iframe.contentDocument.querySelectorAll('img')) {
           img.addEventListener('load', fit);
         }
+        // リンクにマウスを乗せると、本当の行き先が出る(アプリの窓にはアドレスの表示が無いため)
+        for (const a of iframe.contentDocument.querySelectorAll('a[href]')) {
+          const href = a.getAttribute('href') || '';
+          if (/^https?:/i.test(href)) a.title = `行き先: ${href}`;
+        }
         // 本文内のリンクは新しいタブで開く(サンドボックス内では開けないため親側で開く)
         iframe.contentDocument.addEventListener('click', (e) => {
-          const a = e.target.closest && e.target.closest('a[href]');
+          const a = e.target.closest && e.target.closest('a[href], area[href]');
           if (!a) return;
           e.preventDefault();
-          openLink(a.getAttribute('href') || '');
+          openLink(a.getAttribute('href') || '', { text: a.textContent || '', risk });
         });
       } catch {}
       setTimeout(fit, 300);
@@ -1120,23 +1265,29 @@ function renderMailBody(container, msg) {
     container.appendChild(iframe);
   };
   if (!msg.html) {
-    linkifyInto(container, msg.text); // URL・メールアドレスをリンク化
+    linkifyInto(container, msg.text, { risk }); // URL・メールアドレスをリンク化
     return;
   }
-  if (state.ui.alwaysHtml) {
+  // 注意の出ているメールは、「常にHTMLで表示」でも、まず文字だけで見せる
+  if (state.ui.alwaysHtml && !risk.level) {
     showHtml();
     return;
   }
   container.innerHTML = `
     <div class="html-banner">
-      🌐 HTML形式のメールです(画像などは表示時に読み込まれます)
+      ${
+        risk.level
+          ? '🌐 HTML形式のメールです。注意が出ているため、まず文字だけで表示しています'
+          : '🌐 HTML形式のメールです(画像などは表示時に読み込まれます)'
+      }
       <button type="button" class="show-html-btn">HTMLで表示</button>
-      <label><input type="checkbox" class="always-html"> 今後は常にHTMLで表示</label>
+      <label${risk.level ? ' hidden' : ''}><input type="checkbox" class="always-html"> 今後は常にHTMLで表示</label>
     </div>
     <div class="text-fallback"></div>`;
   linkifyInto(
     container.querySelector('.text-fallback'),
-    msg.text || '(テキスト版はありません。「HTMLで表示」を押してください)'
+    msg.text || '(テキスト版はありません。「HTMLで表示」を押してください)',
+    { risk }
   );
   container.querySelector('.show-html-btn').onclick = () => {
     if (container.querySelector('.always-html').checked) {
@@ -1186,8 +1337,34 @@ function progressText(received, total) {
 // 添付ファイルを保存する。ブラウザ任せにせず、取得してから名前を付けて保存する
 // (サーバーが指定した日本語のファイル名を解釈できないブラウザがあり、
 //  「download」という拡張子なしのファイルになってしまうため)
-async function saveAttachment(url, filename, statusEl) {
+// 危険な種類のファイルは、保存する前に確かめる。名前と種類で分かるものは取得の前に、
+// 中身を見ないと分からないもの(名前を偽ったプログラム・ZIP の中身・パスワード付き ZIP)は取得の後に
+function confirmRiskySave(found) {
+  if (!found) return true;
+  return confirm(
+    [
+      found.level === 'danger' ? '🚨 危険な可能性が高いファイルです' : '⚠️ 注意が必要なファイルです',
+      '',
+      found.text,
+      '',
+      '送り主に電話などで確かめるまで、保存しないことをおすすめします。',
+      'それでも保存しますか?',
+    ].join('\n')
+  );
+}
+async function saveAttachment(url, filename, statusEl, opts = {}) {
   if (statusEl && statusEl.dataset.busy) return; // 二重クリック防止
+  let named = opts.risk || null;
+  try {
+    if (!named && !opts.skipNameCheck) named = MailRisk.checkAttachment({ filename, contentType: opts.contentType });
+  } catch {}
+  if (!confirmRiskySave(named)) {
+    if (statusEl) {
+      statusEl.textContent = ' 保存をやめました';
+      setTimeout(() => (statusEl.textContent = ''), 4000);
+    }
+    return;
+  }
   if (statusEl) {
     statusEl.dataset.busy = '1';
     statusEl.textContent = ' 取得中…';
@@ -1196,6 +1373,18 @@ async function saveAttachment(url, filename, statusEl) {
     const blob = await fetchBlobWithProgress(url, null, (received, total) => {
       if (statusEl) statusEl.textContent = ` ${progressText(received, total)}`;
     });
+    // 中身を調べる(名前ですでに確かめたものは聞き直さない)
+    if (!named) {
+      let inside = null;
+      try {
+        const part = blob.size <= 64 * 1024 * 1024 ? blob : blob.slice(0, 4096);
+        inside = MailRisk.checkAttachmentBytes(new Uint8Array(await part.arrayBuffer()), filename);
+      } catch {}
+      if (!confirmRiskySave(inside)) {
+        if (statusEl) statusEl.textContent = ' 保存をやめました';
+        return;
+      }
+    }
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = objUrl;
@@ -1315,10 +1504,14 @@ function renderAttachments(container, msg, accId, mailbox) {
     const zipLink = all.querySelector('a');
     zipLink.onclick = (e) => {
       e.preventDefault();
+      // まとめて保存するときも、危険な種類の添付が入っていれば先に確かめる(危険なものを先に見せる)
+      const risky = msg.attachments.map((x) => MailRisk.checkAttachment(x)).filter(Boolean);
+      const worst = risky.find((r) => r.level === 'danger') || risky[0] || null;
       saveAttachment(
         zipUrl,
         `${(msg.subject || 'attachments').slice(0, 40)}.zip`,
-        all.querySelector('.att-status')
+        all.querySelector('.att-status'),
+        { risk: worst, skipNameCheck: true }
       );
     };
     box.appendChild(all);
@@ -1346,6 +1539,15 @@ function renderAttachments(container, msg, accId, mailbox) {
       }`;
     const link = row.querySelector('a');
     const status = row.querySelector('.att-status');
+    // 危険な種類の添付には印を付ける(マウスを乗せると理由が出る。保存の前にも確かめる)
+    const attRisk = MailRisk.checkAttachment(a);
+    if (attRisk) {
+      const mark = document.createElement('span');
+      mark.className = `att-risk ${attRisk.level === 'danger' ? 'risk-danger' : 'risk-warn'}`;
+      mark.textContent = attRisk.level === 'danger' ? '🚨 危険' : '⚠️ 注意';
+      mark.title = attRisk.text;
+      link.after(mark);
+    }
     // このPCで「アプリで開く」が設定されている種類のファイルは、名前のクリックでそのアプリが開く。
     // 保存したいときのために「⬇ 保存」も横に出す
     const ext = (name.split('.').pop() || '').toLowerCase();
@@ -1398,13 +1600,13 @@ function renderAttachments(container, msg, accId, mailbox) {
       save.textContent = '⬇ 保存';
       save.onclick = (e) => {
         e.preventDefault();
-        saveAttachment(url, name || 'attachment', status);
+        saveAttachment(url, name || 'attachment', status, { contentType: ctype });
       };
       status.before(save);
     } else {
       link.onclick = (e) => {
         e.preventDefault(); // 画面が添付ファイルに切り替わってしまわないように
-        saveAttachment(url, name || 'attachment', status);
+        saveAttachment(url, name || 'attachment', status, { contentType: ctype });
       };
     }
     const btn = row.querySelector('.att-preview-btn');
@@ -2503,9 +2705,11 @@ async function openMessage(msgMeta, rowEl) {
           </div>
         </div>
       </div>
+      <div class="mail-risk"></div>
       <div class="mail-body"></div>
       <div class="mail-attachments"></div>`;
 
+    renderRiskBanner(view.querySelector('.mail-risk'), msg, () => renderMailBody(view.querySelector('.mail-body'), msg));
     renderMailBody(view.querySelector('.mail-body'), msg);
     renderAttachments(view.querySelector('.mail-attachments'), msg, accId, mailbox);
 

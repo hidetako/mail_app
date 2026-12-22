@@ -7815,6 +7815,277 @@ async function imapCheck(fn) {
       await page.click('#settings-dialog .cancel');
     }
 
+    console.log('== 108. 危険なメールの見分け: なりすまし・偽のリンク・危険な添付を知らせ、開く前に確かめる ==');
+    {
+      // 外部の画像(開いたことが相手に伝わる仕掛け)の代わり: 読み込まれた回数を数える
+      let trackHits = 0;
+      const tracker = http.createServer((req, res) => {
+        trackHits++;
+        res.writeHead(200, { 'Content-Type': 'image/gif' });
+        res.end(Buffer.from('R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==', 'base64'));
+      });
+      await new Promise((r) => tracker.listen(3967, '127.0.0.1', r));
+      try {
+        const acc108 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+        const b64 = (buf) => Buffer.from(buf).toString('base64');
+        const { buildZip } = require(path.join(ROOT, 'lib/zip.js'));
+        const att = (name, type, buf) => [
+          '--b108',
+          `Content-Type: ${type}; name="=?UTF-8?B?${b64(name)}?="`,
+          'Content-Transfer-Encoding: base64',
+          `Content-Disposition: attachment; filename="=?UTF-8?B?${b64(name)}?="`,
+          '',
+          b64(buf),
+        ];
+        const htmlA =
+          '<html><head><title>x</title></head><body><p>お客様の口座を確認してください</p>' +
+          '<p><a id="fake" href="https://evil.example/login">https://www.bank-example.co.jp/login</a></p>' +
+          '<p><a id="js" href="javascript:alert(1)">こちら</a></p>' +
+          '<img src="http://127.0.0.1:3967/track.gif" width="1" height="1">' +
+          '<form><input type="password" name="pw"></form></body></html>';
+        await imapCheck(async (client) => {
+          // A: 表示名に別のアドレス・返信先がフリーメール・表示と行き先の違うリンク・パスワードの入力欄・外部の画像
+          await client.append('INBOX', [
+            'From: "support@bank-example.co.jp" <x9@evil.example>',
+            `To: ${USER}`,
+            'Reply-To: helper.bank@gmail.com',
+            'Authentication-Results: mx.test.example; spf=fail smtp.mailfrom=evil.example; dkim=none; dmarc=fail header.from=evil.example',
+            'Authentication-Results: forged.example; dmarc=pass',
+            'Subject: 108 phishing',
+            'MIME-Version: 1.0',
+            'Content-Type: multipart/alternative; boundary="a108"',
+            '',
+            '--a108',
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            'お客様の口座を確認してください https://203.0.113.9/login',
+            '--a108',
+            'Content-Type: text/html; charset=utf-8',
+            '',
+            htmlA,
+            '--a108--',
+            '',
+          ].join('\r\n'));
+          // B: 危険な添付(文書に見せかけたプログラム・中にスクリプトの入った ZIP・中身がプログラムの「PDF」)と、ふつうの PDF
+          await client.append('INBOX', [
+            'From: Keiri <keiri@partner-example.co.jp>',
+            `To: ${USER}`,
+            'Subject: 108 attachments',
+            'MIME-Version: 1.0',
+            'Content-Type: multipart/mixed; boundary="b108"',
+            '',
+            '--b108',
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            '請求書を送ります',
+            ...att('請求書.pdf.exe', 'application/octet-stream', Buffer.from('MZ\x90\x00dummy')),
+            ...att('資料.zip', 'application/zip', buildZip([{ name: 'readme.txt', data: Buffer.from('x') }, { name: 'invoice.js', data: Buffer.from('WScript.Echo(1)') }])),
+            ...att('disguised.pdf', 'application/pdf', Buffer.from('MZ\x90\x00\x03\x00\x00\x00not a pdf')),
+            ...att('議事録.pdf', 'application/pdf', Buffer.from('%PDF-1.4\n%%EOF\n')),
+            '--b108--',
+            '',
+          ].join('\r\n'));
+          // C: 問題のないメール(表示と行き先は同じ組織。受信サーバーの確認も通っている)
+          await client.append('INBOX', [
+            'From: Taro <taro@partner-example.co.jp>',
+            `To: ${USER}`,
+            'Authentication-Results: mx.test.example; spf=pass; dkim=pass; dmarc=pass',
+            'Subject: 108 clean',
+            'MIME-Version: 1.0',
+            'Content-Type: text/html; charset=utf-8',
+            '',
+            '<html><body><p><a id="ok" href="https://shop.partner-example.co.jp/x">https://www.partner-example.co.jp/x</a></p></body></html>',
+          ].join('\r\n'));
+          // E: 配信サービス経由のお知らせ(表示は店の URL、行き先は配信サービス。正しいメールでもよくある形)
+          await client.append('INBOX', [
+            'From: Shop News <news@shop-example.com>',
+            `To: ${USER}`,
+            'Authentication-Results: mx.test.example; spf=pass; dkim=pass; dmarc=pass',
+            'Subject: 108 newsletter',
+            'MIME-Version: 1.0',
+            'Content-Type: text/html; charset=utf-8',
+            '',
+            '<html><body><p>新商品のお知らせ <a id="trk" href="https://click.mailer-example.net/c/123">https://www.shop-example.com/new</a></p></body></html>',
+          ].join('\r\n'));
+          // D: 自分たちと同じドメインを名乗り、受信サーバーが確認できていないメール
+          await client.append('INBOX', [
+            `From: Jimucho <boss@${USER.split('@')[1]}>`,
+            `To: ${USER}`,
+            'Authentication-Results: mx.test.example; spf=softfail smtp.mailfrom=evil.example; dkim=none',
+            'Subject: 108 own domain',
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            '至急、振込をお願いします',
+          ].join('\r\n'));
+        });
+        const list108 = await httpJson(APP_PORT, `/api/messages?account=${acc108.id}&mailbox=INBOX`);
+        const uidOf = (subj) => list108.messages.find((m) => m.subject === subj)?.uid;
+        const msgA = await httpJson(APP_PORT, `/api/messages/${uidOf('108 phishing')}?account=${acc108.id}&mailbox=INBOX`);
+        assert(/helper\.bank@gmail\.com/.test(msgA.replyTo || '') && /^mx\.test\.example;/.test(msgA.authResults || '') && !/forged/.test(msgA.authResults || ''),
+          `本体は返信先と、いちばん上の「差出人の確認の結果」だけを画面へ渡す (実際: ${msgA.replyTo} / ${String(msgA.authResults).slice(0, 40)})`);
+
+        // 画面: 確認の窓(confirm)と、新しいタブ(window.open)を記録に置き換える
+        await page.evaluate(() => {
+          window.__c108 = { confirms: [], opens: [], answer: false, origConfirm: window.confirm, origOpen: window.open, origAlways: state.ui.alwaysHtml };
+          window.confirm = (m) => (window.__c108.confirms.push(String(m)), window.__c108.answer);
+          window.open = (u) => (window.__c108.opens.push(String(u)), null);
+          state.ui.alwaysHtml = true; // 「常にHTMLで表示」にしてあっても、注意の出るメールは文字から見せる
+        });
+        const c108 = () => page.evaluate(() => ({ confirms: window.__c108.confirms.slice(), opens: window.__c108.opens.slice() }));
+        const answer = (v) => page.evaluate((x) => { window.__c108.answer = x; window.__c108.confirms.length = 0; window.__c108.opens.length = 0; }, v);
+        await page.evaluate((id) => selectAccount(id), acc108.id);
+        const openBySubject = async (subj) => {
+          await page.waitForSelector(`#list-items tr:has-text("${subj}")`, { timeout: 15000 });
+          await page.click(`#list-items tr:has-text("${subj}")`);
+          await page.waitForFunction((t) => document.querySelector('#preview-pane .mail-header h2')?.textContent === t, subj, { timeout: 15000 });
+        };
+
+        // ---- A: なりすまし + 偽のリンク ----
+        await openBySubject('108 phishing');
+        const bannerA = await page.evaluate(() => ({
+          cls: document.querySelector('#preview-pane .mail-risk').className,
+          text: document.querySelector('#preview-pane .mail-risk').textContent,
+          textFirst: Boolean(document.querySelector('#preview-pane .show-html-btn')) && !document.querySelector('#preview-pane .mail-body iframe'),
+          alwaysHidden: document.querySelector('#preview-pane .always-html')?.closest('label')?.hidden,
+        }));
+        assert(/risk-danger/.test(bannerA.cls) && /危険な可能性が高い/.test(bannerA.text), `なりすましのメールを開くと、いちばん上に「危険」の帯が出る (実際: ${bannerA.cls})`);
+        assert(/support@bank-example\.co\.jp/.test(bannerA.text) && /x9@evil\.example/.test(bannerA.text), '表示名に書かれたアドレスと、実際のアドレスの違いを示す');
+        assert(/helper\.bank@gmail\.com/.test(bannerA.text), '返信がフリーメールに届くことを示す');
+        assert(/表示は「www\.bank-example\.co\.jp」/.test(bannerA.text) && /evil\.example/.test(bannerA.text), '表示と行き先の違うリンクがあることを示す');
+        assert(/パスワードを入力させる欄/.test(bannerA.text), 'パスワードの入力欄があることを示す');
+        assert(bannerA.textFirst && bannerA.alwaysHidden === true, '「常にHTMLで表示」でも、注意の出るメールはまず文字だけで見せる');
+        await page.screenshot({ path: path.join(SHOT_DIR, '108-risk-banner.png') });
+        // 文字だけの表示のリンク(名前のない接続先): 確かめてから開く。「いいえ」なら開かない
+        await answer(false);
+        await page.click('#preview-pane .text-fallback a');
+        let rec = await c108();
+        assert(rec.confirms.length === 1 && /行き先: 203\.0\.113\.9/.test(rec.confirms[0]) && rec.opens.length === 0, `リンクを押すと本当の行き先を見せて確かめ、「いいえ」なら開かない (実際: ${rec.confirms[0]?.slice(0, 60)})`);
+        // HTML で表示: 外部の画像は読み込まない
+        trackHits = 0;
+        await page.click('#preview-pane .show-html-btn');
+        await page.waitForSelector('#preview-pane .mail-body iframe');
+        const frameA = page.frameLocator('#preview-pane .mail-body iframe');
+        await frameA.locator('#fake').waitFor({ timeout: 10000 });
+        await page.waitForTimeout(700);
+        const htmlState = await page.evaluate(() => ({
+          bar: Boolean(document.querySelector('#preview-pane .remote-blocked')),
+          title: document.querySelector('#preview-pane .mail-body iframe').contentDocument.querySelector('#fake').title,
+        }));
+        assert(htmlState.bar && trackHits === 0, `注意の出るメールを HTML で表示しても、外部の画像は読み込まない (読み込み: ${trackHits} 回)`);
+        assert(htmlState.title === '行き先: https://evil.example/login', `リンクにマウスを乗せると本当の行き先が出る (実際: ${htmlState.title})`);
+        await answer(false);
+        await frameA.locator('#fake').click();
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /行き先: evil\.example/.test(rec.confirms[0]) && /メールの表示: www\.bank-example\.co\.jp/.test(rec.confirms[0]) && rec.opens.length === 0,
+          `偽のリンクは、表示と行き先の両方を見せて確かめる。「いいえ」なら開かない (実際: ${rec.confirms[0]?.replace(/\n/g, ' / ').slice(0, 90)})`);
+        await answer(true);
+        await frameA.locator('#fake').click();
+        rec = await c108();
+        assert(rec.confirms.length === 1 && rec.opens.length === 1 && rec.opens[0] === 'https://evil.example/login', '「はい」と答えたときだけ開く');
+        await answer(true);
+        await frameA.locator('#js').click();
+        rec = await c108();
+        assert(rec.opens.length === 0 && /Web ページではない/.test(await page.textContent('#toast')), 'Web ページではないリンク(javascript: など)は開かない');
+        await page.click('#preview-pane .load-remote-btn');
+        for (let i = 0; i < 30 && trackHits === 0; i++) await page.waitForTimeout(100);
+        assert(trackHits >= 1 && !(await page.$('#preview-pane .remote-blocked')), `「画像を読み込む」を押したときだけ、外部の画像を読み込む (読み込み: ${trackHits} 回)`);
+
+        // ---- B: 危険な添付 ----
+        await openBySubject('108 attachments');
+        const attB = await page.evaluate(() =>
+          [...document.querySelectorAll('#preview-pane .attachment-row')].map((r) => ({
+            name: r.querySelector('a:not(.zip-all)')?.textContent || 'zip-all',
+            mark: r.querySelector('.att-risk')?.className || '',
+            tip: r.querySelector('.att-risk')?.title || '',
+          }))
+        );
+        const rowOf = (n) => attB.find((x) => x.name === n) || {};
+        const bannerB = await page.textContent('#preview-pane .mail-risk');
+        assert(/risk-danger/.test(rowOf('請求書.pdf.exe').mark) && /文書に見せかけたプログラム/.test(rowOf('請求書.pdf.exe').tip) && !rowOf('議事録.pdf').mark && !rowOf('資料.zip').mark,
+          `文書に見せかけたプログラムの添付に「危険」の印が付き、ふつうの PDF には付かない (実際: ${JSON.stringify(attB.map((x) => [x.name, x.mark]))})`);
+        assert(/危険な可能性が高い/.test(bannerB) && /請求書\.pdf\.exe/.test(bannerB), '危険な添付のあるメールにも「危険」の帯が出る');
+        await page.screenshot({ path: path.join(SHOT_DIR, '108-risk-attachments.png') });
+        const clickAtt = async (name) => {
+          await page.evaluate((n) => {
+            const row = [...document.querySelectorAll('#preview-pane .attachment-row')].find((r) => r.querySelector('a:not(.zip-all)')?.textContent === n);
+            (row.querySelector('.att-save') || row.querySelector('a')).click();
+          }, name);
+        };
+        const statusOf = (name) => page.evaluate((n) => [...document.querySelectorAll('#preview-pane .attachment-row')].find((r) => r.querySelector('a:not(.zip-all)')?.textContent === n).querySelector('.att-status').textContent, name);
+        await answer(false);
+        await clickAtt('請求書.pdf.exe');
+        await page.waitForTimeout(300);
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /危険な可能性が高いファイル/.test(rec.confirms[0]) && /保存をやめました/.test(await statusOf('請求書.pdf.exe')), 'プログラムの添付は、保存の前に確かめる。「いいえ」なら保存しない');
+        await answer(false);
+        await clickAtt('資料.zip');
+        await page.waitForFunction((n) => /保存をやめました/.test([...document.querySelectorAll('#preview-pane .attachment-row')].find((r) => r.querySelector('a:not(.zip-all)')?.textContent === n)?.querySelector('.att-status').textContent || ''), '資料.zip', { timeout: 15000 }).catch(() => {});
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /プログラム\(invoice\.js\)/.test(rec.confirms[0]) && /保存をやめました/.test(await statusOf('資料.zip')), `ZIP の中にプログラムがあれば、受け取った後に確かめる (実際: ${rec.confirms[0]?.replace(/\n/g, ' / ').slice(0, 90)})`);
+        await answer(false);
+        await clickAtt('disguised.pdf');
+        await page.waitForFunction((n) => /保存をやめました/.test([...document.querySelectorAll('#preview-pane .attachment-row')].find((r) => r.querySelector('a:not(.zip-all)')?.textContent === n)?.querySelector('.att-status').textContent || ''), 'disguised.pdf', { timeout: 15000 }).catch(() => {});
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /中身が Windows のプログラム/.test(rec.confirms[0]), `名前は PDF でも中身がプログラムなら、受け取った後に確かめる (実際: ${rec.confirms[0]?.replace(/\n/g, ' / ').slice(0, 90)})`);
+        await answer(false);
+        await clickAtt('議事録.pdf');
+        await page.waitForFunction((n) => /保存しました/.test([...document.querySelectorAll('#preview-pane .attachment-row')].find((r) => r.querySelector('a:not(.zip-all)')?.textContent === n)?.querySelector('.att-status').textContent || ''), '議事録.pdf', { timeout: 15000 }).catch(() => {});
+        rec = await c108();
+        assert(rec.confirms.length === 0 && /保存しました/.test(await statusOf('議事録.pdf')), 'ふつうの PDF は、何も聞かずに保存する');
+        await answer(false);
+        await page.click('#preview-pane .zip-all');
+        await page.waitForTimeout(300);
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /請求書\.pdf\.exe/.test(rec.confirms[0]), 'まとめて保存するときも、危険な添付があれば先に確かめる');
+
+        // ---- C: 問題のないメール ----
+        await openBySubject('108 clean');
+        const cleanC = await page.evaluate(() => ({
+          banner: document.querySelector('#preview-pane .mail-risk').textContent,
+          shown: getComputedStyle(document.querySelector('#preview-pane .mail-risk')).display,
+          iframe: Boolean(document.querySelector('#preview-pane .mail-body iframe')),
+          blocked: Boolean(document.querySelector('#preview-pane .remote-blocked')),
+        }));
+        assert(cleanC.banner === '' && cleanC.shown === 'none' && cleanC.iframe && !cleanC.blocked, `問題のないメールには帯を出さず、これまでどおり HTML で表示する (実際: ${JSON.stringify(cleanC)})`);
+        await answer(false);
+        await page.frameLocator('#preview-pane .mail-body iframe').locator('#ok').click();
+        rec = await c108();
+        assert(rec.confirms.length === 0 && rec.opens[0] === 'https://shop.partner-example.co.jp/x', '同じ組織へのリンクは、何も聞かずに開く');
+
+        // ---- E: 注意(黄色)だけのメールは、よく知っている相手なら「今後は出さない」にできる ----
+        await openBySubject('108 newsletter');
+        const warnE = await page.evaluate(() => ({ cls: document.querySelector('#preview-pane .mail-risk').className, btn: document.querySelector('#preview-pane .risk-trust-btn')?.textContent || '', textFirst: Boolean(document.querySelector('#preview-pane .show-html-btn')) }));
+        assert(/risk-warn/.test(warnE.cls) && /news@shop-example\.com からのメールでは/.test(warnE.btn) && warnE.textFirst, `表示と行き先の違うリンクだけのメールは「注意」。相手を指定して出さないようにするボタンが付く (実際: ${warnE.cls} / ${warnE.btn})`);
+        await answer(true);
+        await page.click('#preview-pane .risk-trust-btn');
+        await page.waitForFunction(() => document.querySelector('#preview-pane .mail-risk')?.textContent === '', null, { timeout: 5000 }).catch(() => {});
+        const afterE = await page.evaluate(() => ({ banner: document.querySelector('#preview-pane .mail-risk').textContent, iframe: Boolean(document.querySelector('#preview-pane .mail-body iframe')), saved: (JSON.parse(localStorage.getItem('mailapp-ui') || '{}').riskTrusted || []).join(',') || (state.ui.riskTrusted || []).join(',') }));
+        assert(afterE.banner === '' && afterE.iframe && /news@shop-example\.com/.test(afterE.saved), `押すと帯が消え、ふだんどおり HTML で表示される。設定はこの PC に残る (実際: ${JSON.stringify(afterE)})`);
+        await answer(false);
+        await page.frameLocator('#preview-pane .mail-body iframe').locator('#trk').click();
+        rec = await c108();
+        assert(rec.confirms.length === 1 && /メールの表示: www\.shop-example\.com/.test(rec.confirms[0]) && rec.opens.length === 0, '出さないようにした相手でも、表示と行き先の違うリンクは、押したときに行き先を確かめる');
+        // 危険(赤)は、出さないようにした相手でも出る
+        await page.evaluate(() => { state.ui.riskTrusted = [...(state.ui.riskTrusted || []), 'x9@evil.example']; });
+        await openBySubject('108 phishing');
+        assert(/risk-danger/.test(await page.evaluate(() => document.querySelector('#preview-pane .mail-risk').className)) && !(await page.$('#preview-pane .risk-trust-btn')), '「危険」の帯は、出さないようにした相手でも出る(出さないボタンも付かない)');
+        await page.evaluate(() => { state.ui.riskTrusted = []; saveUi(); });
+
+        // ---- D: 自分たちのドメインを名乗るメール ----
+        await openBySubject('108 own domain');
+        const bannerD = await page.evaluate(() => ({ cls: document.querySelector('#preview-pane .mail-risk').className, text: document.querySelector('#preview-pane .mail-risk').textContent }));
+        assert(/risk-danger/.test(bannerD.cls) && /自分たちと同じドメイン/.test(bannerD.text), `自分たちのドメインを名乗り、受信サーバーが確認できていないメールは「危険」 (実際: ${bannerD.text.slice(0, 60)})`);
+      } finally {
+        await page.evaluate(() => {
+          if (!window.__c108) return;
+          window.confirm = window.__c108.origConfirm;
+          window.open = window.__c108.origOpen;
+          state.ui.alwaysHtml = window.__c108.origAlways;
+        }).catch(() => {});
+        tracker.close();
+      }
+    }
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

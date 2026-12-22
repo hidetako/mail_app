@@ -1,7 +1,7 @@
 // PWA用サービスワーカー: 画面の骨組みをキャッシュしてホーム画面起動を高速化。
 // メールデータ(/api/)は常にネットワークから取得する。
 const CACHE = 'mailapp-shell-v1';
-const SHELL = ['/', '/style.css', '/app.js', '/icon-192.png', '/icon.svg'];
+const SHELL = ['/', '/style.css', '/app.js', '/mail-risk.js', '/icon-192.png', '/icon.svg'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
