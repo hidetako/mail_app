@@ -3332,8 +3332,12 @@ function openOutboxDialog() {
       if (!confirm(`${it.to} あてのメール「${it.subject || '(件名なし)'}」を、いま送ります。よろしいですか?`)) return;
       e.currentTarget.disabled = true;
       try {
-        await api(`/api/outbox/${it.id}/send-now`, { method: 'POST' });
-        toast('送信しました');
+        const r = await api(`/api/outbox/${it.id}/send-now`, { method: 'POST' });
+        if (r.failed?.length) {
+          toast(`⚠️ ${r.total} 人中 ${r.sent} 人には送りました。次の宛先には送れていません: ${r.failed.map((f) => f.address).slice(0, 10).join('、')}`, { ms: 15000 });
+        } else {
+          toast('送信しました');
+        }
         notifyOtherWindows('sent');
       } catch (err) {
         toast(`⚠️ 送れませんでした: ${err.message}`, { ms: 8000 });
@@ -4112,8 +4116,34 @@ $('#compose-form').onsubmit = async (e) => {
       forwardFrom: state.forwardFrom,
       sendId: composeSendId,
     };
-    if (!payload.to) throw new Error('宛先を入力してください');
+    // (宛先は To・CC・BCC のどれかにあればよい。BCC だけで送れば、受け取った人どうしにアドレスが見えない)
+    if (!payload.to && !payload.cc && !payload.bcc) throw new Error('宛先を入力してください');
     const sent = await api('/api/send', { method: 'POST', body: JSON.stringify(payload) });
+    if (sent.failed?.length) {
+      // 一部の宛先に送れなかった: 画面は閉じず、宛先を「送れなかった人だけ」にして知らせる。
+      // そのまま「送信」を押せば、その人たちにだけ送り直せる(送れた人には重ねて届かない)
+      const failedSet = new Set(sent.failed.map((f) => String(f.address).toLowerCase()));
+      const onlyFailed = (text) =>
+        normalizeRecipientSeparators(text)
+          .split(',')
+          .map((t) => t.trim())
+          .filter((t) => t && failedSet.has(extractEmail(t).toLowerCase()))
+          .join(', ');
+      toSuggest.setValue(onlyFailed(payload.to));
+      ccSuggest.setValue(onlyFailed(payload.cc));
+      bccSuggest.setValue(onlyFailed(payload.bcc));
+      composeSendId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`; // (送り直しは別の送信として扱う)
+      const lines = sent.failed.slice(0, 10).map((f) => `・${f.address} … ${f.reason}`);
+      if (sent.failed.length > 10) lines.push(`…ほか ${sent.failed.length - 10} 人`);
+      errEl.style.whiteSpace = 'pre-wrap';
+      errEl.textContent =
+        `⚠️ ${sent.total} 人中 ${sent.sent} 人には送りました。次の ${sent.failed.length} 人には送れていません:\n` +
+        `${lines.join('\n')}\n` +
+        '宛先を、送れなかった人だけにしてあります。アドレスを確かめて直してから「送信」を押すと、この人たちにだけ送り直せます(すでに送れた人には、もう一度は届きません)。';
+      toast(`⚠️ ${sent.failed.length} 人には送れませんでした。画面の説明を確認してください`, { ms: 8000 });
+      notifyOtherWindows('sent');
+      return;
+    }
     composeSent = true;
     $('#compose-dialog').close();
     toast(sent.duplicate ? '送信済みでした(同じメールを二重に送らないようにしました)' : '送信しました');
