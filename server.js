@@ -5695,6 +5695,7 @@ async function fetchImapBody(client, uid) {
     from: addressToText(meta.envelope?.from),
     to: addressToText(meta.envelope?.to),
     cc: addressToText(meta.envelope?.cc),
+    bcc: addressToText(meta.envelope?.bcc), // (下書きを開いたときに、BCC の宛先も作成画面へ戻す)
     date: meta.envelope?.date,
     text: text || '',
     html: html || null,
@@ -6832,9 +6833,14 @@ app.get('/api/drafts', (req, res) => {
   res.json(loadDrafts());
 });
 
-app.post('/api/drafts', (req, res) => {
-  const { id, account, to, cc, bcc, subject, text, bccSelf } = req.body || {};
+// このアプリの中の下書きを 1 件保存する(同じ id があれば置き換える)
+// serverDraft: メールサーバーの「下書き」フォルダにある下書きを開いて編集した続きのとき、元の下書きの場所
+function saveLocalDraft({ id, account, to, cc, bcc, subject, text, bccSelf, serverDraft }) {
   const drafts = loadDrafts();
+  const link =
+    serverDraft && serverDraft.account && serverDraft.mailbox && serverDraft.uid
+      ? { account: String(serverDraft.account), mailbox: String(serverDraft.mailbox), uid: Number(serverDraft.uid) || String(serverDraft.uid) }
+      : null;
   const draft = {
     id: id || crypto.randomUUID(),
     account: account || '',
@@ -6844,6 +6850,7 @@ app.post('/api/drafts', (req, res) => {
     subject: subject || '',
     text: text || '',
     bccSelf: Boolean(bccSelf),
+    ...(link ? { serverDraft: link } : {}),
     savedAt: new Date().toISOString(),
   };
   const idx = drafts.findIndex((d) => d.id === draft.id);
@@ -6854,7 +6861,81 @@ app.post('/api/drafts', (req, res) => {
   if (isPop3(loadConfig().accounts.find((a) => a.id === draft.account) || {})) {
     scheduleSyncPush();
   }
-  res.json(draft);
+  return draft;
+}
+
+app.post('/api/drafts', (req, res) => {
+  res.json(saveLocalDraft(req.body || {}));
+});
+
+// ---- メールサーバーの「下書き」フォルダにある下書き(Gmail などで作ったもの)を、編集した内容で書き換える ----
+// 以前は、下書きフォルダの下書きを開いて編集し、送らずに閉じると、編集した内容はこのアプリの中の下書きにだけ残り、
+// 下書きフォルダの下書きは古いままだった。そこからもう一度開いて送ると、古い本文で送られていた。
+//  - 編集した内容の下書きを同じフォルダに入れてから、古い下書きを片付ける(順番を守る: 先に消さない)
+//  - 元の下書きに付いていた添付と、返信の下書きの「どのメールへの返信か」はそのまま引き継ぐ
+//  - 書き換えられなかったとき(回線が切れている・元の下書きがもう無い など)は、このアプリの中の下書きに残す(内容は失わない)
+const serverDraftSaving = new Map(); // `${account}:${mailbox}:${uid}` → 書き換えている最中の処理
+
+async function replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject, text }) {
+  const parsed = await parseFullMessage(account, uid, mailbox); // (元の下書きが無ければ、ここで止まる)
+  const from = account.name
+    ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
+    : account.email || account.user;
+  const node = new MailComposer({
+    from,
+    to: to || undefined,
+    cc: cc || undefined,
+    bcc: bcc || undefined,
+    subject: subject || '',
+    text: text || '',
+    attachments: (parsed.attachments || []).map((a, i) => ({
+      filename: a.filename || `attachment-${i + 1}`,
+      content: a.content,
+      contentType: a.contentType || undefined,
+    })),
+    inReplyTo: parsed.inReplyTo || undefined,
+    references: parsed.references || undefined,
+  }).compile();
+  node.keepBcc = true; // (下書きなので、BCC の宛先も残す)
+  const raw = await node.build();
+  return withImap(account.id, async (client) => {
+    const appended = await client.append(mailbox, raw, ['\\Draft', '\\Seen']);
+    await trashOrDelete(client, mailbox, String(Number(uid)));
+    // この接続が下書きフォルダを開いたままだと、いま足した下書きを数に入れないサーバーがある(一覧に出てこない)。
+    // いったん閉じて、次に開くときに数え直させる
+    await client.mailboxClose().catch(() => {});
+    return appended?.uid || null;
+  });
+}
+
+app.post('/api/server-draft', async (req, res, next) => {
+  const { account: accountId, mailbox, uid, localDraftId, to, cc, bcc, subject, text, bccSelf } = req.body || {};
+  let account;
+  try {
+    account = getAccount(accountId);
+  } catch (err) {
+    return next(err);
+  }
+  if (isPop3(account) || !mailbox || !uid) return res.status(400).json({ error: '書き換える下書きを指定してください' });
+  const key = `${account.id}:${mailbox}:${uid}`;
+  try {
+    // (閉じるときの保存が重なっても、同じ下書きを 2 回書き換えない)
+    let work = serverDraftSaving.get(key);
+    if (!work) {
+      work = replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject, text });
+      serverDraftSaving.set(key, work);
+      work.catch(() => {}).finally(() => serverDraftSaving.delete(key));
+    }
+    const newUid = await work;
+    // 途中で自動保存していた写し(このアプリの中の下書き)は、もう要らない
+    if (localDraftId) saveDrafts(loadDrafts().filter((d) => d.id !== localDraftId));
+    console.log(`下書きフォルダの下書きを書き換えました: ${account.email || account.user} ${mailbox}`);
+    res.json({ ok: true, mailbox, uid: newUid });
+  } catch (err) {
+    console.log(`下書きフォルダの下書きを書き換えられませんでした(このアプリの中の下書きに残します): ${err.message}`);
+    const draft = saveLocalDraft({ id: localDraftId, account: account.id, to, cc, bcc, subject, text, bccSelf, serverDraft: { account: account.id, mailbox, uid } });
+    res.json({ ok: false, savedLocal: true, draft, error: err.message });
+  }
 });
 
 app.delete('/api/drafts/:id', (req, res) => {

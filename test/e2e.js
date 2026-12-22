@@ -7533,11 +7533,17 @@ async function imapCheck(fn) {
         const s1 = await timed('/api/sync/now', { method: 'POST' });
         const used1 = cmds103 - cmdsS;
         // 同時に 3 回頼まれても、同期は 1 回だけ動かして結果を分け合う
-        await page.waitForTimeout(9000);
-        await quiet103();
-        const cmdsT = cmds103;
-        const three = await Promise.all([1, 2, 3].map(() => timed('/api/sync/now', { method: 'POST' })));
-        const used3 = cmds103 - cmdsT;
+        // (ほかの PC 役のアプリが同じ同期データを書いた直後に当たると、その取り込みの分だけ増える。
+        //  それはここで確かめたいことではないので、落ち着いたところで測り直す)
+        let three = [];
+        let used3 = Infinity;
+        for (let attempt = 0; attempt < 3 && used3 > used1 + 1; attempt++) {
+          await page.waitForTimeout(9000);
+          await quiet103();
+          const cmdsT = cmds103;
+          three = await Promise.all([1, 2, 3].map(() => timed('/api/sync/now', { method: 'POST' })));
+          used3 = cmds103 - cmdsT;
+        }
         assert(s1.r.ok === true && used1 <= 7 && three.every((x) => x.r.ok === true) && used3 <= used1 + 1,
           `変更が無いときの同期は、同期データを 1 度だけ読む。同時に何度頼まれても 1 回分で済む (やり取り ${used1} 回・${s1.ms}ms / 同時 3 回で ${used3} 回)`);
         // 「要返信」ビュー: 要返信のメールが 1 通も無いとき、2 回目からは最新 200 件の印を 1 通ずつ見に行かない
@@ -8224,6 +8230,191 @@ async function imapCheck(fn) {
         smtpCtl.limit = 0;
         smtpCtl.bad = new Set();
       }
+    }
+
+    console.log('== 110. 下書きフォルダの下書き: HTML だけでも本文が入り、編集して保存すると下書きそのものが書き換わる ==');
+    {
+      const acc110 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+      const post110 = async (url, body) => (await fetch(`http://127.0.0.1:${APP_PORT}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+      // 下書きフォルダの中身を、別の PC から見た形で読む
+      const draftsOnServer = () =>
+        imapCheck(async (client) => {
+          const out = { drafts: [], trash: [] };
+          for (const [box, key] of [['Drafts', 'drafts'], ['Trash', 'trash']]) {
+            const lock = await client.getMailboxLock(box);
+            try {
+              if (!client.mailbox.exists) continue;
+              for await (const m of client.fetch('1:*', { uid: true, flags: true, source: true })) {
+                const parsed = await simpleParser(m.source);
+                out[key].push({ uid: m.uid, flags: [...m.flags], subject: parsed.subject || '', text: parsed.text || '', bcc: parsed.bcc?.text || '', inReplyTo: parsed.inReplyTo || '', att: (parsed.attachments || []).map((a) => a.filename) });
+              }
+            } finally {
+              lock.release();
+            }
+          }
+          return out;
+        });
+      const openDrafts110 = async (subject) => {
+        await page.evaluate(async (id) => {
+          await selectAccount(id); // フォルダ構成と一覧をサーバーから取り直す
+        }, acc110.id);
+        await page.waitForSelector('#folder-pane .folder[title="Drafts"]', { timeout: 10000 });
+        await page.click('#folder-pane .folder[title="Drafts"]');
+        await page.waitForSelector(`#list-items tr:has-text("${subject}")`, { timeout: 10000 });
+        await page.click(`#list-items tr:has-text("${subject}")`);
+        await page.waitForSelector('#edit-draft-btn', { timeout: 10000 });
+      };
+      const draftHead = (subject, extra = []) => [`From: ${USER}`, 'To: draft110@example.co.jp', `Subject: ${subject}`, `Date: ${new Date().toUTCString()}`, 'MIME-Version: 1.0', ...extra];
+      await imapCheck(async (client) => {
+        // (1) HTML だけで書かれた、返信の下書き(BCC・添付つき)。Outlook や一部のスマホのメールアプリが作る形
+        await client.append(
+          'Drafts',
+          [
+            ...draftHead('Draft110 reply', ['Bcc: hidden110@example.co.jp', 'In-Reply-To: <orig110@example.co.jp>', 'References: <orig110@example.co.jp>']),
+            'Content-Type: multipart/mixed; boundary="b110"',
+            '',
+            '--b110',
+            'Content-Type: text/html; charset=utf-8',
+            '',
+            '<html><head><style>p{color:red}</style></head><body><div>Hello HTML draft</div><div><br></div><div>second paragraph</div></body></html>',
+            '--b110',
+            'Content-Type: text/plain; name="memo110.txt"',
+            'Content-Disposition: attachment; filename="memo110.txt"',
+            'Content-Transfer-Encoding: base64',
+            '',
+            Buffer.from('memo 110').toString('base64'),
+            '--b110--',
+          ].join('\r\n'),
+          ['\\Draft']
+        );
+        // (2) HTML だけの受信メール
+        await client.append(
+          'INBOX',
+          ['From: htmlonly110@example.co.jp', `To: ${USER}`, 'Subject: HtmlOnly110', `Date: ${new Date().toUTCString()}`, 'MIME-Version: 1.0', 'Content-Type: text/html; charset=utf-8', '', '<p>First para</p><ul><li>item A</li><li>item B</li></ul><script>bad()</script>'].join('\r\n')
+        );
+      });
+
+      // HTML だけのメールに返信すると、引用に本文が入る(以前は空だった)
+      await page.evaluate(async (id) => {
+        await selectAccount(id);
+      }, acc110.id);
+      await page.waitForSelector('#list-items tr:has-text("HtmlOnly110")', { timeout: 10000 });
+      await page.click('#list-items tr:has-text("HtmlOnly110")');
+      await page.waitForSelector('#reply-btn', { timeout: 10000 });
+      const rw110 = await composeWin(() => page.click('#reply-btn'));
+      const quoted110 = await rw110.inputValue('#compose-text');
+      assert(/First para/.test(quoted110) && /・item A\n・item B/.test(quoted110) && !/bad\(\)|<p>/.test(quoted110), `HTML だけのメールに返信すると、引用に本文が文字で入る (実際: ${JSON.stringify(quoted110.slice(-80))})`);
+      await rw110.close();
+
+      // HTML だけの下書きを開くと、本文・BCC が作成画面に入る
+      await openDrafts110('Draft110 reply');
+      const cw110 = await composeWin(() => page.click('#edit-draft-btn'));
+      const opened110 = { text: await cw110.inputValue('#compose-text'), bcc: await cw110.evaluate(() => composeFieldValue('#compose-bcc')) };
+      assert(/^Hello HTML draft\n\nsecond paragraph$/.test(opened110.text.trim()) && /hidden110@example\.co\.jp/.test(opened110.bcc), `HTML だけの下書きを開くと、本文と BCC が作成画面に入る (実際: ${JSON.stringify(opened110)})`);
+
+      // 編集して「下書き保存」→ 下書きフォルダの下書きそのものが書き換わる(このアプリの中だけに残らない)
+      await cw110.fill('#compose-text', 'EDITED 110 body\nline two');
+      await closeWin(cw110, () => cw110.click('#compose-save-draft'));
+      let srv110 = await draftsOnServer();
+      for (let i = 0; i < 20 && !srv110.drafts.some((d) => /EDITED 110/.test(d.text)); i++) {
+        await new Promise((r) => setTimeout(r, 300));
+        srv110 = await draftsOnServer();
+      }
+      const mine110 = srv110.drafts.filter((d) => d.subject === 'Draft110 reply');
+      assert(mine110.length === 1 && /EDITED 110 body\nline two/.test(mine110[0].text) && mine110[0].flags.includes('\\Draft'), `下書きフォルダの下書きが、編集した本文に書き換わる(1 通のまま) (実際: ${JSON.stringify(mine110.map((d) => d.text))})`);
+      assert(
+        JSON.stringify(mine110[0]?.att) === '["memo110.txt"]' && /hidden110@example\.co\.jp/.test(mine110[0]?.bcc || '') && mine110[0]?.inReplyTo === '<orig110@example.co.jp>',
+        `書き換えても、元の添付・BCC・「どのメールへの返信か」は引き継がれる (実際: ${JSON.stringify({ att: mine110[0]?.att, bcc: mine110[0]?.bcc, irt: mine110[0]?.inReplyTo })})`
+      );
+      assert(!srv110.drafts.some((d) => /Hello HTML draft/.test(d.text)), `古い版は下書きフォルダから片付けられる (ゴミ箱: ${JSON.stringify(srv110.trash.map((d) => d.subject).slice(-4))})`);
+      const local110 = (await httpJson(APP_PORT, '/api/drafts')).filter((d) => d.subject === 'Draft110 reply');
+      assert(local110.length === 0, `このアプリの中の下書きに、同じ下書きの写しを残さない (実際: ${local110.length} 件)`);
+
+      // メインの画面: 下書きフォルダの一覧と表示が新しい本文になり、もう一度開いても編集後の本文
+      await page.waitForFunction(() => !document.querySelector('#edit-draft-btn'), null, { timeout: 10000 }).catch(() => {});
+      assert(!(await page.$('#edit-draft-btn')), '書き換えのあと、古い下書きを表示したままにしない(古いほうを開き直せない)');
+      await openDrafts110('Draft110 reply');
+      const shown110 = await page.textContent('#preview-pane .mail-body');
+      const cw110b = await composeWin(() => page.click('#edit-draft-btn'));
+      const reopened110 = await cw110b.inputValue('#compose-text');
+      assert(/EDITED 110 body/.test(shown110) && /^EDITED 110 body\nline two/.test(reopened110), `下書きフォルダで見ても、もう一度開いても、編集後の本文になっている (実際: ${JSON.stringify(reopened110.slice(0, 40))})`);
+      // 「閉じる」で閉じたときも書き換わる
+      await cw110b.fill('#compose-text', 'EDITED 110 twice');
+      await closeWin(cw110b, () => cw110b.click('#compose-dialog .cancel'));
+      for (let i = 0; i < 20; i++) {
+        srv110 = await draftsOnServer();
+        if (srv110.drafts.some((d) => /EDITED 110 twice/.test(d.text))) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      assert(srv110.drafts.filter((d) => d.subject === 'Draft110 reply').length === 1 && srv110.drafts.some((d) => /EDITED 110 twice/.test(d.text)), '「閉じる」で閉じたときも、下書きフォルダの下書きが書き換わる');
+      // 開いて送ると、編集後の本文・元の添付・BCC で送られ、下書きは消える
+      await new Promise((r) => setTimeout(r, 600));
+      await openDrafts110('Draft110 reply');
+      const cw110c = await composeWin(() => page.click('#edit-draft-btn'));
+      await cw110c.evaluate(() => {
+        document.querySelector('#compose-bcc-self').checked = false;
+      });
+      const before110 = smtpReceived.length;
+      await closeWin(cw110c, () => cw110c.click('#compose-form button.primary'));
+      for (let i = 0; i < 40 && smtpReceived.length === before110; i++) await new Promise((r) => setTimeout(r, 250));
+      const sent110 = smtpReceived.length > before110 ? await simpleParser(smtpReceived[smtpReceived.length - 1].raw) : null;
+      const rcpt110 = smtpReceived.slice(before110).flatMap((x) => x.to);
+      assert(
+        sent110 && /EDITED 110 twice/.test(sent110.text) && JSON.stringify((sent110.attachments || []).map((a) => a.filename)) === '["memo110.txt"]' && rcpt110.includes('hidden110@example.co.jp') && rcpt110.includes('draft110@example.co.jp'),
+        `下書きから送ると、編集後の本文・元の添付・BCC の宛先で送られる (実際: ${JSON.stringify({ text: sent110?.text?.slice(0, 30), rcpt: rcpt110 })})`
+      );
+      for (let i = 0; i < 20; i++) {
+        srv110 = await draftsOnServer();
+        if (!srv110.drafts.some((d) => d.subject === 'Draft110 reply')) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      assert(!srv110.drafts.some((d) => d.subject === 'Draft110 reply'), '送ったあと、下書きフォルダに下書きが残らない');
+
+      // 書き換えられないとき(元の下書きがもう無い など): 内容を失わず、このアプリの中の下書きに残す
+      const fb110 = await post110('/api/server-draft', { account: acc110.id, mailbox: 'Drafts', uid: 987654, to: 'x110@example.org', subject: 'Fallback110', text: 'kept text 110' });
+      const fbList110 = (await httpJson(APP_PORT, '/api/drafts')).filter((d) => d.subject === 'Fallback110');
+      assert(fb110.ok === false && fb110.savedLocal === true && fbList110.length === 1 && fbList110[0].text === 'kept text 110' && fbList110[0].serverDraft?.uid === 987654, `下書きフォルダを書き換えられないときは、このアプリの中の下書きに残す(内容を失わない) (実際: ${JSON.stringify(fb110).slice(0, 120)})`);
+      // その続きを開くと、元の下書きがもう無いことを知らせ、つながりを外す(送信が失敗しないように)
+      await page.evaluate(() => refreshBadges());
+      await page.evaluate(() => openDraftsDialog());
+      await page.waitForSelector('#drafts-dialog[open]', { timeout: 5000 });
+      const cw110d = await composeWin(() => page.click('#drafts-items tr:has-text("Fallback110") .draft-open'));
+      await cw110d.waitForFunction(() => state.serverDraft === null, null, { timeout: 10000 }).catch(() => {});
+      const dead110 = await cw110d.evaluate(() => ({ link: state.serverDraft, fwd: state.forwardFrom, text: document.querySelector('#compose-text').value, toast: document.querySelector('#toast')?.textContent || '' }));
+      assert(dead110.link === null && dead110.fwd === null && dead110.text === 'kept text 110' && /メールサーバーにもうありません/.test(dead110.toast), `元の下書きがもう無い続きを開くと、そのことを知らせて、ふつうのメールとして送れるようにする (実際: ${JSON.stringify(dead110).slice(0, 160)})`);
+      await cw110d.evaluate(() => {
+        document.querySelector('#compose-bcc-self').checked = false;
+      });
+      const before110d = smtpReceived.length;
+      await closeWin(cw110d, () => cw110d.click('#compose-form button.primary'));
+      for (let i = 0; i < 40 && smtpReceived.length === before110d; i++) await new Promise((r) => setTimeout(r, 250));
+      assert(smtpReceived.length === before110d + 1 && /kept text 110/.test(smtpReceived[smtpReceived.length - 1].raw), '元の下書きが無くなっていても、残した内容は送れる');
+
+      // 編集の続きがこのアプリの中に残っている下書き(書き換えの前に窓が不意に閉じた など)は、下書きフォルダから開いても続きが開く
+      await imapCheck((client) => client.append('Drafts', [...draftHead('Draft110 resume'), 'Content-Type: text/plain; charset=utf-8', '', 'OLD server body 110'].join('\r\n'), ['\\Draft']));
+      const resumeUid110 = (await draftsOnServer()).drafts.find((d) => d.subject === 'Draft110 resume')?.uid;
+      await post110('/api/drafts', { account: acc110.id, to: 'draft110@example.co.jp', subject: 'Draft110 resume', text: 'LOCAL continuation 110', serverDraft: { account: acc110.id, mailbox: 'Drafts', uid: resumeUid110 } });
+      await page.evaluate(() => refreshBadges());
+      await openDrafts110('Draft110 resume');
+      const cw110e = await composeWin(() => page.click('#edit-draft-btn'));
+      const resumed110 = await cw110e.inputValue('#compose-text');
+      assert(resumed110 === 'LOCAL continuation 110', `編集の続きが残っている下書きは、下書きフォルダから開いても古い本文ではなく続きが開く (実際: ${JSON.stringify(resumed110.slice(0, 40))})`);
+      await cw110e.evaluate(() => {
+        document.querySelector('#compose-bcc-self').checked = false;
+      });
+      const before110e = smtpReceived.length;
+      await closeWin(cw110e, () => cw110e.click('#compose-form button.primary'));
+      for (let i = 0; i < 40 && smtpReceived.length === before110e; i++) await new Promise((r) => setTimeout(r, 250));
+      let left110 = { server: true, local: true };
+      for (let i = 0; i < 20; i++) {
+        left110 = {
+          server: (await draftsOnServer()).drafts.some((d) => d.subject === 'Draft110 resume'),
+          local: (await httpJson(APP_PORT, '/api/drafts')).some((d) => d.subject === 'Draft110 resume'),
+        };
+        if (!left110.server && !left110.local) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      assert(/LOCAL continuation 110/.test(smtpReceived[smtpReceived.length - 1]?.raw || '') && !left110.server && !left110.local, `続きを送ると、下書きフォルダの下書きも、アプリの中の続きも片付く (実際: ${JSON.stringify(left110)})`);
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);

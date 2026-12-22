@@ -562,7 +562,7 @@ async function loadTabContent(tab) {
       from: msg.from,
       subject: msg.subject,
       date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
-      text: msg.text,
+      text: msgPlainText(msg),
     };
     const tabEditDraft = box.querySelector('.tab-edit-draft-btn');
     if (tabEditDraft) tabEditDraft.onclick = () => openServerDraft(msg, tab.accId, tab.mailbox);
@@ -601,7 +601,7 @@ async function loadTabContent(tab) {
           to: '',
           subject: /^fwd?:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`,
         },
-        { ...replyCtx, text: header + (msg.text || ''), label: '転送元メッセージ' },
+        { ...replyCtx, text: header + msgPlainText(msg), label: '転送元メッセージ' },
         { forwardFrom: { account: tab.accId, mailbox: tab.mailbox, uid: tab.uid } }
       );
     };
@@ -2626,22 +2626,85 @@ function isDraftsBox(accId, mailbox) {
   return /drafts|下書き/i.test(String(mailbox || ''));
 }
 
+// HTML の本文を、作成画面に入れられる文字だけの本文に直す(段落・改行・箇条書きの区切りは残す)
+function htmlToPlainText(html) {
+  if (!html) return '';
+  try {
+    const doc = new DOMParser().parseFromString(String(html), 'text/html');
+    doc.querySelectorAll('script,style,head,title,noscript,template').forEach((el) => el.remove());
+    const BLOCK = /^(P|DIV|LI|TR|H[1-6]|BLOCKQUOTE|PRE|TABLE|UL|OL|SECTION|ARTICLE|HEADER|FOOTER|HR|DT|DD)$/;
+    let out = '';
+    const walk = (node) => {
+      for (const n of node.childNodes) {
+        if (n.nodeType === 3) {
+          out += n.nodeValue.replace(/\s+/g, ' ');
+        } else if (n.nodeType === 1) {
+          const tag = n.tagName;
+          if (tag === 'BR') {
+            out += '\n';
+            continue;
+          }
+          const block = BLOCK.test(tag);
+          if (block && out && !out.endsWith('\n')) out += '\n';
+          if (tag === 'LI') out += '・';
+          if (tag === 'PRE') out += n.textContent;
+          else walk(n);
+          if (tag === 'TD' || tag === 'TH') out += ' ';
+          if (block && !out.endsWith('\n')) out += '\n';
+          if (tag === 'P') out += '\n'; // (段落のあいだは 1 行空ける)
+        }
+      }
+    };
+    walk(doc.body);
+    return out
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+// メールの本文を文字で取り出す。文字だけの版が無い(HTML だけで書かれた)メールは、HTML から取り出す。
+// (返信の引用・転送・下書きの編集に使う。以前は文字だけの版しか見ておらず、HTML だけのメールでは本文が空になっていた)
+function msgPlainText(msg) {
+  const text = String(msg?.text || '');
+  return text.trim() ? text : htmlToPlainText(msg?.html);
+}
+
+const sameServerDraft = (a, b) => Boolean(a && b) && a.account === b.account && a.mailbox === b.mailbox && String(a.uid) === String(b.uid);
+
 // サーバー上の下書きを作成画面で開く(編集・添付の追加・送信ができる)。
-// 元の下書きに付いていた添付は転送と同じ仕組みで引き継ぎ、送信したら下書きは消す
-function openServerDraft(msg, accId, mailbox) {
+// 元の下書きに付いていた添付は転送と同じ仕組みで引き継ぎ、送信したら下書きは消す。
+// 編集して保存すると、サーバー上の下書きそのものを書き換える(saveComposeToServerDraft)
+async function openServerDraft(msg, accId, mailbox) {
+  const link = { account: accId, mailbox, uid: msg.uid };
+  // 前に開いて編集した続きがこのアプリの中に残っていれば(書き換えの途中で回線が切れた・窓が不意に閉じた など)、
+  // 古い本文ではなく、その続きを開く
+  // (メインの画面では、窓を開く操作を待たせないよう、手元の一覧から探す)
+  const locals = state.standalone ? await api('/api/drafts').catch(() => []) : state.drafts || [];
+  const local = locals.find((d) => sameServerDraft(d.serverDraft, link));
+  if (local) {
+    openCompose(
+      { account: local.account || accId, to: local.to, cc: local.cc, bcc: local.bcc, subject: local.subject, text: local.text },
+      null,
+      { draftId: local.id, forwardFrom: link, serverDraft: link, resumed: true }
+    );
+    return;
+  }
   openCompose(
     {
       account: accId,
       to: splitAddresses(msg.to).join(', '),
       cc: splitAddresses(msg.cc).join(', '),
+      bcc: splitAddresses(msg.bcc).join(', '),
       subject: msg.subject === '(件名なし)' ? '' : msg.subject || '',
-      text: msg.text || '',
+      text: msgPlainText(msg),
     },
     null,
-    {
-      forwardFrom: { account: accId, mailbox, uid: msg.uid },
-      serverDraft: { account: accId, mailbox, uid: msg.uid },
-    }
+    { forwardFrom: link, serverDraft: link }
   );
 }
 
@@ -2740,7 +2803,7 @@ async function openMessage(msgMeta, rowEl) {
           from: msg.from,
           subject: msg.subject,
           date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
-          text: msg.text,
+          text: msgPlainText(msg),
         }
       );
     };
@@ -2759,7 +2822,7 @@ async function openMessage(msgMeta, rowEl) {
           from: msg.from,
           subject: msg.subject,
           date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
-          text: msg.text,
+          text: msgPlainText(msg),
         }
       );
     };
@@ -2777,7 +2840,7 @@ async function openMessage(msgMeta, rowEl) {
           from: msg.from,
           subject: msg.subject,
           date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
-          text: header + (msg.text || ''),
+          text: header + msgPlainText(msg),
           label: '転送元メッセージ',
         },
         { forwardFrom: { account: accId, mailbox, uid: msg.uid } }
@@ -3400,6 +3463,27 @@ function notifyOtherWindows(type) {
   } catch {}
 }
 let draftsDialogAcc = null; // 下書き一覧を開いているアカウント(更新時に同じ絞り込みで描き直す)
+// サーバー上の下書きが書き換わった(番号が変わる)あと: 下書きフォルダを見ていれば、一覧を読み直す。
+// 表示中の下書きが一覧から無くなっていたら(= 書き換わって、古い版になった)、その表示を片付ける
+// (古いほうを開き直して、古い本文で送ってしまわないように。いま表示している下書きがそのままあるなら、触らない)
+let draftsBoxReloadSeq = 0;
+async function reloadDraftsBoxIfShown() {
+  const shown = () => !state.standalone && state.view === 'mail' && !state.unified && !state.special && isDraftsBox(state.accountId, state.mailbox);
+  if (!shown() || document.querySelector('dialog[open]')) return;
+  const seq = ++draftsBoxReloadSeq;
+  const acc = state.accountId;
+  const box = state.mailbox;
+  invalidateListCache();
+  await loadMessages();
+  if (seq !== draftsBoxReloadSeq || !shown() || state.accountId !== acc || state.mailbox !== box) return;
+  const uid = state.selectedUid;
+  if (uid == null || !document.querySelector('#edit-draft-btn')) return;
+  if (state.loadedCount < state.total) return; // (一覧をまだ全部読んでいないときは、無くなったと決めつけない)
+  if ((state.loadedMessages || []).some((m) => String(m.uid) === String(uid))) return;
+  $('#preview-pane').innerHTML = '<div class="placeholder">この下書きは書き換えられました。一覧から選び直してください</div>';
+  state.selectedUid = null;
+  state.selectedKey = null;
+}
 async function onOtherWindowEvent(msg) {
   if (!msg?.type) return;
   if (msg.type === 'ai') {
@@ -3411,6 +3495,7 @@ async function onOtherWindowEvent(msg) {
   if (state.standalone) return;
   await refreshBadges();
   if ($('#drafts-dialog')?.open) openDraftsDialog(draftsDialogAcc);
+  if (msg.type === 'server-draft') reloadDraftsBoxIfShown();
   if (msg.type === 'sent' && state.view === 'mail' && !document.querySelector('dialog[open]')) {
     const box = (typeof viewMailbox === 'function' && viewMailbox()) || '';
     if (state.special === 'sent' || /sent|送信済/i.test(box)) loadMessages();
@@ -3548,6 +3633,8 @@ function trackComposeWindow(w) {
     clearInterval(timer);
     updateComposeIndicator();
     refreshBadges(); // 送信・下書き保存の結果(下書きの数など)を反映
+    // (窓を × で閉じたときの下書きの書き換えは、窓が閉じたあとに終わる。少し待って、下書きフォルダを読み直す)
+    setTimeout(reloadDraftsBoxIfShown, 3000);
   }, 2000);
 }
 
@@ -3653,7 +3740,23 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   }
   $('#compose-text').value = text;
   if (opts.serverDraft) {
-    toast('下書きに付いていた添付はそのまま送信されます(追加の添付もできます)');
+    toast(
+      opts.resumed
+        ? '前にこの下書きを編集した続きを開きました(下書きに付いていた添付は、そのまま送信されます)'
+        : '下書きに付いていた添付はそのまま送信されます(追加の添付もできます)',
+      { ms: 6000 }
+    );
+    // このアプリの中に残っていた続きを開いたとき: 元の下書きがメールサーバーにまだあるか確かめる。
+    // 無ければ(ほかの場所で送った・消した・書き直した)、元の下書きとのつながりを外す(添付の引き継ぎで送信が失敗しないように)
+    if (opts.draftId) {
+      const link = opts.serverDraft;
+      api(`/api/messages/${link.uid}?account=${encodeURIComponent(link.account)}&mailbox=${encodeURIComponent(link.mailbox)}`).catch((err) => {
+        if (!/見つかりません/.test(err.message) || !sameServerDraft(state.serverDraft, link)) return;
+        state.serverDraft = null;
+        state.forwardFrom = null;
+        toast('元の下書きは、メールサーバーにもうありません(ほかの場所で送信・削除・書き直しされたようです)。この内容はこのまま送れますが、元の下書きの添付は付きません', { ms: 12000 });
+      });
+    }
   }
 
   // 差出人を切り替えたら署名も入れ替える
@@ -3682,14 +3785,51 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
 }
 
 // 未送信の内容を下書きに保存(閉じたとき・ウィンドウを閉じたとき)
+// (サーバー上の下書きを開いているときは、どの下書きの続きかも一緒に残す)
+const composeDraftBody = () => ({
+  id: state.composeDraftId || undefined,
+  ...composeSnapshot(),
+  ...(state.serverDraft ? { serverDraft: state.serverDraft } : {}),
+});
 async function saveComposeAsDraft() {
   const draft = await api('/api/drafts', {
     method: 'POST',
-    body: JSON.stringify({ id: state.composeDraftId || undefined, ...composeSnapshot() }),
+    body: JSON.stringify(composeDraftBody()),
   });
   state.composeDraftId = draft.id;
   notifyOtherWindows('drafts');
   return draft;
+}
+
+// サーバー上の下書き(Gmail などの「下書き」フォルダ)を開いて編集したとき: その下書きを、いまの内容で書き換える。
+// (以前はこのアプリの中の下書きにだけ保存していたため、下書きフォルダの下書きは古いままで、
+//  そこから開き直して送ると古い本文で送られていた)
+// 書き換えられなかったときは、本体がこのアプリの中の下書きに残す。返り値: 'server'(書き換えた) | 'local'(アプリの中に残した)
+const serverDraftBody = () => ({ ...composeSnapshot(), ...state.serverDraft, localDraftId: state.composeDraftId || undefined });
+async function saveComposeToServerDraft() {
+  const r = await api('/api/server-draft', { method: 'POST', body: JSON.stringify(serverDraftBody()) });
+  if (r.ok) {
+    state.composeDraftId = null;
+    state.serverDraft = r.uid ? { ...state.serverDraft, uid: r.uid } : null;
+    state.forwardFrom = state.serverDraft;
+    notifyOtherWindows('server-draft');
+    return 'server';
+  }
+  state.composeDraftId = r.draft?.id || state.composeDraftId;
+  notifyOtherWindows('drafts');
+  return 'local';
+}
+// 作成画面の内容を下書きとして残す(手動の保存・閉じたとき)。返り値は画面に出す知らせ
+async function saveComposeOnClose() {
+  if (!state.serverDraft) {
+    await saveComposeAsDraft();
+    return '';
+  }
+  toast('下書きを保存しています…');
+  const where = await saveComposeToServerDraft();
+  return where === 'server'
+    ? '下書きフォルダの下書きを、いまの内容で書き換えました'
+    : '下書きフォルダの下書きを書き換えられなかったため、このアプリの「下書き」に保存しました(次に開くと、この続きから始まります)';
 }
 
 // 書きかけを定期的に下書きへ自動保存する。
@@ -3724,8 +3864,8 @@ $('#compose-dialog').addEventListener('close', async () => {
   clearInterval(composeAutoSaveTimer);
   if (!composeSent && composeChanged()) {
     try {
-      await saveComposeAsDraft();
-      toast('下書きに保存しました');
+      const note = await saveComposeOnClose();
+      toast(note || '下書きに保存しました', { ms: note ? 6000 : undefined });
       refreshBadges();
     } catch {}
   }
@@ -3738,12 +3878,10 @@ $('#compose-dialog').addEventListener('close', async () => {
 window.addEventListener('beforeunload', () => {
   if (state.standalone !== 'compose') return;
   if (composeSent || !$('#compose-dialog').open || !composeChanged()) return;
+  // (サーバー上の下書きを開いているときは、その下書きを書き換える。できなければ本体がアプリの中の下書きに残す)
   navigator.sendBeacon(
-    '/api/drafts',
-    new Blob(
-      [JSON.stringify({ id: state.composeDraftId || undefined, ...composeSnapshot() })],
-      { type: 'application/json' }
-    )
+    state.serverDraft ? '/api/server-draft' : '/api/drafts',
+    new Blob([JSON.stringify(state.serverDraft ? serverDraftBody() : composeDraftBody())], { type: 'application/json' })
   );
 });
 
@@ -4217,16 +4355,20 @@ $('#compose-discard').onclick = async () => {
   }
 };
 
-$('#compose-save-draft').onclick = async () => {
+$('#compose-save-draft').onclick = async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
   try {
-    await saveComposeAsDraft();
+    const note = await saveComposeOnClose();
     // 閉じるときの自動保存が重複しないよう「変更なし」の状態にする
     composeInitial = JSON.stringify({ ...composeSnapshot(), account: '', bccSelf: false });
     $('#compose-dialog').close();
-    toast('下書きを保存しました');
+    toast(note || '下書きを保存しました', { ms: note ? 6000 : undefined });
     refreshBadges();
   } catch (err) {
     $('#compose-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 };
 
@@ -4258,7 +4400,9 @@ function openDraftsDialog(accId = null) {
       openCompose(
         { account: d.account, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, text: d.text },
         null,
-        { draftId: d.id } // draftId 付きは本文をそのまま復元(署名の自動挿入なし)
+        // draftId 付きは本文をそのまま復元(署名の自動挿入なし)。
+        // サーバー上の下書きを編集した続きなら、元の下書きとのつながりも戻す(添付を引き継ぎ、送ったら元の下書きも片付ける)
+        { draftId: d.id, ...(d.serverDraft ? { serverDraft: d.serverDraft, forwardFrom: d.serverDraft, resumed: true } : {}) }
       );
     };
     tr.querySelector('.draft-del').onclick = async () => {
