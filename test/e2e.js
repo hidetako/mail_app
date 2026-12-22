@@ -344,12 +344,27 @@ function startImap() {
   );
 }
 
+// 送信サーバーの模擬に持たせる制限(§109): limit = 1 回に受け付ける宛先の数(0 = 制限なし)、bad = 存在しないことにするアドレス
+const smtpCtl = { limit: 0, bad: new Set() };
 function startSmtp(received) {
   const server = new SMTPServer({
     secure: false,
     disabledCommands: ['STARTTLS'],
     allowInsecureAuth: true,
     authMethods: ['PLAIN', 'LOGIN', 'XOAUTH2'],
+    onRcptTo(address, session, cb) {
+      if (smtpCtl.bad.has(address.address)) {
+        const e = new Error('5.1.1 User unknown');
+        e.responseCode = 550;
+        return cb(e);
+      }
+      if (smtpCtl.limit && session.envelope.rcptTo.length >= smtpCtl.limit) {
+        const e = new Error('4.5.3 Too many recipients');
+        e.responseCode = 452;
+        return cb(e);
+      }
+      cb();
+    },
     onAuth(auth, session, cb) {
       if (auth.method === 'XOAUTH2') {
         if (auth.username === OAUTH_USER && auth.accessToken === OAUTH_TOKEN) return cb(null, { user: auth.username });
@@ -8083,6 +8098,106 @@ async function imapCheck(fn) {
           state.ui.alwaysHtml = window.__c108.origAlways;
         }).catch(() => {});
         tracker.close();
+      }
+    }
+
+    console.log('== 109. 宛先の多いメール: メールサーバーの人数の上限に合わせて分けて送り、送れなかった宛先は知らせる ==');
+    {
+      const acc109 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+      const addrs = (n, p) => Array.from({ length: n }, (_, i) => `${p}${i + 1}@group-example.org`);
+      const post109 = async (body) => {
+        const r = await fetch(`http://127.0.0.1:${APP_PORT}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: acc109.id, text: '本文', ...body }) });
+        return { status: r.status, body: await r.json() };
+      };
+      const midOf = (raw) => (raw.match(/^Message-ID:\s*(.*)$/im) || [])[1] || '';
+      try {
+        // (1) 25 人あて。サーバーは 1 回に 6 人までしか受け付けない(超えた分は「多すぎる」と断る)
+        smtpCtl.limit = 6;
+        let before = smtpReceived.length;
+        const to25 = addrs(25, 'm');
+        const r1 = await post109({ to: to25.join(', '), subject: '109 group', sendId: 'send-109-1' });
+        let got = smtpReceived.slice(before);
+        let all = got.flatMap((x) => x.to);
+        assert(r1.status === 200 && r1.body.ok === true && r1.body.failed.length === 0 && r1.body.sent === 25 && r1.body.total === 25,
+          `25 人あてのメールが、上限 6 人のサーバーでも全員に送れる (実際: ${JSON.stringify({ s: r1.status, sent: r1.body.sent, failed: r1.body.failed?.length, e: r1.body.error })})`);
+        assert(to25.every((a) => all.includes(a)) && all.length === 25 && new Set(all).size === 25, `全員に 1 通ずつ届く(重ねて届かない) (届いた: ${all.length} / 回数: ${got.length} [${got.map((x) => x.to.length).join(',')}])`);
+        assert(got.length >= 5 && got.every((x) => x.to.length <= 6) && new Set(got.map((x) => midOf(x.raw))).size === 1 && midOf(got[0].raw) !== '',
+          '同じ 1 通(同じ Message-ID)を、宛先を分けて渡している');
+        assert(got.every((x) => /^To: /im.test(x.raw) && to25.every((a) => x.raw.replace(/\r\n[ \t]+/g, ' ').includes(a))), 'どの回のメールにも、宛先の全員が To に書かれている(受け取った人には、全員あての 1 通に見える)');
+        // 次からは、覚えた人数で最初から分ける(断られてからやり直さない)
+        before = smtpReceived.length;
+        const r1b = await post109({ to: addrs(13, 'n').join(', '), subject: '109 group 2', sendId: 'send-109-1b' });
+        got = smtpReceived.slice(before);
+        assert(r1b.body.failed.length === 0 && got.map((x) => x.to.length).join(',') === '6,6,1', `サーバーが受け付けた人数を覚え、次からはその人数で分ける (実際: [${got.map((x) => x.to.length).join(',')}])`);
+        // 控え(送信済み)は 1 通だけ
+        const sentBox = await httpJson(APP_PORT, `/api/messages?account=${acc109.id}&mailbox=Sent`);
+        assert(sentBox.messages.filter((m) => m.subject === '109 group').length === 1, '送信済みの控えは 1 通だけ');
+
+        // (2) To・CC・BCC をまたいで分ける。BCC の人のアドレスは、だれのメールにも書かれない
+        before = smtpReceived.length;
+        const bcc = addrs(8, 'hidden');
+        const r2 = await post109({ to: addrs(4, 't').join(', '), cc: addrs(3, 'c').join(', '), bcc: bcc.join(', '), subject: '109 bcc', sendId: 'send-109-2' });
+        got = smtpReceived.slice(before);
+        all = got.flatMap((x) => x.to);
+        assert(r2.body.failed.length === 0 && all.length === 15 && bcc.every((a) => all.includes(a)) && got.every((x) => !/hidden\d+@/.test(x.raw) && !/^Bcc:/im.test(x.raw)),
+          `BCC の人にも届き、そのアドレスはメールのどこにも書かれない (届いた: ${all.length})`);
+        // BCC だけでも送れる(受け取った人どうしにアドレスが見えない送り方)
+        before = smtpReceived.length;
+        const r2b = await post109({ bcc: addrs(7, 'only').join(', '), subject: '109 bcc only', sendId: 'send-109-2b' });
+        got = smtpReceived.slice(before);
+        assert(r2b.status === 200 && r2b.body.sent === 7 && got.flatMap((x) => x.to).length === 7 && got.every((x) => !/only\d+@/.test(x.raw)), `宛先が BCC だけでも送れる (実際: ${JSON.stringify(r2b.body).slice(0, 80)})`);
+        const r2c = await post109({ subject: '109 none', sendId: 'send-109-2c' });
+        assert(r2c.status === 400, '宛先が 1 つも無ければ送らない');
+
+        // (3) 存在しないアドレスが混じっている: ほかの人には送り、送れなかった人を理由つきで返す
+        smtpCtl.limit = 0;
+        smtpCtl.bad = new Set(['gone1@group-example.org', 'gone2@group-example.org']);
+        before = smtpReceived.length;
+        const r3 = await post109({ to: ['ok1@group-example.org', 'gone1@group-example.org', 'ok2@group-example.org'].join(', '), cc: 'gone2@group-example.org', subject: '109 partial', sendId: 'send-109-3' });
+        all = smtpReceived.slice(before).flatMap((x) => x.to);
+        assert(r3.status === 200 && r3.body.sent === 2 && r3.body.total === 4 && r3.body.failed.map((f) => f.address).sort().join(',') === 'gone1@group-example.org,gone2@group-example.org' && /存在しない/.test(r3.body.failed[0].reason),
+          `存在しないアドレスが混じっていても、ほかの人には送り、送れなかった人を理由つきで返す (実際: ${JSON.stringify(r3.body).slice(0, 160)})`);
+        assert(all.sort().join(',') === 'ok1@group-example.org,ok2@group-example.org', '送れる人にだけ届いている');
+        // 全員に送れないときは失敗として返す(送信済みにも残さない)
+        const r4 = await post109({ to: 'gone1@group-example.org', subject: '109 all bad', sendId: 'send-109-4' });
+        const sentBox4 = await httpJson(APP_PORT, `/api/messages?account=${acc109.id}&mailbox=Sent`);
+        assert(r4.status >= 400 && /どの宛先にも送れませんでした/.test(r4.body.error || '') && /gone1@group-example\.org/.test(r4.body.error) && !sentBox4.messages.some((m) => m.subject === '109 all bad'),
+          `1 人にも送れなければ失敗として知らせ、送信済みにも残さない (実際: ${r4.status} ${String(r4.body.error).slice(0, 60)})`);
+
+        // (4) 画面: 一部に送れなかったら、作成画面は閉じず、宛先を「送れなかった人だけ」にして知らせる
+        const cw109 = await composeWin(() => page.click('#compose-btn'));
+        await cw109.evaluate(() => {
+          toSuggest.setValue('ok3@group-example.org, gone1@group-example.org');
+          ccSuggest.setValue('ok4@group-example.org');
+          bccSuggest.setValue('gone2@group-example.org');
+          document.querySelector('#compose-bcc-self').checked = false; // (自分への控えは、人数に入れない)
+        });
+        await cw109.fill('#compose-subject', '109 screen');
+        await cw109.fill('#compose-text', '画面から送る');
+        before = smtpReceived.length;
+        await cw109.click('#compose-form button.primary');
+        await cw109.waitForFunction(() => /には送れていません/.test(document.querySelector('#compose-error').textContent), null, { timeout: 15000 }).catch(() => {});
+        const scr = await cw109.evaluate(() => ({
+          open: document.querySelector('#compose-dialog').open,
+          err: document.querySelector('#compose-error').textContent,
+          to: toSuggest.getValue(),
+          cc: ccSuggest.getValue(),
+          bcc: bccSuggest.getValue(),
+          btn: document.querySelector('#compose-form button.primary').disabled,
+        }));
+        assert(scr.open && /4 人中 2 人には送りました/.test(scr.err) && /gone1@group-example\.org/.test(scr.err) && /gone2@group-example\.org/.test(scr.err) && /存在しない/.test(scr.err),
+          `一部に送れなかったら、作成画面を閉じずに、だれに送れなかったかと理由を出す (実際: ${scr.err.replace(/\n/g, ' / ').slice(0, 110)})`);
+        assert(/gone1@/.test(scr.to) && !/ok3@/.test(scr.to) && scr.cc === '' && /gone2@/.test(scr.bcc) && scr.btn === false,
+          `宛先は、送れなかった人だけに置き換わる(To・CC・BCC の区別はそのまま) (実際: ${JSON.stringify({ to: scr.to, cc: scr.cc, bcc: scr.bcc })})`);
+        // アドレスを直して送り直すと、その人たちにだけ届く(すでに送れた人には重ねて届かない)
+        smtpCtl.bad = new Set();
+        before = smtpReceived.length;
+        await closeWin(cw109, () => cw109.click('#compose-form button.primary'));
+        all = smtpReceived.slice(before).flatMap((x) => x.to).filter((a) => a !== USER);
+        assert(all.sort().join(',') === 'gone1@group-example.org,gone2@group-example.org', `送り直すと、送れなかった人にだけ届く (実際: ${all.join(',')})`);
+      } finally {
+        smtpCtl.limit = 0;
+        smtpCtl.bad = new Set();
       }
     }
 

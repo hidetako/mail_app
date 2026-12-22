@@ -6480,7 +6480,130 @@ app.delete('/api/messages/:uid', async (req, res, next) => {
   }
 });
 
+// ---- 宛先の多いメール: メールサーバーが受け付ける人数ずつに分けて、全員に送る ----
+// メールサーバーには「1 通あたりの宛先は ○ 人まで」という上限があることが多い(20 人前後のこともある)。
+// 上限を超えた宛先はサーバーに断られるが、以前はそれを見ずに「送信しました」と出していたため、
+// 後ろの人にだけ届かないことがあった。
+//  - 同じ 1 通(同じ Message-ID・同じ本文)を、宛先を少しずつに分けて何回かに分けて渡す。受け取る側には 1 通ずつ届く
+//  - 「多すぎる」と断られた宛先は、次の回に回す。受け付けられた人数を覚えて、次からはその人数で分ける
+//  - それでも送れなかった宛先(存在しないアドレスなど)は、理由と一緒に返す(黙って捨てない)
+const SMTP_MAX_RCPT = Math.max(1, Number(process.env.SMTP_MAX_RCPT) || 15); // 1 回に渡す宛先の数(多くのサーバーで通る控えめな数)
+const smtpRcptLimit = new Map(); // SMTP サーバー → そのサーバーが 1 回で受け付けた人数
+
+const smtpReplyOf = (e) => `${e?.responseCode || ''} ${String(e?.response || e?.message || '').replace(/^\d{3}[ -]/, '')}`.trim();
+// 「宛先が多すぎる」という断り方か(452 は「容量不足」にも使われるので、その場合を除く)
+function isTooManyRecipients(e) {
+  const text = String(e?.response || e?.message || '');
+  if (/too many (recipients|rcpt)|recipient limit|max(imum)?[ \w]*recipients|recipients? (count )?exceed/i.test(text)) return true;
+  return Number(e?.responseCode) === 452 && !/storage|quota|full|space|mailbox/i.test(text);
+}
+// 送れなかった理由を、利用者向けの言葉にする(サーバーの応答も添える)
+function smtpFailureReason(e) {
+  const code = Number(e?.responseCode) || 0;
+  const text = String(e?.response || e?.message || '');
+  let jp = 'メールサーバーがこの宛先を受け付けませんでした';
+  if (isTooManyRecipients(e)) jp = 'メールサーバーの宛先の数の上限に達しました';
+  else if (/user unknown|no such user|unknown user|does not exist|recipient .*rejected|5\.1\.1|invalid (recipient|mailbox)|mailbox (not found|unavailable)/i.test(text)) jp = 'このアドレスは存在しないようです';
+  else if (/quota|mailbox full|over ?quota|insufficient storage|5\.2\.2/i.test(text)) jp = '相手の受信箱がいっぱいです';
+  else if (/relay|not permitted|access denied|5\.7\.1/i.test(text)) jp = 'メールサーバーが、この宛先への送信を許可していません';
+  else if (/syntax|bad (address|recipient)|5\.1\.3|invalid address/i.test(text) || code === 501 || code === 553) jp = 'アドレスの形が正しくないようです';
+  else if (code >= 400 && code < 500) jp = 'メールサーバーが一時的に受け付けませんでした(少し待つと送れることがあります)';
+  const reply = smtpReplyOf(e).slice(0, 120);
+  return reply ? `${jp}(サーバーの応答: ${reply})` : jp;
+}
+
+// 返り値: { messageId, raw(送った中身。BCC の行は入っていない), accepted: [アドレス], failed: [{address, reason}] }
+// 1 人にも送れなかったときは、理由を付けて投げる(何も送られていない)
+async function sendToAllRecipients(transporter, mailOptions, host) {
+  const compiled = new MailComposer(mailOptions).compile();
+  const envelope = compiled.getEnvelope();
+  const messageId = compiled.messageId();
+  const raw = await compiled.build();
+  let pending = [...new Set((envelope.to || []).map((a) => String(a).trim()).filter(Boolean))];
+  if (!pending.length) throw new Error('宛先がありません');
+  const total = pending.length;
+  let size = Math.min(SMTP_MAX_RCPT, smtpRcptLimit.get(host) || SMTP_MAX_RCPT);
+  const accepted = [];
+  const failed = new Map(); // アドレス → 理由
+  const tries = new Map(); // アドレス → 一時的な断りでやり直した回数
+  let rounds = 0;
+  let stalls = 0; // 1 人も受け付けられなかった回が続いた数
+  const giveUp = (list, e) => {
+    for (const a of list) if (!failed.has(a)) failed.set(a, smtpFailureReason(e));
+  };
+  while (pending.length) {
+    if (rounds++) await new Promise((r) => setTimeout(r, 200)); // (続けて渡すので、少しだけ間を空ける)
+    const chunk = pending.slice(0, size);
+    const rest = pending.slice(chunk.length);
+    let ok = [];
+    let errors = [];
+    try {
+      const info = await transporter.sendMail({ envelope: { from: envelope.from, to: chunk }, raw });
+      ok = (info.accepted || []).map(String);
+      errors = info.rejectedErrors || [];
+      // (理由の付かない断りも拾う)
+      for (const r of info.rejected || []) if (!errors.some((e) => e.recipient === r)) errors.push({ recipient: String(r), response: 'rejected' });
+    } catch (err) {
+      if (err.code === 'EENVELOPE' && (err.rejectedErrors || []).length) {
+        errors = err.rejectedErrors; // この回の宛先がすべて断られた(中身は渡していない)
+      } else if (err.responseCode && chunk.length > 1) {
+        // 宛先は通ったのに、中身を渡すところで断られた: 人数を半分にしてやり直す(何も送られていないので、重ねて届かない)
+        size = Math.max(1, Math.floor(chunk.length / 2));
+        smtpRcptLimit.set(host, size); // (次からは、この人数から始める)
+        if (++stalls > 6) {
+          giveUp(pending, err);
+          break;
+        }
+        continue;
+      } else {
+        // 応答の無い失敗(回線が切れた など): 届いたかどうか分からないので、やり直さない
+        if (!accepted.length) throw err;
+        giveUp(pending, err);
+        break;
+      }
+    }
+    accepted.push(...ok);
+    const again = [];
+    for (const e of errors) {
+      const addr = String(e.recipient || '');
+      if (!addr) continue;
+      const code = Number(e.responseCode) || 0;
+      const n = tries.get(addr) || 0;
+      if (isTooManyRecipients(e)) again.push(addr); // 次の回に回す(人数の上限なので、この人のせいではない)
+      else if (code >= 400 && code < 500 && n < 2) {
+        tries.set(addr, n + 1);
+        again.push(addr);
+      } else failed.set(addr, smtpFailureReason(e));
+    }
+    if (ok.length && errors.some(isTooManyRecipients)) {
+      // このサーバーが 1 回で受け付けた人数を覚える(次からは、その人数で分ける)
+      size = Math.max(1, Math.min(size, ok.length));
+      smtpRcptLimit.set(host, size);
+      console.log(`送信: ${host} は 1 回に ${size} 人までしか受け付けないため、宛先を分けて送ります`);
+    }
+    stalls = ok.length ? 0 : stalls + 1;
+    pending = [...rest, ...again]; // (断られた人は後ろへ。先に、まだ試していない人へ送る)
+    if (stalls >= 3) {
+      for (const e of errors) if (!failed.has(String(e.recipient))) failed.set(String(e.recipient), smtpFailureReason(e));
+      for (const a of pending) if (!failed.has(a)) failed.set(a, 'メールサーバーが受け付けませんでした');
+      break;
+    }
+  }
+  for (const a of accepted) failed.delete(a);
+  const failedList = [...failed].map(([address, reason]) => ({ address, reason }));
+  if (!accepted.length) {
+    const err = new Error(
+      `どの宛先にも送れませんでした: ${failedList.slice(0, 5).map((f) => `${f.address} … ${f.reason}`).join(' / ')}${failedList.length > 5 ? ` ほか ${failedList.length - 5} 件` : ''}`
+    );
+    err.status = 502;
+    throw err;
+  }
+  if (rounds > 1 || failedList.length) console.log(`送信: 宛先 ${total} 人を ${rounds} 回に分けて送りました(送れた ${accepted.length} / 送れなかった ${failedList.length})`);
+  return { messageId, raw, accepted, failed: failedList, total };
+}
+
 // メール送信の共通処理(即時送信・予約送信の両方から使う)
+// 返り値の failed: 送れなかった宛先 [{address, reason}](全員に送れたら空)
 async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attachments }) {
   const transporter = nodemailer.createTransport({
     host: account.smtp.host,
@@ -6508,21 +6631,13 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
       contentType: a.contentType || undefined,
     })),
   };
-  const info = await transporter.sendMail(mailOptions);
+  const info = await sendToAllRecipients(transporter, mailOptions, String(account.smtp.host || '').toLowerCase());
 
   // 送信済みフォルダへ保存(失敗しても送信自体は成功扱い。
   // POP3 はサーバーにフォルダが無いため、ローカルの「送信済み」に保存)
   try {
-    // 控えは送ったメールと同じ組み立て(nodemailer)で作る。以前は自前で
-    // ヘッダーを並べていたため、日本語の件名がMIMEエンコードされず
-    // サーバー側で件名が空になり、添付も控えに含まれていなかった
-    const raw = await new MailComposer({
-      ...mailOptions,
-      bcc: undefined, // 控えにBCCは残さない
-      messageId: info.messageId,
-    })
-      .compile()
-      .build();
+    // 控えは、送ったメールそのもの(BCC の行は入っていない)
+    const raw = info.raw;
     if (isPop3(account)) {
       const { dir } = pop3Paths(account.id);
       fs.mkdirSync(dir, { recursive: true });
@@ -6637,7 +6752,8 @@ function checkDuplicateSend(sendId, fp) {
 app.post('/api/send', async (req, res, next) => {
   const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom, sendId } =
     req.body || {};
-  if (!to || !text) {
+  // (宛先は To・CC・BCC のどれかにあればよい。BCC だけで送れば、受け取った人どうしにアドレスが見えない)
+  if (!(to || cc || bcc) || !text) {
     return res.status(400).json({ error: '宛先と本文は必須です' });
   }
   const fp = sendFingerprint(accountId, { to, cc, bcc, subject, text, attachments });
@@ -6647,7 +6763,7 @@ app.post('/api/send', async (req, res, next) => {
     const dup = checkDuplicateSend(sendId, fp);
     if (dup) {
       console.log(
-        `送信を止めました(重複): ${account.email || account.user} → ${String(to).slice(0, 80)} ` +
+        `送信を止めました(重複): ${account.email || account.user} → ${String(to || cc || "(BCC のみ)").slice(0, 80)} ` +
           `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} sendId=${String(sendId || '').slice(0, 8) || '-'} → ${dup.body.error || '送信済み扱い'}`
       );
       return res.status(dup.status).json(dup.body);
@@ -6659,7 +6775,7 @@ app.post('/api/send', async (req, res, next) => {
     ];
     // 送信の記録(件名が空で届いた、二重に届いた、という報告の切り分け用。本文は残さない)
     console.log(
-      `送信: ${account.email || account.user} → ${String(to).slice(0, 80)} ` +
+      `送信: ${account.email || account.user} → ${String(to || cc || "(BCC のみ)").slice(0, 80)} ` +
         `件名=${subject ? JSON.stringify(String(subject).slice(0, 40)) : '(空)'} 添付=${allAttachments.length} sendId=${String(sendId || '').slice(0, 8) || '-'}`
     );
     const info = await deliverMail(account, {
@@ -6676,11 +6792,13 @@ app.post('/api/send', async (req, res, next) => {
       sendId: sendId || '',
       fp,
       account: account.email || account.user,
-      to: String(to).slice(0, 200),
+      to: String(to || cc || '(BCC のみ)').slice(0, 200),
       subject: String(subject || '').slice(0, 100),
       messageId: info?.messageId || '',
+      ...(info.failed.length ? { failed: info.failed.map((f) => f.address).slice(0, 50) } : {}),
     });
-    res.json({ ok: true });
+    // failed: 送れなかった宛先(画面で知らせ、その人たちにだけ送り直せるようにする)
+    res.json({ ok: true, sent: info.accepted.length, total: info.total, failed: info.failed });
   } catch (err) {
     next(err);
   } finally {
@@ -6836,10 +6954,10 @@ app.post('/api/outbox/:id/send-now', async (req, res, next) => {
   if (!it) return res.status(404).json({ error: '予約が見つかりません(すでに送ったか、取り消されています)' });
   outboxSending.add(id);
   try {
-    await deliverMail(getAccount(it.accountId), it);
+    const info = await deliverMail(getAccount(it.accountId), it);
     saveOutbox(loadOutbox().filter((x) => x.id !== id));
     console.log(`予約されていたメールを送信しました: ${it.to}`);
-    res.json({ ok: true });
+    res.json({ ok: true, sent: info.accepted.length, total: info.total, failed: info.failed });
   } catch (err) {
     const items = loadOutbox();
     const cur = items.find((x) => x.id === id);
