@@ -39,6 +39,7 @@ const state = {
   standalone: null, // 別ウィンドウモード ('msg' | 'compose' | null)
   composeDraftId: null, // 編集中の下書きID
   forwardFrom: null, // 転送元 {account, mailbox, uid}
+  replyOf: null, // 返信元 {account, mailbox, uid, messageId, references}(相手側で同じ会話にまとまるように、送るときに付ける)
   selectedKey: null, // 選択中メールのキー(追加読み込み後も選択表示を保つ)
 };
 
@@ -572,7 +573,8 @@ async function loadTabContent(tab) {
           to: extractEmail(msg.from),
           subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
         },
-        replyCtx
+        replyCtx,
+        replyLink({ ...msg, uid: tab.uid }, tab.accId, tab.mailbox)
       );
     };
     box.querySelector('.tab-reply-all-btn').onclick = () => {
@@ -588,7 +590,8 @@ async function loadTabContent(tab) {
           cc: [...new Set(ccList)].join(', '),
           subject: /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`,
         },
-        replyCtx
+        replyCtx,
+        replyLink({ ...msg, uid: tab.uid }, tab.accId, tab.mailbox)
       );
     };
     box.querySelector('.tab-forward-btn').onclick = () => {
@@ -2690,13 +2693,14 @@ async function openServerDraft(msg, accId, mailbox) {
     openCompose(
       { account: local.account || accId, to: local.to, cc: local.cc, bcc: local.bcc, subject: local.subject, text: local.text },
       null,
-      { draftId: local.id, forwardFrom: link, serverDraft: link, resumed: true }
+      { draftId: local.id, forwardFrom: link, serverDraft: link, resumed: true, fileNames: local.fileNames || [] }
     );
     return;
   }
   openCompose(
     {
-      account: accId,
+      // (差出人を別のアカウントに変えて保存した下書きなら、その差出人で開く)
+      account: state.accounts.find((a) => a.hasPass && (a.email || '').toLowerCase() === extractEmail(msg.from).toLowerCase())?.id || accId,
       to: splitAddresses(msg.to).join(', '),
       cc: splitAddresses(msg.cc).join(', '),
       bcc: splitAddresses(msg.bcc).join(', '),
@@ -2707,6 +2711,11 @@ async function openServerDraft(msg, accId, mailbox) {
     { forwardFrom: link, serverDraft: link }
   );
 }
+
+// どのメールへの返信か(送るときに In-Reply-To / References として付け、相手のメールソフトで同じ会話にまとまる)
+const replyLink = (msg, accId, mailbox) => ({
+  replyOf: { account: accId, mailbox, uid: msg.uid, messageId: msg.messageId || '', references: msg.references || '' },
+});
 
 let openMessageSeq = 0; // 連続で開いたとき、後から完了した古い取得でプレビューを上書きしない
 
@@ -2804,7 +2813,8 @@ async function openMessage(msgMeta, rowEl) {
           subject: msg.subject,
           date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
           text: msgPlainText(msg),
-        }
+        },
+        replyLink({ ...msg, uid: msgMeta.uid }, accId, mailbox)
       );
     };
     $('#reply-all-btn').onclick = () => {
@@ -2823,7 +2833,8 @@ async function openMessage(msgMeta, rowEl) {
           subject: msg.subject,
           date: msg.date ? new Date(msg.date).toLocaleString('ja-JP') : '',
           text: msgPlainText(msg),
-        }
+        },
+        replyLink({ ...msg, uid: msgMeta.uid }, accId, mailbox)
       );
     };
     $('#forward-btn').onclick = () => {
@@ -3701,6 +3712,7 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
   state.composeDraftId = opts.draftId || null;
   state.forwardFrom = opts.forwardFrom || null;
   state.serverDraft = opts.serverDraft || null; // サーバー上の下書き {account, mailbox, uid}
+  state.replyOf = opts.replyOf || null;
   // 下書きを開いたときは「削除」、新規作成中は「破棄」と表示する
   $('#compose-discard').textContent = opts.draftId ? '🗑️ 下書きを削除' : '🗑️ 破棄';
   const select = $('#compose-from');
@@ -3739,6 +3751,18 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
     text = `${text}\n\n${sig}`;
   }
   $('#compose-text').value = text;
+  if (opts.draftId && opts.fileNames?.length) {
+    toast(`この下書きには、ファイル(${opts.fileNames.slice(0, 3).join('、')}${opts.fileNames.length > 3 ? ` ほか ${opts.fileNames.length - 3} 件` : ''})を付けていました。ファイルは下書きに残らないため、付け直してください`, { ms: 12000 });
+  }
+  if (opts.draftId && opts.forwardFrom && !opts.serverDraft) {
+    // 転送の書きかけ: 転送元のメールがまだあるか確かめる(無ければ、元の添付は付けられない)
+    const link = opts.forwardFrom;
+    api(`/api/messages/${link.uid}?account=${encodeURIComponent(link.account || '')}&mailbox=${encodeURIComponent(link.mailbox || 'INBOX')}`).catch((err) => {
+      if (!/見つかりません/.test(err.message) || !sameServerDraft(state.forwardFrom, link)) return;
+      state.forwardFrom = null;
+      toast('転送元のメールが見つかりません(削除・移動されたか、この PC に無いアカウントのメールです)。本文はこのまま送れますが、元の添付は付きません', { ms: 12000 });
+    });
+  }
   if (opts.serverDraft) {
     toast(
       opts.resumed
@@ -3789,7 +3813,10 @@ function openComposeDialog(prefill = {}, replyContext = null, opts = {}) {
 const composeDraftBody = () => ({
   id: state.composeDraftId || undefined,
   ...composeSnapshot(),
-  ...(state.serverDraft ? { serverDraft: state.serverDraft } : {}),
+  ...(state.serverDraft ? { serverDraft: state.serverDraft } : state.forwardFrom ? { forwardFrom: state.forwardFrom } : {}),
+  ...(state.replyOf ? { replyOf: state.replyOf } : {}),
+  // 付けたファイルの中身は下書きに残らない。開き直したときに付け忘れないよう、名前だけ残す
+  fileNames: [...$('#compose-files').files].map((f) => f.name),
 });
 async function saveComposeAsDraft() {
   const draft = await api('/api/drafts', {
@@ -3805,7 +3832,8 @@ async function saveComposeAsDraft() {
 // (以前はこのアプリの中の下書きにだけ保存していたため、下書きフォルダの下書きは古いままで、
 //  そこから開き直して送ると古い本文で送られていた)
 // 書き換えられなかったときは、本体がこのアプリの中の下書きに残す。返り値: 'server'(書き換えた) | 'local'(アプリの中に残した)
-const serverDraftBody = () => ({ ...composeSnapshot(), ...state.serverDraft, localDraftId: state.composeDraftId || undefined });
+// (account は下書きのある場所。画面で選んでいる差出人は fromAccount で渡す)
+const serverDraftBody = () => ({ ...composeSnapshot(), fromAccount: $('#compose-from').value, ...state.serverDraft, localDraftId: state.composeDraftId || undefined });
 async function saveComposeToServerDraft() {
   const r = await api('/api/server-draft', { method: 'POST', body: JSON.stringify(serverDraftBody()) });
   if (r.ok) {
@@ -4273,6 +4301,8 @@ $('#compose-form').onsubmit = async (e) => {
       bccSelf,
       attachments: await collectAttachments(),
       forwardFrom: state.forwardFrom,
+      fromServerDraft: Boolean(state.serverDraft),
+      replyOf: state.replyOf || undefined,
       sendId: composeSendId,
     };
     // (宛先は To・CC・BCC のどれかにあればよい。BCC だけで送れば、受け取った人どうしにアドレスが見えない)
@@ -4402,7 +4432,13 @@ function openDraftsDialog(accId = null) {
         null,
         // draftId 付きは本文をそのまま復元(署名の自動挿入なし)。
         // サーバー上の下書きを編集した続きなら、元の下書きとのつながりも戻す(添付を引き継ぎ、送ったら元の下書きも片付ける)
-        { draftId: d.id, ...(d.serverDraft ? { serverDraft: d.serverDraft, forwardFrom: d.serverDraft, resumed: true } : {}) }
+        {
+          draftId: d.id,
+          replyOf: d.replyOf || null,
+          fileNames: d.fileNames || [],
+          ...(d.forwardFrom ? { forwardFrom: d.forwardFrom } : {}),
+          ...(d.serverDraft ? { serverDraft: d.serverDraft, forwardFrom: d.serverDraft, resumed: true } : {}),
+        }
       );
     };
     tr.querySelector('.draft-del').onclick = async () => {

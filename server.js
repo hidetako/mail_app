@@ -21,6 +21,8 @@ const Anthropic = require('@anthropic-ai/sdk');
 const MailComposer = require('nodemailer/lib/mail-composer');
 const { Pop3Client } = require('./lib/pop3');
 const { buildZip } = require('./lib/zip');
+const { writeFileSafe, readJsonSafe } = require('./lib/safe-file');
+const { requestGuard } = require('./lib/request-guard');
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || __dirname; // テスト時に差し替え可能
@@ -62,7 +64,16 @@ try {
   }
 } catch {}
 
+// 書き終える前に止まったときに残る、書きかけのファイルを片付ける
+try {
+  for (const f of fs.readdirSync(DATA_DIR)) {
+    const p = path.join(DATA_DIR, f);
+    if (/\.json\.tmp-\d+$/.test(f) && Date.now() - fs.statSync(p).mtimeMs > 60 * 1000) fs.rmSync(p, { force: true });
+  }
+} catch {}
+
 const app = express();
+app.use(requestGuard({ pin: Boolean(process.env.LAN_PIN), allowedHosts: process.env.ALLOWED_HOSTS }));
 app.use(express.json({ limit: '30mb' }));
 
 // 画面(ブラウザ)から最後に使われた時刻。監視役(scripts/start.js)が「画面を閉じて放置している
@@ -359,12 +370,9 @@ app.use(express.static(path.join(__dirname, 'public')));
 // ---- 設定の読み書き ----
 
 function loadConfig() {
-  let config;
-  try {
-    config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  } catch {
-    return { accounts: [] };
-  }
+  const config0 = readJsonSafe(CONFIG_PATH, null);
+  if (!config0 || typeof config0 !== 'object') return { accounts: [] };
+  let config = config0;
   // 旧形式(単一アカウント)からの移行
   if (config.user && !config.accounts) {
     config = {
@@ -387,17 +395,13 @@ function loadConfig() {
 }
 
 function saveConfig(config) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600 });
+  writeFileSafe(CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600 });
 }
 
 function loadContacts() {
-  try {
-    const contacts = JSON.parse(fs.readFileSync(CONTACTS_PATH, 'utf8'));
-    // 旧データにtags/memoが無い場合の補完
-    return contacts.map((c) => ({ tags: [], memo: '', ...c }));
-  } catch {
-    return [];
-  }
+  const contacts = readJsonSafe(CONTACTS_PATH, []);
+  // 旧データにtags/memoが無い場合の補完
+  return Array.isArray(contacts) ? contacts.map((c) => ({ tags: [], memo: '', ...c })) : [];
 }
 
 function normalizeTags(tags) {
@@ -416,7 +420,7 @@ function findDuplicateEmail(contacts, email, excludeId) {
 }
 
 function saveContacts(contacts) {
-  fs.writeFileSync(CONTACTS_PATH, JSON.stringify(contacts, null, 2));
+  writeFileSafe(CONTACTS_PATH, JSON.stringify(contacts, null, 2));
 }
 
 function accountSummary(a) {
@@ -1178,17 +1182,13 @@ function pop3Paths(accountId) {
 }
 
 function loadPop3Index(accountId) {
-  try {
-    return JSON.parse(fs.readFileSync(pop3Paths(accountId).indexPath, 'utf8'));
-  } catch {
-    return {};
-  }
+  return readJsonSafe(pop3Paths(accountId).indexPath, {}, { remember: false }) || {};
 }
 
 function savePop3Index(accountId, index) {
   const { dir, indexPath } = pop3Paths(accountId);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(indexPath, JSON.stringify(index));
+  writeFileSafe(indexPath, JSON.stringify(index), { flush: false, remember: false }); // (大きく、何度も書くので軽くする)
 }
 
 // index.json の読み書きを直列化する(並行リクエストの「読んで書き戻す」が
@@ -2471,7 +2471,7 @@ function draftsForSync(config) {
   for (const d of loadDrafts()) {
     const key = keyById.get(d.account);
     if (!key) continue;
-    (out[key] ||= []).push({ ...d, account: undefined });
+    (out[key] ||= []).push({ ...draftLinksForSync(d, config), account: undefined });
   }
   return out;
 }
@@ -2526,10 +2526,10 @@ function applyRemoteDrafts(config, doc) {
       if (!r?.id || (tombs[r.id] || 0) >= draftTime(r)) continue;
       const i = drafts.findIndex((d) => d.id === r.id);
       if (i < 0) {
-        drafts.push({ ...r, account: accId });
+        drafts.push({ ...draftLinksFromSync(r, config), account: accId });
         dirty = true;
       } else if (draftTime(r) > draftTime(drafts[i])) {
-        drafts[i] = { ...r, account: accId };
+        drafts[i] = { ...draftLinksFromSync(r, config), account: accId };
         dirty = true;
       }
     }
@@ -5603,6 +5603,7 @@ app.get('/api/messages/:uid', async (req, res, next) => {
         date: parsed.date,
         text: parsed.text || '',
         html: parsed.html || null,
+        ...threadInfoOf(parsed.messageId, parsed.references, parsed.inReplyTo),
         ...riskHeadersOf(parsed.replyTo?.text, (parsed.headerLines || []).map((h) => h.line).join('\r\n')),
         attachments: (parsed.attachments || []).map((a) => ({
           filename: a.filename,
@@ -5699,6 +5700,7 @@ async function fetchImapBody(client, uid) {
     date: meta.envelope?.date,
     text: text || '',
     html: html || null,
+    ...threadInfoFromHeaders(meta.envelope?.messageId, meta.headers ? meta.headers.toString('utf8') : ''),
     ...riskHeadersOf(addressToText(meta.envelope?.replyTo), meta.headers ? meta.headers.toString('utf8') : ''),
     partFailed,
     attachments: st.attachments.map((a) => ({
@@ -5888,7 +5890,7 @@ async function fetchStructure(client, uid) {
   for await (const m of client.fetch(
     String(uid),
     // (headers: 危険なメールの見分けに使う、受信サーバーによる差出人の確認の結果。同じ問い合わせで一緒に取る)
-    { uid: true, envelope: true, bodyStructure: true, headers: ['authentication-results', 'received-spf'] },
+    { uid: true, envelope: true, bodyStructure: true, headers: ['authentication-results', 'received-spf', 'references', 'in-reply-to'] },
     { uid: true }
   )) {
     return m;
@@ -5898,6 +5900,49 @@ async function fetchStructure(client, uid) {
 
 // 危険なメールの見分け(public/mail-risk.js)に渡す材料: 返信先と、受信サーバーが付けた差出人の確認の結果。
 // どちらも、いちばん上(= 最後に受け取ったサーバーが付けたもの)だけを使う。下にあるものは送る側が書き足せる
+// 返信を同じ会話としてつなぐための情報(このメールの番号と、それまでのやり取りの番号)
+const MSG_ID_RE = /<[^<>\s]{1,900}>/g;
+const msgIdsOf = (v) => (Array.isArray(v) ? v.join(' ') : String(v || '')).match(MSG_ID_RE) || [];
+function threadInfoOf(messageId, references, inReplyTo) {
+  const id = msgIdsOf(messageId)[0] || '';
+  const refs = msgIdsOf(references);
+  return { messageId: id, references: (refs.length ? refs : msgIdsOf(inReplyTo).slice(0, 1)).slice(-30).join(' ') };
+}
+function threadInfoFromHeaders(messageId, rawHeaders) {
+  const text = String(rawHeaders || '').replace(/\r?\n[ \t]+/g, ' ');
+  const get = (name) => (text.match(new RegExp(`^${name}:(.*)$`, 'im')) || [])[1] || '';
+  return threadInfoOf(messageId, get('references'), get('in-reply-to'));
+}
+// 返信元の指定(replyOf)から、送るメールに付ける In-Reply-To / References を作る。
+// 前の版で控えたメールには番号が入っていないので、そのときだけメールサーバーに聞く。分からなくても送信は止めない
+async function replyHeadersOf(replyOf) {
+  if (!replyOf || typeof replyOf !== 'object') return {};
+  let info = threadInfoOf(replyOf.messageId, replyOf.references);
+  if (!info.messageId && replyOf.account && replyOf.uid) {
+    try {
+      const account = getAccount(replyOf.account);
+      const mailbox = String(replyOf.mailbox || 'INBOX');
+      let timer;
+      const lookup = isPop3(account)
+        ? parseFullMessage(account, replyOf.uid, mailbox).then((m) => threadInfoOf(m.messageId, m.references, m.inReplyTo))
+        : withImap(account.id, async (client) => {
+            const lock = await client.getMailboxLock(mailbox);
+            try {
+              const meta = await fetchStructure(client, Number(replyOf.uid));
+              return threadInfoFromHeaders(meta?.envelope?.messageId, meta?.headers?.toString('utf8'));
+            } finally {
+              lock.release();
+            }
+          });
+      info = (await Promise.race([lookup, new Promise((r) => (timer = setTimeout(r, 6000)))]).finally(() => clearTimeout(timer))) || info;
+    } catch (err) {
+      console.log(`返信元の番号を取れませんでした(会話のつながりなしで送ります): ${err.message}`);
+    }
+  }
+  if (!info.messageId) return {};
+  return { inReplyTo: info.messageId, references: [...new Set([...msgIdsOf(info.references), info.messageId])].join(' ') };
+}
+
 function riskHeadersOf(replyTo, rawHeaders) {
   const out = {};
   if (replyTo) out.replyTo = String(replyTo).slice(0, 500);
@@ -6510,8 +6555,20 @@ function smtpFailureReason(e) {
   else if (/relay|not permitted|access denied|5\.7\.1/i.test(text)) jp = 'メールサーバーが、この宛先への送信を許可していません';
   else if (/syntax|bad (address|recipient)|5\.1\.3|invalid address/i.test(text) || code === 501 || code === 553) jp = 'アドレスの形が正しくないようです';
   else if (code >= 400 && code < 500) jp = 'メールサーバーが一時的に受け付けませんでした(少し待つと送れることがあります)';
+  if (!code && /connection|socket|timeout|closed|ECONN|ETIMEDOUT/i.test(`${e?.code || ''} ${text}`)) {
+    return '送っている途中で接続が切れました(届いている可能性があります。相手に確かめてから送り直してください)';
+  }
   const reply = smtpReplyOf(e).slice(0, 120);
   return reply ? `${jp}(サーバーの応答: ${reply})` : jp;
+}
+
+// 中身を渡すところで断られたとき、人数を減らせば通る見込みがあるか。
+// ログインの失敗・差出人の拒否・迷惑メールの判定・大きすぎる などは、人数を減らしても同じなので、やり直さない
+// (以前はこれらでも人数を半分にして何度もやり直し、ログインを繰り返して締め出される恐れがあった)
+function mayBeTooManyAtData(e) {
+  if (!e?.responseCode || e.command !== 'DATA') return false;
+  if (isTooManyRecipients(e)) return true;
+  return !/spam|virus|malware|phish|block|policy|content|too (large|big)|size|storage|quota|\b5\.(2|3|7)\.\d/i.test(String(e.response || e.message || ''));
 }
 
 // 返り値: { messageId, raw(送った中身。BCC の行は入っていない), accepted: [アドレス], failed: [{address, reason}] }
@@ -6530,6 +6587,7 @@ async function sendToAllRecipients(transporter, mailOptions, host) {
   const tries = new Map(); // アドレス → 一時的な断りでやり直した回数
   let rounds = 0;
   let stalls = 0; // 1 人も受け付けられなかった回が続いた数
+  let reduced = false; // 中身を渡すところで断られて、人数を減らした
   const giveUp = (list, e) => {
     for (const a of list) if (!failed.has(a)) failed.set(a, smtpFailureReason(e));
   };
@@ -6548,10 +6606,10 @@ async function sendToAllRecipients(transporter, mailOptions, host) {
     } catch (err) {
       if (err.code === 'EENVELOPE' && (err.rejectedErrors || []).length) {
         errors = err.rejectedErrors; // この回の宛先がすべて断られた(中身は渡していない)
-      } else if (err.responseCode && chunk.length > 1) {
+      } else if (chunk.length > 1 && mayBeTooManyAtData(err)) {
         // 宛先は通ったのに、中身を渡すところで断られた: 人数を半分にしてやり直す(何も送られていないので、重ねて届かない)
         size = Math.max(1, Math.floor(chunk.length / 2));
-        smtpRcptLimit.set(host, size); // (次からは、この人数から始める)
+        reduced = true;
         if (++stalls > 6) {
           giveUp(pending, err);
           break;
@@ -6560,11 +6618,16 @@ async function sendToAllRecipients(transporter, mailOptions, host) {
       } else {
         // 応答の無い失敗(回線が切れた など): 届いたかどうか分からないので、やり直さない
         if (!accepted.length) throw err;
-        giveUp(pending, err);
+        giveUp(chunk, err);
+        for (const a of rest) if (!failed.has(a)) failed.set(a, 'この宛先にはまだ送っていません(その前の宛先で送信が止まったため)');
         break;
       }
     }
     accepted.push(...ok);
+    if (reduced && ok.length) {
+      smtpRcptLimit.set(host, size); // 減らしたら通った: 次からは、この人数から始める(通らなかったときは覚えない)
+      reduced = false;
+    }
     const again = [];
     for (const e of errors) {
       const addr = String(e.recipient || '');
@@ -6606,7 +6669,7 @@ async function sendToAllRecipients(transporter, mailOptions, host) {
 
 // メール送信の共通処理(即時送信・予約送信の両方から使う)
 // 返り値の failed: 送れなかった宛先 [{address, reason}](全員に送れたら空)
-async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attachments }) {
+async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attachments, inReplyTo, references }) {
   const transporter = nodemailer.createTransport({
     host: account.smtp.host,
     port: account.smtp.port,
@@ -6627,6 +6690,9 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
     bcc: bccList.length ? bccList.join(', ') : undefined,
     subject: subject || '(件名なし)',
     text,
+    // どのメールへの返信か(相手のメールソフトで、元のメールと同じ会話にまとまる)
+    inReplyTo: inReplyTo || undefined,
+    references: references || undefined,
     attachments: (attachments || []).map((a) => ({
       filename: a.filename || 'attachment',
       content: Buffer.from(a.data, 'base64'),
@@ -6678,19 +6744,25 @@ async function deliverMail(account, { to, cc, bcc, subject, text, bccSelf, attac
 }
 
 // 転送元メールの添付ファイルを取り出して添付リストに変換
+// (thread: サーバー上の下書きを送るとき、その下書きが「どのメールへの返信か」も一緒に返す)
 async function resolveForwardAttachments(forwardFrom) {
-  if (!forwardFrom?.account || !forwardFrom?.uid) return [];
+  if (!forwardFrom?.account || !forwardFrom?.uid) return { attachments: [], thread: {} };
   const account = getAccount(forwardFrom.account);
   const parsed = await parseFullMessage(
     account,
     forwardFrom.uid,
     forwardFrom.mailbox || 'INBOX'
   );
-  return (parsed.attachments || []).map((a, i) => ({
-    filename: a.filename || `attachment-${i + 1}`,
-    contentType: a.contentType || 'application/octet-stream',
-    data: a.content.toString('base64'),
-  }));
+  return {
+    attachments: (parsed.attachments || []).map((a, i) => ({
+      filename: a.filename || `attachment-${i + 1}`,
+      contentType: a.contentType || 'application/octet-stream',
+      data: a.content.toString('base64'),
+    })),
+    thread: parsed.inReplyTo
+      ? { inReplyTo: msgIdsOf(parsed.inReplyTo)[0], references: msgIdsOf(parsed.references).join(' ') || msgIdsOf(parsed.inReplyTo)[0] }
+      : {},
+  };
 }
 
 // ---- 二重送信の防止 ----
@@ -6752,7 +6824,7 @@ function checkDuplicateSend(sendId, fp) {
 
 // メール送信(送信済みフォルダにも保存 → 他の PC からも見える)
 app.post('/api/send', async (req, res, next) => {
-  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom, sendId } =
+  const { account: accountId, to, cc, bcc, subject, text, bccSelf, attachments, forwardFrom, fromServerDraft, replyOf, sendId } =
     req.body || {};
   // (宛先は To・CC・BCC のどれかにあればよい。BCC だけで送れば、受け取った人どうしにアドレスが見えない)
   if (!(to || cc || bcc) || !text) {
@@ -6771,10 +6843,9 @@ app.post('/api/send', async (req, res, next) => {
       return res.status(dup.status).json(dup.body);
     }
     for (const k of keys) sendingNow.set(k, Date.now());
-    const allAttachments = [
-      ...(attachments || []),
-      ...(await resolveForwardAttachments(forwardFrom)), // 転送時は元の添付も含める
-    ];
+    const carried = await resolveForwardAttachments(forwardFrom); // 転送時は元の添付も含める
+    const allAttachments = [...(attachments || []), ...carried.attachments];
+    const thread = { ...(fromServerDraft ? carried.thread : {}), ...(await replyHeadersOf(replyOf)) };
     // 送信の記録(件名が空で届いた、二重に届いた、という報告の切り分け用。本文は残さない)
     console.log(
       `送信: ${account.email || account.user} → ${String(to || cc || "(BCC のみ)").slice(0, 80)} ` +
@@ -6788,6 +6859,7 @@ app.post('/api/send', async (req, res, next) => {
       text,
       bccSelf,
       attachments: allAttachments,
+      ...thread,
     });
     recordSent({
       at: Date.now(),
@@ -6818,15 +6890,12 @@ app.get('/api/sent-log', (req, res) => {
 const DRAFTS_PATH = path.join(DATA_DIR, 'drafts.json');
 
 function loadDrafts() {
-  try {
-    return JSON.parse(fs.readFileSync(DRAFTS_PATH, 'utf8'));
-  } catch {
-    return [];
-  }
+  const list = readJsonSafe(DRAFTS_PATH, []);
+  return Array.isArray(list) ? list : [];
 }
 
 function saveDrafts(drafts) {
-  fs.writeFileSync(DRAFTS_PATH, JSON.stringify(drafts));
+  writeFileSafe(DRAFTS_PATH, JSON.stringify(drafts));
 }
 
 app.get('/api/drafts', (req, res) => {
@@ -6835,7 +6904,30 @@ app.get('/api/drafts', (req, res) => {
 
 // このアプリの中の下書きを 1 件保存する(同じ id があれば置き換える)
 // serverDraft: メールサーバーの「下書き」フォルダにある下書きを開いて編集した続きのとき、元の下書きの場所
-function saveLocalDraft({ id, account, to, cc, bcc, subject, text, bccSelf, serverDraft }) {
+// forwardFrom / replyOf: 転送・返信の書きかけのとき、どのメールの転送・返信か(転送は、送るときに元の添付を付ける)
+// fileNames: 付けていたファイルの名前(中身は残さない)
+const DRAFT_LINK_KEYS = ['account', 'accountKey', 'mailbox', 'uid', 'messageId', 'references'];
+const draftLinkOf = (v) => (v && typeof v === 'object' ? Object.fromEntries(DRAFT_LINK_KEYS.filter((k) => v[k]).map((k) => [k, v[k]])) : null);
+// アカウントの番号は PC ごとに違うので、ほかの PC へ渡すときはアドレスに置き換え、受け取ったらその PC の番号に戻す
+function draftLinksForSync(draft, config) {
+  const out = { ...draft };
+  for (const k of ['forwardFrom', 'replyOf']) {
+    if (!draft[k]) continue;
+    const a = config.accounts.find((x) => x.id === draft[k].account);
+    out[k] = { ...draft[k], account: undefined, accountKey: a ? accountSyncKey(a) : draft[k].accountKey };
+  }
+  return out;
+}
+function draftLinksFromSync(draft, config) {
+  const out = { ...draft };
+  for (const k of ['forwardFrom', 'replyOf']) {
+    if (!draft[k]) continue;
+    const a = config.accounts.find((x) => accountSyncKey(x) === draft[k].accountKey);
+    out[k] = { ...draft[k], account: a?.id };
+  }
+  return out;
+}
+function saveLocalDraft({ id, account, to, cc, bcc, subject, text, bccSelf, serverDraft, forwardFrom, replyOf, fileNames }) {
   const drafts = loadDrafts();
   const link =
     serverDraft && serverDraft.account && serverDraft.mailbox && serverDraft.uid
@@ -6851,6 +6943,9 @@ function saveLocalDraft({ id, account, to, cc, bcc, subject, text, bccSelf, serv
     text: text || '',
     bccSelf: Boolean(bccSelf),
     ...(link ? { serverDraft: link } : {}),
+    ...(forwardFrom && !link ? { forwardFrom: draftLinkOf(forwardFrom) } : {}),
+    ...(replyOf ? { replyOf: draftLinkOf(replyOf) } : {}),
+    ...(Array.isArray(fileNames) && fileNames.length ? { fileNames: fileNames.slice(0, 50).map((n) => String(n).slice(0, 200)) } : {}),
     savedAt: new Date().toISOString(),
   };
   const idx = drafts.findIndex((d) => d.id === draft.id);
@@ -6876,11 +6971,11 @@ app.post('/api/drafts', (req, res) => {
 //  - 書き換えられなかったとき(回線が切れている・元の下書きがもう無い など)は、このアプリの中の下書きに残す(内容は失わない)
 const serverDraftSaving = new Map(); // `${account}:${mailbox}:${uid}` → 書き換えている最中の処理
 
-async function replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject, text }) {
+async function replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject, text }, sender = account) {
   const parsed = await parseFullMessage(account, uid, mailbox); // (元の下書きが無ければ、ここで止まる)
-  const from = account.name
-    ? `"${account.name.replace(/"/g, '')}" <${account.email || account.user}>`
-    : account.email || account.user;
+  const from = sender.name
+    ? `"${sender.name.replace(/"/g, '')}" <${sender.email || sender.user}>`
+    : sender.email || sender.user;
   const node = new MailComposer({
     from,
     to: to || undefined,
@@ -6897,43 +6992,75 @@ async function replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject,
     references: parsed.references || undefined,
   }).compile();
   node.keepBcc = true; // (下書きなので、BCC の宛先も残す)
+  const draftMessageId = node.messageId();
   const raw = await node.build();
   return withImap(account.id, async (client) => {
     const appended = await client.append(mailbox, raw, ['\\Draft', '\\Seen']);
-    await trashOrDelete(client, mailbox, String(Number(uid)));
+    // (新しい版はもう入っているので、古い版を片付けられなくても失敗とは扱わない。
+    //  失敗と扱うと、同じ内容がこのアプリの中の下書きにも残って二重になる)
+    await trashOrDelete(client, mailbox, String(Number(uid))).catch((err) => console.log(`古い下書きを片付けられませんでした: ${err.message}`));
     // この接続が下書きフォルダを開いたままだと、いま足した下書きを数に入れないサーバーがある(一覧に出てこない)。
     // いったん閉じて、次に開くときに数え直させる
     await client.mailboxClose().catch(() => {});
-    return appended?.uid || null;
+    if (appended?.uid) return appended.uid;
+    // 入れたメールの番号を返さないサーバー: 新しいほうから探す(分からないと、続けて保存した分を書き換えられない)
+    const lock = await client.getMailboxLock(mailbox);
+    try {
+      const n = client.mailbox.exists;
+      let found = null;
+      if (n) {
+        for await (const m of client.fetch(`${Math.max(1, n - 9)}:${n}`, { uid: true, envelope: true })) {
+          if (m.envelope?.messageId === draftMessageId) found = m.uid;
+        }
+      }
+      return found;
+    } catch {
+      return null;
+    } finally {
+      lock.release();
+      await client.mailboxClose().catch(() => {});
+    }
   });
 }
 
 app.post('/api/server-draft', async (req, res, next) => {
-  const { account: accountId, mailbox, uid, localDraftId, to, cc, bcc, subject, text, bccSelf } = req.body || {};
+  const { account: accountId, fromAccount, mailbox, uid, localDraftId, to, cc, bcc, subject, text, bccSelf } = req.body || {};
   let account;
+  let sender; // 画面で選んでいる差出人(下書きのあるアカウントと違うことがある)
   try {
     account = getAccount(accountId);
+    sender = (fromAccount && loadConfig().accounts.find((a) => a.id === fromAccount)) || account;
   } catch (err) {
     return next(err);
   }
   if (isPop3(account) || !mailbox || !uid) return res.status(400).json({ error: '書き換える下書きを指定してください' });
   const key = `${account.id}:${mailbox}:${uid}`;
   try {
-    // (閉じるときの保存が重なっても、同じ下書きを 2 回書き換えない)
-    let work = serverDraftSaving.get(key);
-    if (!work) {
-      work = replaceServerDraft(account, mailbox, uid, { to, cc, bcc, subject, text });
-      serverDraftSaving.set(key, work);
-      work.catch(() => {}).finally(() => serverDraftSaving.delete(key));
+    // 同じ下書きの保存が重なったとき: 内容が同じなら 1 回で済ませ、違えば(保存中に書き足した など)、
+    // 先の保存が終わってから、その新しい版をさらに書き換える(後から来た内容を捨てない)
+    const content = { to, cc, bcc, subject, text };
+    const same = JSON.stringify([sender.id, content]);
+    const running = serverDraftSaving.get(key);
+    let entry = running;
+    if (!running || running.same !== same) {
+      entry = { same };
+      entry.work = (async () => {
+        const base = running ? await running.work.catch(() => uid) : uid;
+        if (!base) throw new Error('書き換えた下書きの場所が分かりません');
+        return replaceServerDraft(account, mailbox, base, content, sender);
+      })();
+      serverDraftSaving.set(key, entry);
+      const done = () => serverDraftSaving.get(key) === entry && serverDraftSaving.delete(key);
+      entry.work.then(done, done);
     }
-    const newUid = await work;
+    const newUid = await entry.work;
     // 途中で自動保存していた写し(このアプリの中の下書き)は、もう要らない
     if (localDraftId) saveDrafts(loadDrafts().filter((d) => d.id !== localDraftId));
     console.log(`下書きフォルダの下書きを書き換えました: ${account.email || account.user} ${mailbox}`);
     res.json({ ok: true, mailbox, uid: newUid });
   } catch (err) {
     console.log(`下書きフォルダの下書きを書き換えられませんでした(このアプリの中の下書きに残します): ${err.message}`);
-    const draft = saveLocalDraft({ id: localDraftId, account: account.id, to, cc, bcc, subject, text, bccSelf, serverDraft: { account: account.id, mailbox, uid } });
+    const draft = saveLocalDraft({ id: localDraftId, account: sender.id, to, cc, bcc, subject, text, bccSelf, serverDraft: { account: account.id, mailbox, uid } });
     res.json({ ok: false, savedLocal: true, draft, error: err.message });
   }
 });
@@ -6981,15 +7108,12 @@ app.post('/api/messages/:uid/move', async (req, res, next) => {
 const OUTBOX_PATH = path.join(DATA_DIR, 'outbox.json');
 
 function loadOutbox() {
-  try {
-    return JSON.parse(fs.readFileSync(OUTBOX_PATH, 'utf8'));
-  } catch {
-    return [];
-  }
+  const list = readJsonSafe(OUTBOX_PATH, []);
+  return Array.isArray(list) ? list : [];
 }
 
 function saveOutbox(items) {
-  fs.writeFileSync(OUTBOX_PATH, JSON.stringify(items));
+  writeFileSafe(OUTBOX_PATH, JSON.stringify(items));
 }
 
 // 予約送信は取りやめた。予約したメールを送れるのは「その時刻に、その PC でアプリが動いていて、ネットワークにも

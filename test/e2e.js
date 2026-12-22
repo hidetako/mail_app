@@ -383,6 +383,12 @@ function startSmtp(received) {
       const chunks = [];
       stream.on('data', (c) => chunks.push(c));
       stream.on('end', () => {
+        smtpCtl.data = (smtpCtl.data || 0) + 1;
+        if (smtpCtl.reject) {
+          const e = new Error(smtpCtl.reject.text);
+          e.responseCode = smtpCtl.reject.code;
+          return cb(e);
+        }
         received.push({
           to: session.envelope.rcptTo.map((r) => r.address),
           raw: Buffer.concat(chunks).toString('utf8'),
@@ -8415,6 +8421,150 @@ async function imapCheck(fn) {
         await new Promise((r) => setTimeout(r, 300));
       }
       assert(/LOCAL continuation 110/.test(smtpReceived[smtpReceived.length - 1]?.raw || '') && !left110.server && !left110.local, `続きを送ると、下書きフォルダの下書きも、アプリの中の続きも片付く (実際: ${JSON.stringify(left110)})`);
+    }
+
+    console.log('== 111. 返信のつながり・転送の下書き・送信の失敗・ほかのサイトからの操作・途中で切れたファイル ==');
+    {
+      const cfg111 = (await httpJson(APP_PORT, '/api/config')).accounts;
+      const acc111 = cfg111.find((a) => a.email === USER);
+      const post111 = async (url, body) => {
+        const r = await fetch(`http://127.0.0.1:${APP_PORT}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: r.status, body: await r.json() };
+      };
+      const lastSent = async (before) => {
+        for (let i = 0; i < 40 && smtpReceived.length === before; i++) await new Promise((r) => setTimeout(r, 250));
+        return smtpReceived.length > before ? simpleParser(smtpReceived[smtpReceived.length - 1].raw) : null;
+      };
+      const refsOf = (m) => [].concat(m?.references || []).join(' ');
+      const noSelfCopy = (w) => w.evaluate(() => { document.querySelector('#compose-bcc-self').checked = false; });
+
+      // (1) 返信は、元のメールと同じ会話としてつながる
+      await imapCheck((client) =>
+        client.append('INBOX', [
+          'From: thread111@example.co.jp', `To: ${USER}`, 'Subject: Thread111', `Date: ${new Date().toUTCString()}`,
+          'Message-ID: <second111@example.co.jp>', 'In-Reply-To: <first111@example.co.jp>', 'References: <first111@example.co.jp>',
+          'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="b111"', '',
+          '--b111', 'Content-Type: text/plain; charset=utf-8', '', 'thread body',
+          '--b111', 'Content-Type: text/plain; name="fwd111.txt"', 'Content-Disposition: attachment; filename="fwd111.txt"', 'Content-Transfer-Encoding: base64', '', Buffer.from('fwd 111').toString('base64'), '--b111--',
+        ].join('\r\n'))
+      );
+      const open111 = async () => {
+        await page.evaluate(async (id) => { await selectAccount(id); }, acc111.id);
+        await page.waitForSelector('#list-items tr:has-text("Thread111")', { timeout: 10000 });
+        await page.click('#list-items tr:has-text("Thread111")');
+        await page.waitForFunction(() => /thread body/.test(document.querySelector('#preview-pane .mail-body')?.textContent || ''), null, { timeout: 10000 });
+      };
+      await open111();
+      const cw111 = await composeWin(() => page.click('#reply-btn'));
+      await noSelfCopy(cw111);
+      let before = smtpReceived.length;
+      await closeWin(cw111, () => cw111.click('#compose-form button.primary'));
+      let m111 = await lastSent(before);
+      assert(m111?.inReplyTo === '<second111@example.co.jp>' && refsOf(m111) === '<first111@example.co.jp> <second111@example.co.jp>',
+        `返信に「どのメールへの返信か」が付き、相手側で同じ会話にまとまる (実際: ${JSON.stringify({ irt: m111?.inReplyTo, refs: refsOf(m111) })})`);
+
+      // 書きかけを下書きに残して、開き直して送っても、つながりは残る
+      const cw111b = await composeWin(() => page.click('#reply-btn'));
+      await cw111b.fill('#compose-subject', 'Re: Thread111 draft');
+      await cw111b.setInputFiles('#compose-files', { name: 'picked111.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+      await closeWin(cw111b, () => cw111b.click('#compose-save-draft'));
+      const openLocal111 = async (subject) => {
+        await page.evaluate(() => refreshBadges());
+        await page.evaluate(() => openDraftsDialog());
+        await page.waitForSelector('#drafts-dialog[open]', { timeout: 5000 });
+        return composeWin(() => page.click(`#drafts-items tr:has-text("${subject}") .draft-open`));
+      };
+      const cw111c = await openLocal111('Re: Thread111 draft');
+      const toast111 = await cw111c.evaluate(() => document.querySelector('#toast')?.textContent || '');
+      assert(/picked111\.txt/.test(toast111) && /付け直して/.test(toast111), `ファイルを付けていた下書きを開くと、付け直すように知らせる (実際: ${toast111.slice(0, 60)})`);
+      await noSelfCopy(cw111c);
+      before = smtpReceived.length;
+      await closeWin(cw111c, () => cw111c.click('#compose-form button.primary'));
+      m111 = await lastSent(before);
+      assert(m111?.inReplyTo === '<second111@example.co.jp>', `返信の書きかけを下書きから送っても、つながりが残る (実際: ${m111?.inReplyTo})`);
+
+      // 前の版の控えのように番号が分からないときは、メールサーバーに聞いて付ける
+      const uid111 = (await httpJson(APP_PORT, `/api/messages?account=${acc111.id}&mailbox=INBOX&refresh=1`)).messages.find((m) => m.subject === 'Thread111').uid;
+      before = smtpReceived.length;
+      await post111('/api/send', { account: acc111.id, to: 'a111@example.org', subject: '111 lookup', text: 'x', sendId: '111-lookup', replyOf: { account: acc111.id, mailbox: 'INBOX', uid: uid111 } });
+      m111 = await lastSent(before);
+      assert(m111?.inReplyTo === '<second111@example.co.jp>' && refsOf(m111).startsWith('<first111@'), `番号が控えに無いときは、メールサーバーに聞いて付ける (実際: ${m111?.inReplyTo})`);
+
+      // (2) 転送の書きかけを下書きに残しても、元の添付が抜けない
+      await open111();
+      const cw111d = await composeWin(() => page.click('#forward-btn'));
+      await cw111d.evaluate(() => toSuggest.setValue('fwd111@example.org'));
+      await closeWin(cw111d, () => cw111d.click('#compose-save-draft'));
+      const cw111e = await openLocal111('Fwd: Thread111');
+      await noSelfCopy(cw111e);
+      before = smtpReceived.length;
+      await closeWin(cw111e, () => cw111e.click('#compose-form button.primary'));
+      m111 = await lastSent(before);
+      assert(JSON.stringify((m111?.attachments || []).map((a) => a.filename)) === '["fwd111.txt"]' && !m111?.inReplyTo, `転送の書きかけを下書きから送っても、元の添付が付く (実際: ${JSON.stringify((m111?.attachments || []).map((a) => a.filename))})`);
+
+      // (3) 下書きフォルダの下書き: 差出人を変えて保存すると、その差出人で残る。保存が重なっても、後の内容が残る
+      const other111 = cfg111.find((a) => a.id !== acc111.id && a.email && a.email !== USER);
+      const drafts111 = () => imapCheck(async (client) => {
+        const out = [];
+        const lock = await client.getMailboxLock('Drafts');
+        try {
+          if (client.mailbox.exists) for await (const m of client.fetch('1:*', { uid: true, source: true })) {
+            const p = await simpleParser(m.source);
+            if (/111 server draft/.test(p.subject || '')) out.push({ uid: m.uid, from: p.from?.value?.[0]?.address || '', text: (p.text || '').trim() });
+          }
+        } finally { lock.release(); }
+        return out;
+      });
+      await imapCheck((client) => client.append('Drafts', [`From: ${USER}`, 'To: d111@example.co.jp', 'Subject: 111 server draft', 'MIME-Version: 1.0', 'Content-Type: text/plain', '', 'v0'].join('\r\n'), ['\\Draft']));
+      const base111 = { account: acc111.id, mailbox: 'Drafts', uid: (await drafts111())[0].uid, to: 'd111@example.co.jp', subject: '111 server draft' };
+      const both111 = await Promise.all([post111('/api/server-draft', { ...base111, text: 'v1' }), post111('/api/server-draft', { ...base111, text: 'v2 newer', fromAccount: other111?.id })]);
+      const left111 = await drafts111();
+      assert(both111.every((r) => r.body.ok) && left111.length === 1 && left111[0].text === 'v2 newer', `下書きの保存が重なっても、後の内容が 1 通だけ残る (実際: ${JSON.stringify(left111)})`);
+      assert(other111 && left111[0]?.from === other111.email, `差出人を変えて保存した下書きは、その差出人で残る (実際: ${left111[0]?.from})`);
+
+      // (4) 人数と関係のない理由で断られたら、何度もやり直さない
+      smtpCtl.reject = { code: 554, text: '5.7.1 Message rejected as spam' };
+      smtpCtl.data = 0;
+      const spam111 = await post111('/api/send', { account: acc111.id, to: Array.from({ length: 12 }, (_, i) => `s${i}@example.org`).join(', '), subject: '111 spam', text: 'x', sendId: '111-spam' });
+      const tried111 = smtpCtl.data;
+      smtpCtl.reject = null;
+      assert(spam111.status >= 400 && /spam/.test(spam111.body.error || '') && tried111 === 1, `迷惑メールと判定されたら 1 回でやめ、理由を知らせる (試した回数: ${tried111} / ${String(spam111.body.error).slice(0, 60)})`);
+
+      // (5) よその Web サイトからは触れない
+      const raw111 = (pathname, headers, method = 'GET') => new Promise((resolve, reject) => {
+        const rq = require('http').request({ host: '127.0.0.1', port: APP_PORT, path: pathname, method, headers }, (rs) => { rs.resume(); resolve(rs.statusCode); });
+        rq.on('error', reject);
+        rq.end();
+      });
+      const own111 = `localhost:${APP_PORT}`;
+      const codes111 = [
+        await raw111('/api/config', { Host: 'evil.example.com' }),
+        await raw111('/', { Host: `evil.example.com:${APP_PORT}` }),
+        await raw111('/api/config', { Host: own111, Origin: 'https://evil.example.com' }),
+        await raw111('/api/config', { Host: own111, Origin: 'null' }),
+        await raw111('/api/config', { Host: own111, 'Sec-Fetch-Site': 'cross-site' }),
+        await raw111('/api/config', { Host: own111, Origin: `http://${own111}`, 'Sec-Fetch-Site': 'same-origin' }),
+        await raw111('/api/config', { Host: `ando-pc:${APP_PORT}` }),
+        await raw111('/api/config', { Host: `192.168.1.5:${APP_PORT}` }),
+      ];
+      assert(codes111.join(',') === '403,403,403,403,403,200,200,200', `ほかの Web サイトからの読み取り・操作は断り、このアプリの画面・PC の名前・IP アドレスは通す (実際: ${codes111.join(',')})`);
+
+      // (6) 途中で切れたファイル・読めないファイルを「何も無い」と取り違えて消さない
+      const sf = require('../lib/safe-file');
+      const dir111 = fs.mkdtempSync(path.join(tmp, 'safe-'));
+      const f111 = path.join(dir111, 'contacts.json');
+      sf.writeFileSafe(f111, '[{"a":1}]');
+      fs.writeFileSync(f111, '[{"a":1},{"b'); // 書いている途中で切れた形
+      const known111 = sf.readJsonSafe(f111, []);
+      const f111b = path.join(dir111, 'drafts.json');
+      fs.writeFileSync(f111b, '[{"text":"half');
+      const fresh111 = sf.readJsonSafe(f111b, []);
+      const kept111 = fs.readdirSync(dir111).filter((n) => n.startsWith('drafts.json.broken-'));
+      let refused111 = false;
+      fs.mkdirSync(path.join(dir111, 'dir.json')); // 読めないもの(壊れているのではない)
+      try { sf.readJsonSafe(path.join(dir111, 'dir.json'), []); } catch { refused111 = true; }
+      assert(JSON.stringify(known111) === '[{"a":1}]' && Array.isArray(fresh111) && kept111.length === 1 && refused111 && !fs.readdirSync(dir111).some((n) => /\.tmp-/.test(n)),
+        `途中で切れたファイルは最後に読めた中身を使い、壊れたものは別の名前で残す (実際: ${JSON.stringify({ known111, kept: kept111.length, refused111 })})`);
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
