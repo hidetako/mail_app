@@ -21,3 +21,5 @@ mailapp-update-request
 mailapp-window.log
 mailapp-starting.lock
 mailapp-click.stamp
+*.tmp-[0-9]*
+*.broken-*

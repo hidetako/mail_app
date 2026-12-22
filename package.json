@@ -1,6 +1,6 @@
 {
   "name": "simple-sync-mail",
-  "version": "1.14.97",
+  "version": "1.14.98",
   "description": "複数のPCで使える、IMAP同期のシンプルなメールアプリ",
   "main": "server.js",
   "scripts": {
@@ -15,8 +15,8 @@
     "@anthropic-ai/sdk": "^0.111.0",
     "express": "^4.19.2",
     "imapflow": "^1.0.164",
-    "mailparser": "^3.7.1",
-    "nodemailer": "^9.0.3",
+    "mailparser": "~3.9.47",
+    "nodemailer": "~10.1.7",
     "sql.js": "^1.14.1"
   },
   "devDependencies": {
