@@ -851,6 +851,7 @@ function renderFolderPane() {
               label: '✅ このフォルダをすべて既読にする',
               action: () => markFolderRead(acc.id, box.path, name),
             },
+            ...(box.specialUse === '\\Junk' ? [{ label: '🚫 迷惑メール設定…', action: () => openSpamSettings() }] : []),
           ]);
         };
         pane.appendChild(div);
@@ -1928,6 +1929,7 @@ function buildMessageRow(msg) {
       anyNoReply
         ? { label: label('↩ 要返信を付ける'), action: () => mailBulkFlags({ needsReply: true }) }
         : { label: label('↩ 要返信を外す'), action: () => mailBulkFlags({ needsReply: false }) },
+      ...junkMenuItems(msgs, label),
       {
         label: label('🗑️ 削除'),
         action: async () => {
@@ -2420,6 +2422,9 @@ function updateMailBulkbar() {
   const n = state.selectedMsgs.size;
   $('#mail-bulkbar').hidden = n === 0;
   $('#mail-bulk-count').textContent = `${n} 件選択中:`;
+  const [junkItem] = junkMenuItems([...state.selectedMsgs.values()], (t) => t);
+  $('#mail-bulk-junk').hidden = !junkItem;
+  if (junkItem) $('#mail-bulk-junk').textContent = junkItem.label.replace('にする', '');
   $('#mail-sel-all').checked = n > 0 && n === (state.loadedMessages || []).length;
 }
 
@@ -2513,6 +2518,194 @@ $('#mail-bulk-delete').onclick = async () => {
     await requestDelete(groups, n);
   });
 };
+
+$('#mail-bulk-junk').onclick = () => {
+  const [item] = junkMenuItems([...state.selectedMsgs.values()], (t) => t);
+  if (item && !mailBulkBusy) item.action();
+};
+
+// ---- 迷惑メール ----
+
+// サーバーの(POP3 はこの PC の)迷惑メールフォルダかどうか
+function isJunkBox(accId, mailbox) {
+  const box = (state.foldersByAcc[accId] || []).find((b) => b.path === mailbox);
+  if (box) return box.specialUse === '\\Junk';
+  return /junk|spam|迷惑メール/i.test(String(mailbox || ''));
+}
+// 自分が書いたもの(送信済み・下書き)は、迷惑メールにする対象ではない
+function canJunk(accId, mailbox) {
+  const box = (state.foldersByAcc[accId] || []).find((b) => b.path === mailbox);
+  if (box?.specialUse) return box.specialUse !== '\\Sent' && box.specialUse !== '\\Drafts';
+  return !/^sent|\/sent|\.sent|送信済|drafts|下書き/i.test(String(mailbox || ''));
+}
+
+// 選んだメールに合わせて「迷惑メールにする」か「迷惑メールではない」のどちらかを出す
+function junkMenuItems(msgs, label) {
+  const items = msgs.map((m) => ({ accId: msgAccountId(m), mailbox: msgMailbox(m), uid: m.uid, from: m.from }));
+  if (!items.length || !items.every((i) => canJunk(i.accId, i.mailbox))) return [];
+  return items.every((i) => isJunkBox(i.accId, i.mailbox))
+    ? [{ label: label('✅ 迷惑メールではない'), action: () => markNotJunk(items) }]
+    : [{ label: label('🚫 迷惑メールにする'), action: () => openJunkDialog(items.filter((i) => !isJunkBox(i.accId, i.mailbox))) }];
+}
+
+const junkSenderOf = (from) => MailRisk.parseAddress(from).address;
+const isOwnAddress = (email) => state.accounts.some((a) => [a.email, a.user].some((x) => String(x || '').toLowerCase() === email));
+
+function openJunkDialog(items) {
+  const senders = [...new Set(items.map((i) => junkSenderOf(i.from)).filter(Boolean))];
+  const known = new Set(state.contacts.map((c) => c.email.toLowerCase()));
+  const own = senders.filter(isOwnAddress);
+  const usable = senders.filter((s) => !own.includes(s)); // 自分のアドレスは登録できない(なりすましのメールなど)
+  const inBook = usable.filter((s) => known.has(s));
+  const domains = [...new Set(usable.map((s) => s.split('@').pop()))];
+  const ownDomains = state.accounts.map((a) => String(a.email || a.user || '').toLowerCase().split('@').pop());
+  const domain = domains.length === 1 ? domains[0] : '';
+  const domainOk = Boolean(domain) && !MailRisk.FREE_MAIL.has(domain) && !ownDomains.some((d) => d === domain || d.endsWith(`.${domain}`));
+  const one = items.length === 1;
+  $('#junk-target').textContent = one ? `差出人: ${items[0].from || '(不明)'}` : `選んだ ${items.length} 件のメール`;
+  $('#junk-label-address').textContent =
+    usable.length === 1 ? `今後も ${usable[0]} からのメールは迷惑メールにする` : `今後も、選んだメールの差出人(${usable.length} 人)からのメールは迷惑メールにする`;
+  $('#junk-label-domain').textContent = `今後も @${domain} からのメールはすべて迷惑メールにする(アドレス帳の人は除く)`;
+  $('#junk-label-none').textContent = one ? '今回のこのメールだけ' : '今回選んだメールだけ';
+  const radio = (v) => document.querySelector(`#junk-choices input[value="${v}"]`);
+  radio('address').closest('label').hidden = !usable.length;
+  radio('domain').closest('label').hidden = !domainOk;
+  // アドレス帳の人・差出人の分からないメールは「今回だけ」を選んだ状態で出す(知り合いをうっかり登録しないように)
+  radio(usable.length && !inBook.length ? 'address' : 'none').checked = true;
+  $('#junk-note').textContent = inBook.length
+    ? `${inBook.slice(0, 3).join('、')}${inBook.length > 3 ? ` ほか ${inBook.length - 3} 人` : ''} はアドレス帳に登録されています。本人のアドレスを騙ったメールのこともあるので、「だけ」を選んであります。`
+    : own.length
+      ? '差出人があなた自身のアドレスになっています(騙られたものです)。自分のアドレスは登録できません。'
+      : '';
+  $('#junk-confirm').onclick = async () => {
+    const scope = document.querySelector('#junk-choices input:checked')?.value;
+    const changes =
+      scope === 'address' ? usable.map((value) => ({ value, kind: 'block' })) : scope === 'domain' ? [{ value: `@${domain}`, kind: 'block' }] : [];
+    $('#junk-dialog').close();
+    const ok = await moveJunk(items, true, changes);
+    if (ok) toast(changes.length ? '迷惑メールへ移し、差出人を登録しました(全PC共通)' : '迷惑メールへ移しました');
+  };
+  $('#junk-dialog').showModal();
+}
+
+// 受信トレイへ戻す。差出人は「迷惑メールにしない」に登録する(登録済みの指定でまた移されないように)
+async function markNotJunk(items) {
+  const senders = [...new Set(items.map((i) => junkSenderOf(i.from)).filter((s) => s && !isOwnAddress(s)))];
+  const ok = await moveJunk(items, false, senders.map((value) => ({ value, kind: 'allow' })));
+  if (ok) toast('受信トレイへ戻しました。この差出人は今後、迷惑メールにしません');
+}
+
+async function moveJunk(items, junk, changes) {
+  const groups = new Map();
+  for (const i of items) {
+    const key = JSON.stringify([i.accId, i.mailbox]);
+    if (!groups.has(key)) groups.set(key, { account: i.accId, mailbox: i.mailbox, uids: [] });
+    groups.get(key).uids.push(i.uid);
+  }
+  const errors = [];
+  const ran = await runMailBulk('移動中…', async () => {
+    await Promise.all(
+      [...groups.values()].map((g) =>
+        api('/api/messages/junk', { method: 'POST', body: JSON.stringify({ ...g, junk, changes }) }).catch((err) => errors.push(err.message))
+      )
+    );
+    state.selectedMsgs.clear();
+    clearPreview();
+    invalidateListCache();
+    await loadMessages();
+  });
+  if (!ran) {
+    toast('ほかの操作の処理中です。少し待ってからもう一度押してください');
+    return false;
+  }
+  refreshBadges();
+  if (errors.length) toast(`⚠️ ${errors[0]}`);
+  // 迷惑メールフォルダが新しくできたかもしれないので、並びに無いアカウントだけ読み直す
+  for (const { account } of groups.values()) {
+    if ((state.foldersByAcc[account] || []).some((b) => b.specialUse === '\\Junk')) continue;
+    api(`/api/mailboxes?account=${encodeURIComponent(account)}`)
+      .then((boxes) => {
+        state.foldersByAcc[account] = boxes;
+        if (state.accountId === account) state.folders = boxes;
+        saveFoldersCache();
+        renderFolderPane();
+      })
+      .catch(() => {});
+  }
+  return !errors.length;
+}
+
+function renderSpamSettings(cfg) {
+  $('#spam-auto').checked = cfg.auto;
+  $('#spam-problems').textContent = cfg.problems.map((p) => `⚠️ ${p.account}: ${p.message}`).join(' / ');
+  const fill = (sel, rules, empty) => {
+    const box = $(sel);
+    box.innerHTML = rules.length ? '' : `<div class="hint">${empty}</div>`;
+    for (const r of rules) {
+      const row = document.createElement('div');
+      row.className = 'spam-row';
+      const value = document.createElement('span');
+      value.className = 'spam-value';
+      value.textContent = r.type === 'domain' ? `${r.value} (このドメインすべて)` : r.value;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '削除';
+      del.title = 'この設定を消す';
+      del.onclick = () => changeSpamSettings({ changes: [{ value: r.value, type: r.type, kind: 'off' }] });
+      row.append(value, del);
+      box.appendChild(row);
+    }
+  };
+  fill('#spam-list-block', cfg.rules.filter((r) => r.kind === 'block' && r.type !== 'word'), 'まだありません。メールを開いて「🚫 迷惑メール」を押しても登録できます。');
+  fill('#spam-list-word', cfg.rules.filter((r) => r.type === 'word'), 'まだありません。');
+  fill('#spam-list-allow', cfg.rules.filter((r) => r.kind === 'allow'), 'まだありません。');
+}
+
+let spamChanged = false; // この画面を開いているあいだに設定を変えたか(閉じたときに一覧を読み直す)
+async function changeSpamSettings(body) {
+  $('#spam-error').textContent = '';
+  try {
+    renderSpamSettings(await api('/api/spam', { method: 'POST', body: JSON.stringify(body) }));
+    spamChanged = true;
+    return true;
+  } catch (err) {
+    $('#spam-error').textContent = `⚠️ ${err.message}`;
+    return false;
+  }
+}
+
+async function openSpamSettings() {
+  $('#spam-error').textContent = '';
+  try {
+    renderSpamSettings(await api('/api/spam'));
+  } catch (err) {
+    toast(`⚠️ ${err.message}`);
+    return;
+  }
+  spamChanged = false;
+  $('#spam-dialog').showModal();
+}
+$('#spam-settings-btn').onclick = openSpamSettings;
+$('#spam-auto').onchange = async () => {
+  const on = $('#spam-auto').checked;
+  if (!(await changeSpamSettings({ auto: on }))) $('#spam-auto').checked = !on;
+};
+$$('#spam-dialog .spam-add').forEach((form) => {
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const input = form.querySelector('input');
+    if (!input.value.trim()) return;
+    const type = form.dataset.type === 'word' ? 'word' : undefined;
+    if (await changeSpamSettings({ changes: [{ value: input.value, type, kind: form.dataset.kind }] })) input.value = '';
+    input.focus();
+  };
+});
+$('#spam-dialog').addEventListener('close', () => {
+  if (!spamChanged) return;
+  invalidateListCache();
+  loadMessages();
+  refreshBadges();
+});
 
 // スクロールで過去のメールを追加読み込み(無限スクロール)
 $('#list-scroll').addEventListener('scroll', () => {
@@ -2771,7 +2964,13 @@ async function openMessage(msgMeta, rowEl) {
             <button id="mark-star-btn" class="${msgMeta.flagged ? 'mark-on' : ''}">⭐ 重要</button>
             <button id="mark-reply-btn" class="${msgMeta.needsReply ? 'mark-on' : ''}">↩ 要返信</button>
             <button id="unread-btn">📩 未読にする</button>
-            <button id="move-btn">📁 移動</button>
+            <button id="move-btn">📁 移動</button>${
+              isJunkBox(accId, mailbox)
+                ? '<button id="junk-btn" class="primary" title="受信トレイへ戻し、この差出人を今後は迷惑メールにしない">✅ 迷惑メールではない</button>'
+                : canJunk(accId, mailbox)
+                  ? '<button id="junk-btn" title="迷惑メールフォルダへ移す(この差出人の今後の扱いも選べます)">🚫 迷惑メール</button>'
+                  : ''
+            }
             <button id="headers-btn" title="配送経路などの生ヘッダーを表示">📋 ヘッダー</button>
             <button id="delete-btn">🗑️ 削除</button>
           </div>
@@ -2861,6 +3060,11 @@ async function openMessage(msgMeta, rowEl) {
     const accType = state.accounts.find((a) => a.id === accId)?.type || 'imap';
     if (accType === 'pop3') moveBtn.hidden = true; // POP3はサーバー側フォルダがない
     moveBtn.onclick = () => openMoveDialog(accId, mailbox, msg.uid);
+    const junkBtn = $('#junk-btn');
+    if (junkBtn) {
+      const item = { accId, mailbox, uid: msg.uid, from: msg.from };
+      junkBtn.onclick = () => (isJunkBox(accId, mailbox) ? markNotJunk([item]) : openJunkDialog([item]));
+    }
     $('#headers-btn').onclick = () => openHeadersDialog(accId, mailbox, msg.uid);
     $('#mark-star-btn').onclick = async () => {
       await toggleMark(msgMeta, 'flagged');
@@ -3048,6 +3252,14 @@ async function openMoveDialog(accId, mailbox, uid) {
   $('#move-confirm').onclick = async () => {
     const target = select.value;
     if (!target) return;
+    // 迷惑メールフォルダから受信トレイへ戻すときは「迷惑メールではない」と同じ扱いにする
+    // (差出人が登録されたままだと、戻してもすぐまた移されるため)
+    if (target === 'INBOX' && isJunkBox(accId, mailbox)) {
+      const from = (state.loadedMessages || []).find((m) => msgAccountId(m) === accId && String(m.uid) === String(uid))?.from || '';
+      dlg.close();
+      await markNotJunk([{ accId, mailbox, uid, from }]);
+      return;
+    }
     try {
       await api(
         `/api/messages/${uid}/move?account=${encodeURIComponent(accId)}` +

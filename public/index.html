@@ -62,6 +62,9 @@
     <button id="ai-settings-btn" class="tool" title="Claude APIによる返信アシストの設定">
       <span class="icon">✨</span>AI設定
     </button>
+    <button id="spam-settings-btn" class="tool" title="迷惑メールにする差出人・ドメイン・件名の言葉を決める">
+      <span class="icon">🚫</span>迷惑メール
+    </button>
     <button id="settings-btn" class="tool" title="アカウント設定">
       <span class="icon">⚙️</span>アカウント設定
     </button>
@@ -83,6 +86,7 @@
           <span id="mail-bulk-count"></span>
           <button id="mail-bulk-read">既読にする</button>
           <button id="mail-bulk-unread">未読にする</button>
+          <button id="mail-bulk-junk">🚫 迷惑メール</button>
           <button id="mail-bulk-delete" class="danger">🗑️ 削除</button>
           <span class="spacer"></span>
           <button type="button" id="mail-bulk-all" title="表示中をすべて選択">すべて選択</button>
@@ -616,6 +620,59 @@
     <div class="dialog-actions">
       <button type="button" class="cancel">キャンセル</button>
       <button type="button" id="move-confirm" class="primary">移動</button>
+    </div>
+  </dialog>
+
+  <!-- メールを迷惑メールにする(今後の扱いを選ぶ) -->
+  <dialog id="junk-dialog">
+    <h2>🚫 迷惑メールにする</h2>
+    <p id="junk-target"></p>
+    <div id="junk-choices">
+      <label class="junk-choice"><input type="radio" name="junk-scope" value="address"> <span id="junk-label-address"></span></label>
+      <label class="junk-choice"><input type="radio" name="junk-scope" value="domain"> <span id="junk-label-domain"></span></label>
+      <label class="junk-choice"><input type="radio" name="junk-scope" value="none"> <span id="junk-label-none"></span></label>
+    </div>
+    <p class="hint" id="junk-note"></p>
+    <p class="hint">メールは消さずに「迷惑メール」フォルダへ移します。間違えたときは、そのフォルダで開いて「迷惑メールではない」を押すと戻ります。</p>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">キャンセル</button>
+      <button type="button" id="junk-confirm" class="primary">迷惑メールにする</button>
+    </div>
+  </dialog>
+
+  <!-- 迷惑メール設定ダイアログ -->
+  <dialog id="spam-dialog">
+    <h2>🚫 迷惑メール設定</h2>
+    <label class="spam-auto"><input type="checkbox" id="spam-auto"> 下の設定に当てはまる新着メールを、自動で「迷惑メール」フォルダへ移す</label>
+    <p class="hint">消すことはありません(フォルダへ移すだけです)。設定は全PC・全アカウント共通です。</p>
+    <div id="spam-problems" class="error"></div>
+    <h3>迷惑メールにする差出人</h3>
+    <form class="spam-add" data-kind="block" data-type="sender">
+      <input type="text" placeholder="アドレス(info@example.com)か、ドメイン(example.com)" autocomplete="off" spellcheck="false">
+      <button type="submit">＋ 追加</button>
+    </form>
+    <div class="spam-list" id="spam-list-block"></div>
+    <h3>件名にこの言葉があれば迷惑メールにする</h3>
+    <form class="spam-add" data-kind="block" data-type="word">
+      <input type="text" placeholder="例: 当選のお知らせ" autocomplete="off">
+      <button type="submit">＋ 追加</button>
+    </form>
+    <div class="spam-list" id="spam-list-word"></div>
+    <h3>迷惑メールにしない差出人(例外)</h3>
+    <form class="spam-add" data-kind="allow" data-type="sender">
+      <input type="text" placeholder="アドレス(info@example.com)か、ドメイン(example.com)" autocomplete="off" spellcheck="false">
+      <button type="submit">＋ 追加</button>
+    </form>
+    <div class="spam-list" id="spam-list-allow"></div>
+    <p class="hint">
+      アドレス帳にある人は、ドメインや件名の言葉に当てはまっても移しません(アドレスそのものを登録した場合だけ移します)。<br>
+      Gmail などのメールサービスが自分の判断で迷惑メールに入れる分は、ここでは変えられません。
+      そのメールを開いて「迷惑メールではない」を押すと受信トレイに戻ります。<br>
+      Gmail などでは、「迷惑メール」フォルダのメールは 30 日ほどで自動的に消えます。
+    </p>
+    <p class="error" id="spam-error"></p>
+    <div class="dialog-actions">
+      <button type="button" class="cancel">閉じる</button>
     </div>
   </dialog>
 
