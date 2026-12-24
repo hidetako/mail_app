@@ -1522,6 +1522,7 @@ async function pop3RefreshInto(account, dir, index, limit = POP3_FETCH_BATCH) {
     }
   });
   if (pendingDirty) fs.writeFileSync(pendingPath, JSON.stringify(pending));
+  if (imported) sweepPop3Index(index); // 迷惑メールの設定に当てはまるものは、一覧に出す前に移す
   pop3TextCacheFlush(account.id);
   if (deduped > 0) {
     console.log(`POP3: 同じメールの二重取り込みを ${deduped} 件片付けました (${account.email})`);
@@ -3393,6 +3394,10 @@ async function pullFromClient(client, viaAccount) {
       changed = true;
     }
     });
+    await section('迷惑メールの設定', async () => {
+    // 1 件ずつ新しい方を採る(別のファイルに保存するので、下の saveConfig とは関係しない)
+    if (applyRemoteSpamRules(doc.spam)) changed = true;
+    });
     await section('Google ログイン設定', async () => {
     // Google Cloud のクライアント ID / シークレット(全PC共通)。新しい方を採用
     if ((remote.oauth || 0) > stamps.oauth && doc.oauth && typeof doc.oauth === 'object') {
@@ -3783,6 +3788,7 @@ async function pushToClient(client, account, opts = {}) {
         remoteNewer('ai') && Array.isArray(remoteDoc?.aiPatterns) && remoteDoc.aiPatterns.length
           ? remoteDoc.aiPatterns
           : config.ai?.patterns || [],
+      spam: spamRulesForSync(remoteDoc?.spam),
       signatures:
         remoteNewer('signatures') && remoteDoc?.signatures
           ? remoteDoc.signatures
@@ -5332,10 +5338,11 @@ async function fetchListMessages(client, accountId, mailbox, range, byUid = fals
     }));
 }
 
-// POP3 のフォルダはローカル管理: 受信トレイのほか、送信済み・ゴミ箱を持つ
+// POP3 のフォルダはローカル管理: 受信トレイのほか、送信済み・迷惑メール・ゴミ箱を持つ
 const POP3_FOLDERS = [
   { path: 'INBOX', name: '受信トレイ', delimiter: '/', specialUse: null },
   { path: 'Sent', name: '送信済み', delimiter: '/', specialUse: '\\Sent' },
+  { path: 'Junk', name: '迷惑メール', delimiter: '/', specialUse: '\\Junk' },
   { path: 'Trash', name: 'ゴミ箱', delimiter: '/', specialUse: '\\Trash' },
 ];
 
@@ -5521,7 +5528,7 @@ app.get('/api/messages', async (req, res, next) => {
       const lock = await client.getMailboxLock(mailbox);
       timing.lock = Date.now() - tLock;
       const tFetch = Date.now();
-      try {
+      const load = async () => {
         // 検索・未読フィルタ時はUID検索してから取得(添付ファイル名も対象)
         if (q || listFilter) {
           let found = await searchImapUids(client, q, listFilter);
@@ -5556,8 +5563,12 @@ app.get('/api/messages', async (req, res, next) => {
         if (end < 1) return { total, page, pageSize, messages: [] };
         const messages = await fetchListMessages(client, account.id, mailbox, `${start}:${end}`);
         messages.sort((a, b) => new Date(b.date) - new Date(a.date));
-        if (page === 1) scheduleBodyPrefetch(account, mailbox, messages.map((m) => m.uid)); // 新しいメールの本文を先読み
-        return { total, page, pageSize, messages };
+        return { total, page, pageSize, messages, plain: true };
+      };
+      try {
+        const { plain, ...result } = mailbox === 'INBOX' ? await listWithoutSpam(client, account, load) : await load();
+        if (plain && page === 1) scheduleBodyPrefetch(account, mailbox, result.messages.map((m) => m.uid)); // 新しいメールの本文を先読み
+        return result;
       } finally {
         timing.fetch = Date.now() - tFetch;
         lock.release();
@@ -6381,7 +6392,7 @@ async function listInboxMessagesImap(account, limit, q, listFilter, listSort = n
 async function listInboxMessagesImapNow(account, limit, q, listFilter, listSort = null) {
   return withImapAccount(account, async (client) => {
     const lock = await client.getMailboxLock('INBOX');
-    try {
+    const load = async () => {
       if (q || listFilter) {
         const found = await searchImapUids(client, q, listFilter);
         const uids = found.slice(-limit);
@@ -6399,9 +6410,13 @@ async function listInboxMessagesImapNow(account, limit, q, listFilter, listSort 
       }
       const start = Math.max(1, total - limit + 1);
       const messages = await fetchListMessages(client, account.id, 'INBOX', `${start}:${total}`);
+      return { total, messages, plain: true };
+    };
+    try {
+      const { plain, ...result } = await listWithoutSpam(client, account, load);
       // 新しいメールの本文を先読み(すべての受信トレイ)
-      scheduleBodyPrefetch(account, 'INBOX', [...messages].sort((a, b) => new Date(b.date) - new Date(a.date)).map((m) => m.uid));
-      return { total, messages };
+      if (plain) scheduleBodyPrefetch(account, 'INBOX', [...result.messages].sort((a, b) => new Date(b.date) - new Date(a.date)).map((m) => m.uid));
+      return result;
     } finally {
       lock.release();
     }
@@ -6473,6 +6488,236 @@ async function findTrashPath(client) {
   return trash;
 }
 
+// 開いているフォルダのメールを別のフォルダへ移す。移せなければ、メールは元の場所に残して失敗を知らせる。
+// (部品の messageMove は、MOVE に対応しないサーバーでは「写してから消す」で代わりをするが、写すのに失敗しても
+//  消すところまで進んでしまう。移動先が使えないときにメールが失われないよう、写せたことを確かめてから消す)
+async function moveMessages(client, uidSet, target) {
+  if (client.capabilities?.has('MOVE')) {
+    if (await client.messageMove(uidSet, target, { uid: true })) return;
+  } else if (await client.messageCopy(uidSet, target, { uid: true })) {
+    await client.messageDelete(uidSet, { uid: true });
+    return;
+  }
+  const err = new Error(`「${target}」へ移せませんでした(メールは元の場所に残っています)`);
+  // (移動先のフォルダが消された・名前が変わったのかもしれないので、次は探し直す)
+  client.__junkPath = null;
+  client.__trashPath = undefined;
+  if (client.usable !== false) err.status = 502; // サーバーが断った(接続切れのときは、つなぎ直してもう一度試させる)
+  throw err;
+}
+
+// ---- 迷惑メールの設定 ----
+// 差出人・ドメイン・件名の言葉を登録しておき、受信トレイに届いた当てはまるメールを迷惑メールフォルダへ移す。
+//  - 消すことはしない。IMAP はメールサーバーの迷惑メールフォルダ、POP3 はこの PC の中の迷惑メールフォルダへ移すだけ
+//  - 受信トレイの一覧を出すとき・未読を数えるときに、取ってきた見出し(差出人・件名)だけで判断する
+//    (そのための問い合わせは増やさない。設定が 1 件も無ければ何もしない)
+//  - 設定は config.json とは別のファイルに置く。同期の取り込みは途中で待ちが入り、最後に config.json をまとめて
+//    書くので、そのあいだに登録した分が消えないようにするため
+
+const spamRules = require('./lib/spam-rules');
+const SPAM_PATH = path.join(DATA_DIR, 'spam-rules.json');
+const loadSpamRules = () => spamRules.clean(readJsonSafe(SPAM_PATH, {}));
+const saveSpamRules = (rules) => writeFileSafe(SPAM_PATH, JSON.stringify(rules, null, 1));
+
+const ownAddresses = () =>
+  new Set(loadConfig().accounts.flatMap((a) => [a.email, a.user]).map((x) => String(x || '').toLowerCase()).filter((x) => x.includes('@')));
+
+// 自動で移すときの判断。設定が無い・切ってあるときは null(= 何もしない)
+function spamMatcher() {
+  const rules = loadSpamRules();
+  if (!rules.auto.on || !spamRules.hasBlock(rules)) return null;
+  const ctx = { own: ownAddresses(), contacts: new Set(loadContacts().map((c) => String(c.email || '').toLowerCase())) };
+  return (m) => !isSyncSubject(m.subject) && Boolean(spamRules.match(m, rules, ctx));
+}
+
+// 迷惑メールフォルダの場所。無いサーバーには作る
+async function junkPathOf(client) {
+  if (client.__junkPath) return client.__junkPath;
+  const find = async () => {
+    const boxes = await client.list();
+    return (
+      boxes.find((b) => b.specialUse === '\\Junk')?.path ||
+      boxes.find((b) => /^(junk|spam|bulk ?mail|junk e-?mail|迷惑メール)$/i.test(b.name))?.path ||
+      null
+    );
+  };
+  let junk = await find();
+  if (!junk) {
+    await client.mailboxCreate('Junk');
+    junk = await find();
+  }
+  if (!junk) throw new Error('迷惑メールフォルダを用意できませんでした');
+  client.__junkPath = junk;
+  return junk;
+}
+
+const spamMoved = new Map(); // `${accountId}|${uid}` → 移した(移している)時刻。2 本の接続から同じメールを二重に移さないため
+const spamProblems = new Map(); // accountId → { at, message }。移せなかったアカウント(しばらく試さず、設定画面に出す)
+const SPAM_RETRY_MS = 10 * 60 * 1000;
+
+// 開いている受信トレイのメール(rows)のうち、設定に当てはまるものを迷惑メールフォルダへ移す。
+// 戻り値: 受信トレイから除くべき UID(移せなかったときは空 = そのまま見せる)
+async function sweepSpam(client, account, rows) {
+  const gone = new Set();
+  const isSpam = spamMatcher();
+  if (!isSpam) return gone;
+  const failed = spamProblems.get(account.id);
+  if (failed && Date.now() - failed.at < SPAM_RETRY_MS) return gone;
+  const now = Date.now();
+  for (const [k, at] of spamMoved) if (now - at > 60 * 1000) spamMoved.delete(k);
+  const key = (uid) => `${account.id}|${uid}`;
+  const hits = rows.filter(isSpam).map((m) => m.uid);
+  const mine = hits.filter((uid) => !spamMoved.has(key(uid)));
+  hits.forEach((uid) => gone.add(uid));
+  if (!mine.length) return gone;
+  mine.forEach((uid) => spamMoved.set(key(uid), now));
+  try {
+    await moveMessages(client, mine.join(','), await junkPathOf(client));
+    spamProblems.delete(account.id);
+    imapListDrop(account.id);
+    unreadChanged(account.id);
+    console.log(`迷惑メールの設定: ${account.email || account.user} の ${mine.length} 件を迷惑メールフォルダへ移しました`);
+  } catch (err) {
+    mine.forEach((uid) => {
+      spamMoved.delete(key(uid));
+      gone.delete(uid);
+    });
+    spamProblems.set(account.id, { at: now, message: err.message });
+    console.log(`迷惑メールの設定: ${account.email || account.user} のメールを移せませんでした(${err.message})`);
+  }
+  return gone;
+}
+
+// 受信トレイの一覧を取り、当てはまるメールを移したら、その分を詰めて取り直す
+// (取り直さないと、次のページとのあいだで、移した数だけメールが抜ける)
+async function listWithoutSpam(client, account, load) {
+  for (let i = 0; ; i++) {
+    const result = await load();
+    const gone = await sweepSpam(client, account, result.messages);
+    if (!gone.size) return result;
+    if (i >= 2) {
+      return { ...result, total: Math.max(0, result.total - gone.size), messages: result.messages.filter((m) => !gone.has(m.uid)) };
+    }
+  }
+}
+
+// POP3: 取り込み済みの受信トレイから、当てはまるメールをこの PC の迷惑メールフォルダへ移す
+function sweepPop3Index(index) {
+  const isSpam = spamMatcher();
+  if (!isSpam) return 0;
+  let n = 0;
+  for (const m of Object.values(index)) {
+    if (pop3Folder(m) !== 'INBOX' || !isSpam(m)) continue;
+    m.folder = 'Junk';
+    n++;
+  }
+  return n;
+}
+function sweepPop3Accounts() {
+  if (!spamMatcher()) return;
+  for (const a of loadConfig().accounts.filter(isPop3)) {
+    withPop3Index(a.id, (index) => sweepPop3Index(index)).catch((err) => console.log(`迷惑メールの設定: ${err.message}`));
+  }
+}
+
+function spamRulesChanged() {
+  spamProblems.clear(); // (移せなかったアカウントも、設定を変えたらすぐ試し直す)
+  imapListDrop();
+  unreadChanged();
+  sweepPop3Accounts();
+}
+// ほかの PC の設定を取り込む。変わったら true
+function applyRemoteSpamRules(remote) {
+  if (!remote) return false;
+  const local = loadSpamRules();
+  const merged = spamRules.merge(local, remote);
+  if (canonicalJson(merged) === canonicalJson(local)) return false;
+  saveSpamRules(merged);
+  spamRulesChanged();
+  return true;
+}
+// 同期データに載せる分(何も設定していなければ載せない)
+function spamRulesForSync(remote) {
+  const merged = spamRules.merge(loadSpamRules(), remote);
+  return spamRules.isEmpty(merged) ? undefined : merged;
+}
+
+// [{ value, type, kind }] を確かめて、登録するキーにする(1 つでも使えなければ、何も変えずに断る)
+function parseSpamChanges(changes) {
+  const own = ownAddresses();
+  return (Array.isArray(changes) ? changes : []).slice(0, 200).map((c) => {
+    if (!['block', 'allow', 'off'].includes(c?.kind)) throw Object.assign(new Error('設定の種類が正しくありません'), { status: 400 });
+    if (c.type === 'word' && c.kind === 'allow') throw Object.assign(new Error('件名の言葉は「迷惑メールにする」だけに使えます'), { status: 400 });
+    return { key: spamRules.keyFrom(c.value, c.type, c.kind, { own }), kind: c.kind };
+  });
+}
+function applySpamChanges(list, auto) {
+  if (!list.length && typeof auto !== 'boolean') return;
+  let rules = loadSpamRules();
+  for (const c of list) rules = spamRules.set(rules, c.key, c.kind);
+  if (typeof auto === 'boolean') rules = spamRules.setAuto(rules, auto);
+  saveSpamRules(rules);
+  spamRulesChanged();
+  scheduleSyncPush();
+}
+
+function spamSettingsView() {
+  const rules = loadSpamRules();
+  const names = new Map(loadConfig().accounts.map((a) => [a.id, a.email || a.user]));
+  return {
+    auto: rules.auto.on,
+    rules: spamRules.list(rules),
+    problems: [...spamProblems].filter(([id]) => names.has(id)).map(([id, p]) => ({ account: names.get(id), message: p.message })),
+  };
+}
+app.get('/api/spam', (req, res) => res.json(spamSettingsView()));
+app.post('/api/spam', (req, res, next) => {
+  try {
+    applySpamChanges(parseSpamChanges(req.body?.changes), req.body?.auto);
+    res.json(spamSettingsView());
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 選んだメールを迷惑メールフォルダへ移す(junk: true) / 受信トレイへ戻す(junk: false)。
+// changes があれば、差出人の登録も一緒に行う
+app.post('/api/messages/junk', async (req, res, next) => {
+  const { account: accountId, mailbox = 'INBOX', uids, junk, changes } = req.body || {};
+  if (!Array.isArray(uids) || !uids.length) return res.status(400).json({ error: '対象のメールを指定してください' });
+  try {
+    const list = parseSpamChanges(changes);
+    // 戻すときは先に登録する(後だと、戻したメールがすぐまた移されることがある)。
+    // 移すときは後(先だと、自動の振り分けと同時に同じメールを移そうとすることがある)
+    if (!junk) applySpamChanges(list);
+    const account = getAccount(accountId);
+    if (isPop3(account)) {
+      const count = await withPop3Index(account.id, (index) => {
+        const entries = uids.map((id) => index[String(id)]).filter(Boolean);
+        for (const e of entries) e.folder = junk ? 'Junk' : 'INBOX';
+        return entries.length;
+      });
+      if (!count) return res.status(404).json({ error: 'メールが見つかりません' });
+    } else {
+      const uidSet = uids.map(Number).filter((n) => Number.isInteger(n) && n > 0).join(',');
+      await withImap(accountId, async (client) => {
+        const target = junk ? await junkPathOf(client) : 'INBOX';
+        if (target === mailbox) return;
+        const lock = await client.getMailboxLock(mailbox);
+        try {
+          await moveMessages(client, uidSet, target);
+        } finally {
+          lock.release();
+        }
+      });
+    }
+    if (junk) applySpamChanges(list);
+    res.json({ ok: true, count: uids.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // メールの削除: まずゴミ箱へ移動。ゴミ箱の中(またはゴミ箱が無いサーバー)では完全削除
 async function trashOrDelete(client, mailbox, uidSet) {
   const trash = await findTrashPath(client);
@@ -6480,7 +6725,7 @@ async function trashOrDelete(client, mailbox, uidSet) {
   const lock = await client.getMailboxLock(mailbox);
   try {
     if (trash && !inTrash) {
-      await client.messageMove(uidSet, trash, { uid: true });
+      await moveMessages(client, uidSet, trash);
       return 'trash';
     }
     await client.messageDelete(uidSet, { uid: true });
@@ -7092,7 +7337,7 @@ app.post('/api/messages/:uid/move', async (req, res, next) => {
     await withImap(req.query.account, async (client) => {
       const lock = await client.getMailboxLock(mailbox);
       try {
-        await client.messageMove(uid, target, { uid: true });
+        await moveMessages(client, uid, target);
       } finally {
         lock.release();
       }
@@ -7261,7 +7506,8 @@ async function smartMessagesFor(account, kind) {
       uids = uids.slice(-100);
       if (!uids.length) return [];
       const rows = await fetchListMessages(client, account.id, mailbox, uids.join(','), true);
-      return rows.map((m) => ({ ...m, mailbox }));
+      const gone = await sweepSpam(client, account, rows);
+      return rows.filter((m) => !gone.has(m.uid)).map((m) => ({ ...m, mailbox }));
     } finally {
       lock.release();
     }
@@ -7326,7 +7572,7 @@ async function searchAccountAll(account, q, listFilter) {
     // POP3 は取り込み済みのメールから探す(全フォルダ)
     const index = loadPop3Index(account.id);
     const out = [];
-    for (const folder of ['INBOX', 'Sent', 'Trash']) {
+    for (const folder of ['INBOX', 'Sent', 'Junk', 'Trash']) {
       for (const m of await filterPop3Entries(account, index, q, listFilter, folder)) {
         out.push({
           uid: m.uid,
@@ -7451,15 +7697,20 @@ app.get('/api/unread-counts', async (req, res) => {
                 // 別のPCで削除・既読にされたメールが、使い回し中の接続には
                 // 「まだ未読で存在する」ように見えることがある(幽霊)。
                 // 一覧と同じ FETCH で実在と今のフラグを確かめてから数える
-                let n = 0;
+                const real = [];
                 for await (const m of client.fetch(
                   unseen.join(','),
                   { uid: true, flags: true },
                   { uid: true }
                 )) {
-                  if (!m.flags?.has('\\Seen')) n++;
+                  if (!m.flags?.has('\\Seen')) real.push(m.uid);
                 }
-                return n;
+                // 迷惑メールの設定に当てはまる新着は、ここで移して数に入れない(「新着メール」の通知も出さない)。
+                // 差出人と件名が要るので、新しい 200 通だけを見る(見出しは控えがあるので、実際に取るのは新着分だけ)
+                if (!real.length || !spamMatcher()) return real.length;
+                const recent = real.sort((x, y) => x - y).slice(-200);
+                const rows = await fetchListMessages(client, a.id, 'INBOX', recent.join(','), true);
+                return real.length - (await sweepSpam(client, a, rows)).size;
               } finally {
                 lock.release();
               }

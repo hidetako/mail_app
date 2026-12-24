@@ -8567,6 +8567,211 @@ async function imapCheck(fn) {
         `途中で切れたファイルは最後に読めた中身を使い、壊れたものは別の名前で残す (実際: ${JSON.stringify({ known111, kept: kept111.length, refused111 })})`);
     }
 
+    console.log('== 112. 迷惑メールの設定(手で移す・自動で移す・戻す・POP3・ほかのPCとの共有・移せないとき) ==');
+    {
+      const accs112 = (await httpJson(APP_PORT, '/api/config')).accounts;
+      const acc112 = accs112.find((a) => a.email === USER);
+      const pop112 = accs112.find((a) => a.email === POP_USER);
+      const post112 = async (url, body, port = APP_PORT) => {
+        const r = await fetch(`http://127.0.0.1:${port}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: r.status, body: await r.json() };
+      };
+      let n112 = 0;
+      const deliver = (from, subject) => {
+        n112++;
+        return imapCheck((client) =>
+          client.append('INBOX', [`From: ${from}`, `To: ${USER}`, `Subject: ${/^[\x20-\x7e]*$/.test(subject) ? subject : `=?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`}`,
+            `Date: ${new Date(Date.now() + n112 * 1000).toUTCString()}`, `Message-ID: <m112-${n112}@test>`, '', 'body112'].join('\r\n'))
+        );
+      };
+      // メールサーバーの実際の中身(アプリの控えを通さない)
+      const onServer = (box) =>
+        imapCheck(async (client) => {
+          if (!(await client.list()).some((b) => b.path === box)) return null;
+          const lock = await client.getMailboxLock(box);
+          try {
+            const out = [];
+            if (client.mailbox.exists) for await (const m of client.fetch('1:*', { envelope: true })) out.push(m.envelope.subject);
+            return out;
+          } finally {
+            lock.release();
+          }
+        });
+      const inbox = (accId = acc112.id, extra = '') => httpJson(APP_PORT, `/api/messages?account=${accId}&mailbox=INBOX${extra}`);
+      const subjects = (r) => (r.messages || []).map((m) => m.subject);
+      const unread112 = async () => (await httpJson(APP_PORT, '/api/unread-counts'))[acc112.id];
+
+      // (1) メールを開いて「迷惑メール」→ サーバーに迷惑メールフォルダが無ければ作って移す。同じ差出人のほかのメールも移る
+      await deliver('"Promo 112" <ad112@promo.example.net>', 'Ad112 first');
+      await deliver('"Promo 112" <ad112@promo.example.net>', 'Ad112 second');
+      await deliver('normal112@example.net', 'Normal112');
+      const noJunkYet = (await onServer('Junk')) === null;
+      await page.evaluate(async (id) => { await selectAccount(id); }, acc112.id);
+      await page.waitForSelector('#list-items tr:has-text("Ad112 first")', { timeout: 10000 });
+      await page.click('#list-items tr:has-text("Ad112 first")');
+      await page.waitForSelector('#preview-pane #junk-btn', { timeout: 10000 });
+      await page.click('#junk-btn');
+      await page.waitForSelector('#junk-dialog[open]', { timeout: 5000 });
+      const dlg112 = await page.evaluate(() => ({
+        checked: document.querySelector('#junk-choices input:checked').value,
+        shown: [...document.querySelectorAll('#junk-choices label')].filter((l) => l.offsetParent).map((l) => l.textContent.trim()),
+      }));
+      await page.screenshot({ path: path.join(SHOT_DIR, '112-junk-dialog.png') });
+      await page.click('#junk-confirm');
+      await page.waitForFunction(() => !/Ad112/.test(document.querySelector('#list-items').textContent) && /Normal112/.test(document.querySelector('#list-items').textContent), null, { timeout: 15000 });
+      const junk1 = await onServer('Junk');
+      const inbox1 = await onServer('INBOX');
+      assert(noJunkYet && dlg112.checked === 'address' && dlg112.shown.length === 3 && /ad112@promo\.example\.net/.test(dlg112.shown[0]) && /@promo\.example\.net/.test(dlg112.shown[1]),
+        `「迷惑メール」を押すと、今後の扱い(差出人・ドメイン・今回だけ)を選べる (実際: ${JSON.stringify(dlg112)})`);
+      assert(junk1?.sort().join() === 'Ad112 first,Ad112 second' && !inbox1.some((s) => /Ad112/.test(s)) && inbox1.includes('Normal112'),
+        `迷惑メールフォルダが無いサーバーでは作って移し、同じ差出人のほかのメールも移る (実際: ${JSON.stringify(junk1)})`);
+      await page.waitForFunction(() => /迷惑メール/.test(document.querySelector('#folder-pane').textContent), null, { timeout: 10000 });
+      assert(true, '新しくできた迷惑メールフォルダが、左の並びに出る');
+
+      // (2) 新着: 未読の数にも入れない(「新着メール」の通知も出ない)
+      const unreadBefore = await unread112();
+      await deliver('ad112@promo.example.net', 'Ad112 third');
+      const unreadAfter = await unread112();
+      assert(typeof unreadBefore === 'number' && unreadAfter === unreadBefore && (await onServer('Junk')).includes('Ad112 third'),
+        `登録した差出人の新着は、一覧を開く前でも移り、未読の数に入らない (実際: ${unreadBefore} → ${unreadAfter})`);
+
+      // (3) たくさん移しても、ページのあいだでメールが抜けない・重ならない
+      for (let i = 0; i < 60; i++) await deliver(i % 5 === 0 ? 'ad112@promo.example.net' : 'bulk112@example.org', `Page112-${i % 5 === 0 ? 'spam' : 'ok'}-${i}`);
+      const p1 = await inbox();
+      const p2 = await inbox(acc112.id, '&page=2');
+      const ok112 = [...subjects(p1), ...subjects(p2)].filter((s) => /^Page112-ok/.test(s));
+      assert(p1.messages.length === 50 && ok112.length === 48 && new Set(ok112).size === 48 && ![...subjects(p1), ...subjects(p2)].some((s) => /spam/.test(s)) && p1.total === (await onServer('INBOX')).length,
+        `まとめて移しても、1 ページ目は 50 通そろい、次のページとのあいだで抜けも重なりもない (実際: ${p1.messages.length} 通, 残るべき 48 通中 ${new Set(ok112).size} 通)`);
+
+      // (4) 「迷惑メールではない」で戻す → また移されない
+      await page.evaluate(async () => {
+        const box = state.foldersByAcc[state.accountId].find((b) => b.specialUse === '\\Junk');
+        await selectMailbox(box, state.accountId);
+      });
+      await page.waitForSelector('#list-items tr:has-text("Ad112 second")', { timeout: 10000 });
+      await page.click('#list-items tr:has-text("Ad112 second")');
+      await page.waitForFunction(() => /迷惑メールではない/.test(document.querySelector('#junk-btn')?.textContent || ''), null, { timeout: 10000 });
+      await page.screenshot({ path: path.join(SHOT_DIR, '112-junk-folder.png') });
+      await page.click('#junk-btn');
+      await page.waitForFunction(() => !/Ad112 second/.test(document.querySelector('#list-items').textContent), null, { timeout: 15000 });
+      await deliver('ad112@promo.example.net', 'Ad112 fourth');
+      const back = subjects(await inbox());
+      assert(back.includes('Ad112 fourth') && (await onServer('INBOX')).includes('Ad112 second') && !(await onServer('Junk')).includes('Ad112 second'),
+        '「迷惑メールではない」を押すと受信トレイへ戻り、その差出人の新着ももう移されない');
+
+      // (5) 設定画面: 追加・断り・削除
+      await page.click('#spam-settings-btn');
+      await page.waitForSelector('#spam-dialog[open]', { timeout: 5000 });
+      const addRule = async (sel, value) => {
+        await page.fill(`${sel} input`, value);
+        await page.click(`${sel} button`);
+      };
+      const blockForm = '.spam-add[data-kind="block"][data-type="sender"]';
+      await addRule(blockForm, 'gmail.com');
+      await page.waitForFunction(() => /アドレスで登録/.test(document.querySelector('#spam-error').textContent), null, { timeout: 5000 });
+      await addRule(blockForm, USER);
+      await page.waitForFunction(() => /自分のアドレス/.test(document.querySelector('#spam-error').textContent), null, { timeout: 5000 });
+      assert(true, 'Gmail まるごと・自分のアドレスは、わけを出して断る');
+      await addRule(blockForm, 'Shop112.example.com');
+      await page.waitForFunction(() => /@shop112\.example\.com/.test(document.querySelector('#spam-list-block').textContent), null, { timeout: 5000 });
+      await addRule('.spam-add[data-type="word"]', '当選 おめでとう');
+      await page.waitForFunction(() => /当選/.test(document.querySelector('#spam-list-word').textContent), null, { timeout: 5000 });
+      await page.screenshot({ path: path.join(SHOT_DIR, '112-settings.png') });
+      await page.click('#spam-dialog .cancel');
+      await httpJson(APP_PORT, '/api/contacts', { method: 'POST', body: JSON.stringify({ name: '知人112', email: 'friend112@shop112.example.com' }) });
+      await deliver('news@mail.shop112.example.com', 'Shop112 news');
+      await deliver('friend112@shop112.example.com', 'Shop112 friend');
+      await deliver('x112@example.org', '【当選おめでとう】ございます112');
+      await deliver(USER, '当選おめでとう 自分から112');
+      const s5 = subjects(await inbox());
+      assert(!s5.includes('Shop112 news') && s5.includes('Shop112 friend') && !s5.some((s) => /ございます112/.test(s)) && s5.some((s) => /自分から112/.test(s)),
+        `ドメイン・件名の言葉に当たるメールは移り、アドレス帳の人と自分のメールは残る (実際: ${JSON.stringify(s5.slice(0, 5))})`);
+
+      // 統合受信トレイでも同じ
+      await deliver('news@shop112.example.com', 'Shop112 unified');
+      const uni112 = await httpJson(APP_PORT, '/api/unified?page=1');
+      assert(!subjects(uni112).includes('Shop112 unified') && (await onServer('Junk')).includes('Shop112 unified'), '「すべての受信トレイ」でも同じように移る');
+
+      // 自動の振り分けを切ると、移さない
+      await post112('/api/spam', { auto: false });
+      await deliver('news@shop112.example.com', 'Shop112 auto off');
+      const offList = subjects(await inbox());
+      await post112('/api/spam', { auto: true });
+      assert(offList.includes('Shop112 auto off') && !subjects(await inbox()).includes('Shop112 auto off'), '自動の振り分けは切ることができ、入れ直すとまた移る');
+
+      // (6) POP3: この PC の迷惑メールフォルダへ
+      const popMsg = (uid, from, subject) => ({ uid, raw: `From: ${from}\r\nTo: ${POP_USER}\r\nSubject: ${subject}\r\nMessage-ID: <${uid}@test>\r\nDate: ${new Date().toUTCString()}\r\n\r\npop body 112` });
+      await post112('/api/messages/junk', { account: pop112.id, uids: ['no-such'], junk: true }).then((r) => assert(r.status === 404, 'POP3: 無いメールは 404'));
+      pop3Messages.push(popMsg('pop112-a', 'news@shop112.example.com', 'Pop112 spam'), popMsg('pop112-b', 'normal@example.org', 'Pop112 normal'));
+      const popIn = subjects(await inbox(pop112.id));
+      const popJunk = await httpJson(APP_PORT, `/api/messages?account=${pop112.id}&mailbox=Junk`);
+      const popBoxes = await httpJson(APP_PORT, `/api/mailboxes?account=${pop112.id}`);
+      assert(popIn.includes('Pop112 normal') && !popIn.includes('Pop112 spam') && subjects(popJunk).join() === 'Pop112 spam' && popBoxes.some((b) => b.specialUse === '\\Junk'),
+        `POP3 のアカウントでも、当てはまる新着は迷惑メールフォルダに入る (実際: ${JSON.stringify(popIn.slice(0, 3))} / ${JSON.stringify(subjects(popJunk))})`);
+      await post112('/api/messages/junk', { account: pop112.id, mailbox: 'Junk', uids: [popJunk.messages[0].uid], junk: false, changes: [{ value: 'news@shop112.example.com', kind: 'allow' }] });
+      assert(subjects(await inbox(pop112.id)).includes('Pop112 spam'), 'POP3 でも「迷惑メールではない」で受信トレイへ戻る');
+      await post112('/api/spam', { changes: [{ value: 'normal@example.org', kind: 'block' }] });
+      await new Promise((r) => setTimeout(r, 500));
+      assert(!subjects(await inbox(pop112.id)).includes('Pop112 normal'), 'POP3 では、設定を足すと、すでに受信トレイにあるメールも移る');
+
+      // (7) ほかの PC との共有(足したものも、消したものも)
+      const dataS = path.join(tmp, 'dataS112');
+      fs.mkdirSync(dataS, { recursive: true });
+      const appS = await startApp({ PORT: '3978', DATA_DIR: dataS, HOME: path.join(tmp, 'homeS112'), NO_BROWSER: '1', SYNC_DISABLED: '1' });
+      try {
+        await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+        await post112('/api/accounts', { name: 'S', email: USER, user: USER, pass: PASS, imap: { host: '127.0.0.1', port: IMAP_PORT, secure: false }, smtp: { host: '127.0.0.1', port: SMTP_PORT, secure: false } }, 3978);
+        await post112('/api/spam', { changes: [{ value: 'only-on-s@example.org', kind: 'block' }] }, 3978); // 取り込む前に、こちらでも足しておく
+        await httpJson(3978, '/api/sync/now', { method: 'POST' });
+        const onS = (await httpJson(3978, '/api/spam')).rules.map((r) => `${r.kind}:${r.key}`);
+        await post112('/api/spam', { changes: [{ value: '@shop112.example.com', kind: 'off' }] }, 3978);
+        // (元の PC の自動の送信が同じ瞬間に重なると、1 回目は上書きされることがある。次の同期で必ず追いつく)
+        let onA = [];
+        for (let i = 0; i < 3; i++) {
+          await httpJson(3978, '/api/sync/now', { method: 'POST' });
+          await httpJson(APP_PORT, '/api/sync/now', { method: 'POST' });
+          onA = (await httpJson(APP_PORT, '/api/spam')).rules.map((r) => `${r.kind}:${r.key}`);
+          if (!onA.includes('block:@shop112.example.com')) break;
+        }
+        assert(onS.includes('block:@shop112.example.com') && onS.includes('allow:ad112@promo.example.net') && onS.includes('block:only-on-s@example.org'),
+          `設定がほかの PC に届き、先にその PC で足した分も残る (実際: ${JSON.stringify(onS)})`);
+        assert(onA.includes('block:only-on-s@example.org') && !onA.some((x) => /@shop112/.test(x) && x.startsWith('block:@')), `ほかの PC で足した・消した設定が、元の PC にも反映される (実際: ${JSON.stringify(onA)})`);
+        await httpJson(3978, '/api/sync/now', { method: 'POST' });
+        const again = await httpJson(3978, '/api/sync/now', { method: 'POST' });
+        assert(again.status?.lastPushSkipped === true, '変わっていないときは、同期データを書き直さない');
+      } finally {
+        appS.kill();
+      }
+
+      // (8) 移動先が使えないとき、メールを失わない(フォルダがほかのメールソフトで消された)
+      await imapCheck((client) => client.mailboxDelete('Junk'));
+      await deliver('only-on-s@example.org', 'Lost112');
+      const l8 = subjects(await inbox());
+      const p8 = (await httpJson(APP_PORT, '/api/spam')).problems;
+      assert(l8.includes('Lost112') && (await onServer('INBOX')).includes('Lost112') && p8.length === 1 && /移せませんでした/.test(p8[0].message),
+        `迷惑メールフォルダが使えないときは、メールを受信トレイに残し、設定画面で知らせる (実際: ${JSON.stringify(p8)})`);
+      await post112('/api/spam', { auto: true }); // 設定を触ると、すぐ試し直す(フォルダも作り直す)
+      await inbox();
+      assert((await onServer('Junk'))?.includes('Lost112') && !(await onServer('INBOX')).includes('Lost112') && !(await httpJson(APP_PORT, '/api/spam')).problems.length, '次に試すときは、フォルダを作り直して移す');
+      const uid8 = (await inbox()).messages.find((m) => m.subject === 'Normal112' || /^Page112-ok/.test(m.subject));
+      const bad8 = await post112(`/api/messages/${uid8.uid}/move?account=${acc112.id}&mailbox=INBOX`, { target: 'NoSuchFolder112' });
+      assert(bad8.status === 502 && (await onServer('INBOX')).includes(uid8.subject), `無いフォルダへの移動は失敗を知らせ、メールは元の場所に残る (実際: ${bad8.status} ${bad8.body.error})`);
+
+      // (9) 一覧の複数選択から。アドレス帳の人が混じるときは「今回だけ」が選ばれている
+      await page.evaluate(async (id) => { await reloadContacts(); await selectAccount(id); }, acc112.id);
+      await page.waitForSelector('#list-items tr:has-text("Shop112 friend")', { timeout: 10000 });
+      await page.check('#list-items tr:has-text("Shop112 friend") input[type="checkbox"]');
+      await page.waitForSelector('#mail-bulk-junk', { state: 'visible', timeout: 5000 });
+      await page.click('#mail-bulk-junk');
+      await page.waitForSelector('#junk-dialog[open]', { timeout: 5000 });
+      const c9 = await page.evaluate(() => ({ v: document.querySelector('#junk-choices input:checked').value, note: document.querySelector('#junk-note').textContent }));
+      await page.click('#junk-confirm');
+      await page.waitForFunction(() => !/Shop112 friend/.test(document.querySelector('#list-items').textContent), null, { timeout: 15000 });
+      const rules9 = (await httpJson(APP_PORT, '/api/spam')).rules;
+      assert(c9.v === 'none' && /アドレス帳/.test(c9.note) && (await onServer('Junk')).includes('Shop112 friend') && !rules9.some((r) => r.key === 'friend112@shop112.example.com'),
+        `アドレス帳の人のメールは「今回だけ」を選んだ状態で出し、差出人は登録しない (実際: ${JSON.stringify(c9)})`);
+    }
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

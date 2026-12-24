@@ -71,6 +71,14 @@ body {
   border-bottom: 1px solid var(--border);
 }
 #toolbar .spacer { flex: 1; }
+/* ボタンの文字は途中で折り返さない。幅が足りないときは、すき間を詰め、それでも足りなければ 2 段にする */
+#toolbar { flex-wrap: wrap; row-gap: 4px; }
+#toolbar .tool { white-space: nowrap; }
+@media (max-width: 1400px) {
+  #toolbar { gap: 2px; row-gap: 4px; }
+  #toolbar .tool { padding: 6px 7px; gap: 3px; font-size: 12.5px; }
+  #toolbar #mail-search { width: 170px; }
+}
 
 button {
   font-family: inherit;
@@ -493,6 +501,24 @@ body.dark #ctx-menu { background: #2c2c34; }
 .account-row:hover .smart-cfg { visibility: visible; }
 .smart-cfg:hover { background: var(--hover); color: var(--text); }
 #smartviews-list { min-width: 300px; }
+/* 迷惑メール */
+#spam-dialog { width: min(640px, 94vw); }
+#spam-dialog h3 { margin: 16px 0 6px; font-size: 14px; }
+#junk-dialog { width: min(520px, 94vw); }
+#junk-target { overflow-wrap: anywhere; }
+.spam-auto, .junk-choice { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 8px; cursor: pointer; }
+.spam-auto input, .junk-choice input { width: auto !important; margin: 3px 0 0 !important; flex: none; }
+.junk-choice { padding: 6px 0; overflow-wrap: anywhere; }
+.junk-choice[hidden] { display: none !important; }
+.spam-add { display: flex; gap: 8px; }
+.spam-add input { flex: 1; min-width: 0; margin-top: 0; }
+.spam-add button { flex: none; }
+.spam-list { max-height: 150px; overflow-y: auto; margin-top: 6px; }
+.spam-row { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 4px; }
+.spam-row:hover { background: var(--hover); }
+.spam-row .spam-value { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.spam-row button { padding: 2px 8px; font-size: 12px; }
+#spam-problems:empty, #spam-error:empty, #junk-note:empty { display: none; }
 
 /* フォルダツリーの開閉つまみ(▸/▾) */
 .account-row .twisty {
