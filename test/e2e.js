@@ -199,6 +199,7 @@ function startOauthMock() {
 }
 const AI_DRAFT =
   'いつもお世話になっております。\n\nご連絡いただいた件、承知いたしました。詳細を確認のうえ、改めてご連絡いたします。\n\nよろしくお願いいたします。';
+const claudeCtl = { draft: null, stop: null }; // AI の返事を差し替えて確かめる
 const USER = 'testuser@example.com';
 const PASS = 'testpass';
 const ROOT = path.join(__dirname, '..');
@@ -504,7 +505,7 @@ function startClaudeMock(captured) {
         ? '衛生委員会資料の件についてのお尋ね'
         : wantSubject
           ? `件名: AIが考えた件名\n\n${AI_DRAFT}`
-          : AI_DRAFT;
+          : claudeCtl.draft || AI_DRAFT;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -512,8 +513,9 @@ function startClaudeMock(captured) {
           type: 'message',
           role: 'assistant',
           model: body.model,
-          content: [{ type: 'text', text }],
-          stop_reason: 'end_turn',
+          // (実物と同じく、考えた分の空のブロックが先に付く)
+          content: [{ type: 'thinking', thinking: '', signature: 'x' }, { type: 'text', text }],
+          stop_reason: claudeCtl.stop || 'end_turn',
           stop_sequence: null,
           usage: { input_tokens: 100, output_tokens: 50 },
         })
@@ -966,7 +968,12 @@ async function imapCheck(fn) {
     assert(claudeRequests.length === 1, `Claude API が 1 回呼ばれる (実際: ${claudeRequests.length})`);
     const req1 = claudeRequests[0];
     assert(req1.headers['x-api-key'] === 'test-api-key', 'APIキーがリクエストに使われる');
-    assert(req1.body.model === 'claude-opus-4-8', `モデルが claude-opus-4-8 (実際: ${req1.body.model})`);
+    assert(req1.body.model === 'claude-opus-5-6', `モデルが claude-opus-5-6 (実際: ${req1.body.model})`);
+    assert(
+      req1.body.max_tokens >= 16000 && req1.body.output_config?.effort === 'medium' && !req1.body.thinking && req1.body.temperature === undefined &&
+        req1.body.fallbacks === 'default' && String(req1.headers['anthropic-beta']).includes('server-side-fallback-2026-07-01') && !('betas' in req1.body),
+      'このモデルに合った頼み方をする(考える分の余裕・使えない指定を送らない・断られたときの引き継ぎ)'
+    );
     assert(
       String(req1.body.system).includes('今後ともよろしくお願いいたします'),
       '編集したプロンプトが system プロンプトに入る'
@@ -8770,6 +8777,44 @@ async function imapCheck(fn) {
       const rules9 = (await httpJson(APP_PORT, '/api/spam')).rules;
       assert(c9.v === 'none' && /アドレス帳/.test(c9.note) && (await onServer('Junk')).includes('Shop112 friend') && !rules9.some((r) => r.key === 'friend112@shop112.example.com'),
         `アドレス帳の人のメールは「今回だけ」を選んだ状態で出し、差出人は登録しない (実際: ${JSON.stringify(c9)})`);
+    }
+
+    console.log('== 113. AI の文面で、自分の名前の漢字を間違えない ==');
+    {
+      const acc113 = (await httpJson(APP_PORT, '/api/config')).accounts.find((a) => a.email === USER);
+      const win113 = await composeWin(() => page.click('#compose-btn'));
+      const gen113 = async (draft) => {
+        claudeCtl.draft = draft;
+        await win113.click('#ai-generate-btn');
+        await win113.waitForFunction(() => document.querySelector('#ai-generate-btn').textContent.includes('下書きを生成'), null, { timeout: 10000 });
+        return win113.evaluate(() => ({
+          text: document.querySelector('#compose-text').value.split('\n\n')[0],
+          err: document.querySelector('#ai-compose-error').textContent,
+          toast: document.querySelector('#toast')?.textContent || '',
+        }));
+      };
+      await win113.evaluate((id) => {
+        document.querySelector('#compose-from').value = id;
+        document.querySelector('#compose-subject').value = '名前の確認';
+        const a = state.accounts.find((x) => x.id === id);
+        a.name = 'さくら病院';
+        a.signature = 'さくら病院 理事長\n山田 健隆\nTEL 03-0000-0000';
+        state.ai.configured = true;
+        renderAiPanel();
+      }, acc113.id);
+      const g1 = await gen113('いつもお世話になっております。\nさくら病院の山田秀隆でございます。\n\nよろしくお願いいたします。');
+      const sys113 = String(claudeRequests[claudeRequests.length - 1].body.system);
+      assert(/山田 健隆/.test(sys113) && /推測しない/.test(sys113) && !/03-0000/.test(sys113), 'AI に署名の名前を渡し、漢字を推測しないよう指示する(電話番号は渡さない)');
+      assert(/さくら病院の山田健隆でございます/.test(g1.text) && /直しました/.test(g1.toast) && !g1.err, `読みの同じ別の漢字で名乗っても、登録してある名前に直して知らせる (実際: ${JSON.stringify(g1)})`);
+      const g2 = await gen113('さくら病院の山田英孝でございます。\n\nよろしくお願いいたします。');
+      assert(/山田英孝/.test(g2.text) && /山田英孝/.test(g2.err), `自動で直せない違いは、作成画面で知らせる (実際: ${JSON.stringify(g2)})`);
+      claudeCtl.stop = 'max_tokens';
+      const g3 = await gen113('さくら病院の山田健隆でございます。\n\n途中で切れた');
+      assert(/途中で切れました/.test(g3.err) && !/途中で切れた/.test(await win113.inputValue('#compose-text')), `途中で切れた文面は本文に入れず、知らせる (実際: ${g3.err})`);
+      claudeCtl.stop = null;
+      claudeCtl.draft = null;
+      await win113.evaluate(() => { document.querySelector('#compose-text').value = ''; document.querySelector('#compose-subject').value = ''; });
+      await closeWin(win113, () => win113.click('#compose-dialog .cancel'));
     }
 
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
