@@ -27,8 +27,8 @@ async function sampleMails() {
   const now = Date.now();
   const H = 3600 * 1000;
   const defs = [
-    { from: '"総務課" <soumu@ando-hp.com>', subject: '【お知らせ】12月の院内研修について', at: now - 26 * H,
-      text: '職員各位\n\nお疲れ様です。総務課です。\n12月の院内研修(感染対策)を下記のとおり行います。\n\n日時: 12月16日(水)17:30〜18:30\n場所: 2階 会議室\n\n出欠は12月10日までに総務課へお知らせください。\nよろしくお願いします。' },
+    { from: '"総務課" <soumu@ando-hp.com>', subject: '【お知らせ】1月の院内研修について', at: now - 26 * H,
+      text: '職員各位\n\nお疲れ様です。総務課です。\n1月の院内研修(感染対策)を下記のとおり行います。\n\n日時: 1月20日(水)17:30〜18:30\n場所: 2階 会議室\n\n出欠は1月13日までに総務課へお知らせください。\nよろしくお願いします。' },
     { from: '"医事課" <iji@ando-hp.com>', subject: '年末年始の外来体制について', at: now - 5 * H,
       text: '各部署 ご担当者様\n\nお疲れ様です。医事課です。\n年末年始の外来体制の表を添付します。ご確認ください。\n\n不明な点は医事課までお問い合わせください。',
       attachments: [{ filename: '年末年始の外来体制.pdf', content: Buffer.from('%PDF-1.4\n% sample\n'), contentType: 'application/pdf' }] },
@@ -319,7 +319,7 @@ function manualHtml(img, version) {
     await cw.fill('#compose-to', 'soumu@ando-hp.com');
     await cw.keyboard.press('Tab');
     await cw.fill('#compose-subject', '院内研修の出欠について');
-    await cw.fill('#compose-text', '総務課 ご担当者様\n\nお疲れ様です。山田です。\n12月16日の院内研修に出席します。\n\nよろしくお願いします。');
+    await cw.fill('#compose-text', '総務課 ご担当者様\n\nお疲れ様です。山田です。\n1月20日の院内研修に出席します。\n\nよろしくお願いします。');
     await cw.addStyleTag({ content: '#ai-panel{display:none !important}' });
     await sleep(400);
     await mark(cw, [
