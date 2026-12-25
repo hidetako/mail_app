@@ -16,6 +16,7 @@ Thunderbird からアカウント設定とアドレス帳をインポートで�
 | インストーラー | [MailApp-Setup.exe](https://github.com/hidetako/mail_app/releases/latest/download/MailApp-Setup.exe) | [MailApp-Staff-Setup.exe](https://github.com/hidetako/mail_app/releases/download/staff-installer/MailApp-Staff-Setup.exe) |
 | 最初の設定 | アカウントを自分で設定 | 「🏥 病院のメールを設定」で、アドレスの頭の部分とパスワードだけ |
 | 説明書 | この README | [かんたん説明書(PDF)](https://github.com/hidetako/mail_app/blob/staff/docs/staff-manual.pdf) |
+| AI 返信アシスト | 使える(API キーを入れたとき) | 出さない |
 | 右下の表示 | `v1.2.3` | `v1.2.3 安藤病院職員用` |
 | もとになるブランチ | 既定のブランチ | [`staff`](https://github.com/hidetako/mail_app/tree/staff)(メインのリリースのたびに自動で取り込む) |
 
@@ -307,6 +308,8 @@ Gmail の迷惑メールに以前の版の同期データ(件名 `simple-sync-ma
 2. ツールバーの「✨ AI設定」からキーを入力して保存(環境変数 `ANTHROPIC_API_KEY` でも可)
 3. 返信画面の「AI返信アシスト」でパターンを選んで「✨ 下書きを生成」
 
+- 安藤病院職員用の版では、AI のボタンと欄を出さず、AI への送信もしません。
+  使えるようにするときは、`staff` ブランチの `org-presets.json` の先頭の設定に `"ai": true` を足します
 - 使用モデル: `claude-opus-5-6`(Anthropic 側で、送った内容が 30 日間保存されることが利用の条件です)
 - API キーはこの PC の `config.json` にのみ保存されます(git には含まれません)
 - 元メールの内容と、差出人の表示名・署名の名前や所属の行が、下書き生成のために Anthropic の API に送信されます。

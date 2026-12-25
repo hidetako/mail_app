@@ -8817,6 +8817,46 @@ async function imapCheck(fn) {
       await closeWin(win113, () => win113.click('#compose-dialog .cancel'));
     }
 
+    console.log('== 114. 職員用の版では AI の機能を出さない ==');
+    {
+      assert(await page.isVisible('#ai-settings-btn'), 'メインの版では、これまでどおり「AI設定」が出る');
+      const dir114 = path.join(tmp, 'noai');
+      fs.mkdirSync(path.join(dir114, 'home'), { recursive: true });
+      const acc114 = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8')).accounts.find((a) => a.email === USER);
+      // (以前に API キーを入れてあった PC でも出ないことを確かめる)
+      fs.writeFileSync(path.join(dir114, 'config.json'), JSON.stringify({ accounts: [acc114], ai: { apiKey: 'test-api-key' } }));
+      const preset114 = { id: 't', domain: 'example.com', label: '病院のメール', type: 'pop3', ai: false, imap: { host: '127.0.0.1', port: POP3_PORT }, smtp: { host: '127.0.0.1', port: SMTP_PORT } };
+      const app114 = await startApp({ PORT: '3986', DATA_DIR: dir114, HOME: path.join(dir114, 'home'), NO_BROWSER: '1', SYNC_DISABLED: '1', ORG_PRESETS_JSON: JSON.stringify([preset114]) });
+      const page114 = await browser.newPage();
+      page114.on('pageerror', (e) => errors.push(e.message));
+      const asked114 = claudeRequests.length;
+      try {
+        await page114.goto('http://localhost:3986/');
+        await page114.waitForSelector('#list-items tr', { timeout: 15000 });
+        const seen114 = async (p) => p.evaluate(() => [...document.querySelectorAll('button, legend, p, label')].filter((e) => e.offsetParent && /AI|✨|Claude/.test(e.textContent)).map((e) => e.textContent.trim().slice(0, 30)));
+        const main114 = await seen114(page114);
+        assert(!(await page114.isVisible('#ai-settings-btn')) && !main114.length, `メールの画面に AI のボタンが出ない (実際: ${JSON.stringify(main114)})`);
+        await page114.screenshot({ path: path.join(SHOT_DIR, '114-staff-main.png') });
+        const [cw114] = await Promise.all([page114.waitForEvent('popup'), page114.click('#compose-btn')]);
+        await cw114.waitForSelector('#compose-dialog[open]', { timeout: 10000 });
+        await cw114.waitForFunction(() => typeof state !== 'undefined' && state.ai, null, { timeout: 10000 });
+        const comp114 = await seen114(cw114);
+        assert(!(await cw114.isVisible('#ai-panel')) && !comp114.length, `作成画面に AI の欄が出ない (実際: ${JSON.stringify(comp114)})`);
+        await cw114.screenshot({ path: path.join(SHOT_DIR, '114-staff-compose.png') });
+        // 件名が空のとき: AI に聞かず、空のまま送るかを確かめるだけ
+        let asked = '';
+        cw114.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+        await cw114.evaluate(() => { document.querySelector('#compose-text').value = '本文です'; return confirmEmptySubject(); });
+        assert(/件名が空です/.test(asked) && claudeRequests.length === asked114, '件名が空のときも、AI には聞かず確認だけにする');
+        await cw114.close();
+        const st114 = await Promise.all(['reply', 'subject', 'config'].map(async (k) => (await fetch(`http://localhost:3986/api/ai/${k}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'a', instructions: 'a' }) })).status));
+        assert(st114.every((x) => x === 403) && claudeRequests.length === asked114, `画面を通さない呼び出しも受け付けない (実際: ${st114.join(', ')})`);
+      } finally {
+        await page114.close();
+        app114.kill();
+      }
+    }
+
     assert(errors.length === 0, `ページ内 JS エラーなし (${errors.join(' / ') || 'なし'})`);
   } catch (err) {
     failures++;

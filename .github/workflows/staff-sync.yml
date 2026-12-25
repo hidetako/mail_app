@@ -57,11 +57,17 @@ jobs:
             if curl -sf http://localhost:3990/api/config -o "$RUNNER_TEMP/config.json"; then ok=1; break; fi
           done
           test "$ok" = 1
-          CFG="$RUNNER_TEMP/config.json" node -e "
+          curl -sf http://localhost:3990/api/ai/config -o "$RUNNER_TEMP/ai.json"
+          CFG="$RUNNER_TEMP/config.json" AI="$RUNNER_TEMP/ai.json" node -e "
             const c = JSON.parse(require('fs').readFileSync(process.env.CFG, 'utf8'));
             const want = require('./org-presets.json');
             if ((c.orgPresets || []).length !== want.length || c.orgPresets[0].domain !== want[0].domain || !c.orgManual) {
               console.error('職員用の設定か説明書が効いていません', JSON.stringify(c.orgPresets), c.orgManual);
+              process.exit(1);
+            }
+            const ai = JSON.parse(require('fs').readFileSync(process.env.AI, 'utf8'));
+            if (ai.available !== (want[0].ai === true)) {
+              console.error('職員用の AI の表示が、設定と合っていません', JSON.stringify(ai));
               process.exit(1);
             }
             console.log('職員用の設定:', c.orgPresets.map((o) => o.domain).join(', '), '/ 版', c.version);

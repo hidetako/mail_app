@@ -1612,3 +1612,6 @@ body.dark #join-banner { background: #1c2e20; border-bottom-color: #3f6b48; }
 #org-error-detail { font-size: 12px; margin-top: 4px; }
 #org-error-raw { white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; margin: 4px 0 0; }
 .acc-org-add { margin-left: 12px; }
+
+/* AI を使わない版(職員用)では、AI のボタンと欄を出さない */
+body:not(.ai-on) .ai-only { display: none !important; }

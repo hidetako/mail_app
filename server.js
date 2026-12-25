@@ -2058,6 +2058,10 @@ function importContacts(parsedContacts, stats = {}) {
 // ---- AI 返信アシスト (Claude API) ----
 
 const AI_MODEL = 'claude-opus-5-6';
+// 職員用の版(org-presets.json がある版)では、AI の機能を画面に出さず、呼び出しも受け付けない。
+// 使えるようにするときは、org-presets.json の先頭の設定に "ai": true を足す
+const aiAvailable = () => (IS_STAFF_EDITION ? ORG_PRESETS[0]?.ai === true : ORG_PRESETS[0]?.ai !== false);
+const aiOff = (res) => res.status(403).json({ error: 'この版では AI の機能を使いません', code: 'AI_OFF' });
 // このモデルは必ず考えてから書く。考える分も max_tokens に数えられるので、上限は書く長さより広く取る。
 // 安全判定で断られたときは、同じ依頼の中で別のモデルが引き継ぐ(fallbacks)
 const askClaude = (client, { effort, ...body }) =>
@@ -2113,11 +2117,13 @@ function getAiSettings() {
 
 // APIキーは返さない
 app.get('/api/ai/config', (req, res) => {
+  if (!aiAvailable()) return res.json({ available: false, configured: false, patterns: [], patternLimit: AI_PATTERN_LIMIT });
   const ai = getAiSettings();
-  res.json({ configured: Boolean(ai.apiKey), model: AI_MODEL, patterns: ai.patterns, patternLimit: AI_PATTERN_LIMIT });
+  res.json({ available: true, configured: Boolean(ai.apiKey), model: AI_MODEL, patterns: ai.patterns, patternLimit: AI_PATTERN_LIMIT });
 });
 
 app.post('/api/ai/config', (req, res) => {
+  if (!aiAvailable()) return aiOff(res);
   const { apiKey, patterns } = req.body || {};
   const config = loadConfig();
   if (!config.ai) config.ai = {};
@@ -2145,6 +2151,7 @@ app.post('/api/ai/config', (req, res) => {
 // 返信下書きの生成
 const { checkOwnName, nameLines } = require('./lib/ai-names');
 app.post('/api/ai/reply', async (req, res) => {
+  if (!aiAvailable()) return aiOff(res);
   const { original, patternId, instructions, senderName, signature, wantSubject, recipientLine } =
     req.body || {};
   const ai = getAiSettings();
@@ -2259,6 +2266,7 @@ app.post('/api/ai/reply', async (req, res) => {
 
 // 件名だけの提案(送信時に件名が空だったとき、本文から考えて人間に確認してもらう)
 app.post('/api/ai/subject', async (req, res) => {
+  if (!aiAvailable()) return aiOff(res);
   const { text, to } = req.body || {};
   const ai = getAiSettings();
   if (!ai.apiKey) return res.status(400).json({ error: 'Claude APIキーが未設定です', code: 'NO_API_KEY' });
@@ -4275,6 +4283,8 @@ const ORG_PRESETS = (() => {
   } catch {}
   return [];
 })();
+// どちらの版か(職員用のブランチには org-presets.json がある)
+const IS_STAFF_EDITION = fs.existsSync(path.join(__dirname, 'org-presets.json'));
 // 職員向けの説明書(これも職員用のブランチにだけある)
 const STAFF_MANUAL = path.join(__dirname, 'docs', 'staff-manual.pdf');
 app.get('/staff-manual.pdf', (req, res) => {
@@ -4287,10 +4297,9 @@ app.get('/api/config', (req, res) => {
   const config = loadConfig();
   res.json({
     orgPresets: ORG_PRESETS, // 「頭の部分とパスワードだけ」で設定できるドメイン
-    // どちらの版か(職員用のブランチには org-presets.json がある)。右下の版の表示に出す
-    edition: fs.existsSync(path.join(__dirname, 'org-presets.json')) ? 'staff' : 'main',
+    edition: IS_STAFF_EDITION ? 'staff' : 'main', // 右下の版の表示に出す
     // 版の番号に添える呼び名(org-presets.json の先頭の editionLabel。例: 「安藤病院職員用」)
-    editionLabel: fs.existsSync(path.join(__dirname, 'org-presets.json')) ? String(ORG_PRESETS[0]?.editionLabel || '職員用') : '',
+    editionLabel: IS_STAFF_EDITION ? String(ORG_PRESETS[0]?.editionLabel || '職員用') : '',
     orgManual: ORG_PRESETS.length > 0 && fs.existsSync(STAFF_MANUAL), // 職員向けの説明書があるか
     configured: config.accounts.length > 0,
     accounts: config.accounts.map(accountSummary),
