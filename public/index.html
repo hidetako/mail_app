@@ -59,7 +59,7 @@
     <button id="import-btn" class="tool" title="Gmail(Google コンタクト)のアドレス帳や、Thunderbird のアカウントとアドレス帳を取り込む">
       <span class="icon">📦</span>インポート
     </button>
-    <button id="ai-settings-btn" class="tool" title="Claude APIによる返信アシストの設定">
+    <button id="ai-settings-btn" class="tool ai-only" title="Claude APIによる返信アシストの設定">
       <span class="icon">✨</span>AI設定
     </button>
     <button id="spam-settings-btn" class="tool" title="迷惑メールにする差出人・ドメイン・件名の言葉を決める">
@@ -451,7 +451,7 @@
       <label>件名
         <input type="text" id="compose-subject" autocomplete="off" placeholder="件名を入力(空のまま送ると相手には「件名なし」で届きます)">
       </label>
-      <fieldset id="ai-panel">
+      <fieldset id="ai-panel" class="ai-only">
         <legend>✨ AI返信アシスト</legend>
         <div class="ai-pattern-bar">
           <div id="ai-patterns"></div>

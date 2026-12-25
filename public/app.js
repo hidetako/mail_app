@@ -4673,8 +4673,10 @@ async function reloadAiConfig() {
       state.aiPatternId = state.ai.patterns[0]?.id || null;
     }
   } catch {
-    state.ai = { configured: false, patterns: [] };
+    state.ai = { available: state.ai?.available, configured: false, patterns: [] };
   }
+  // AI を使わない版(職員用)では、AI のボタンと欄を出さない(分かるまでは隠しておく)
+  document.body.classList.toggle('ai-on', state.ai.available === true);
 }
 
 function renderAiPanel() {
