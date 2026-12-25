@@ -236,6 +236,8 @@ jobs:
         run: node test/mail-risk.js
       - name: 迷惑メールの設定(差出人・ドメイン・件名の言葉)の判断が正しく働く
         run: node test/spam-rules.js
+      - name: AI の文面で、自分の名前の漢字の間違いを見つけて直す
+        run: node test/ai-names.js
       - name: 起動しっぱなしでも新しい版を取り込んで立ち上げ直す
         run: node test/launcher-update.js
       - name: 通常の更新ができない PC でも、アプリ内の更新だけで入れ直せる(模擬)

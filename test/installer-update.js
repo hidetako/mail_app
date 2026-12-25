@@ -72,7 +72,7 @@ async function waitFor(fn, tries = 60, ms = 1000) {
   const installerUrl = `http://127.0.0.1:${REL_PORT}/latest/MailApp-Setup.exe`;
 
   console.log('== 部品: 版の比較・情報の読み取り・中身の確認 ==');
-  assert(inst.compareVersions('1.14.62', '1.14.9') > 0 && inst.compareVersions('1.14.62', '1.14.62') === 0 && inst.compareVersions('0.0.1', '1.0.0') < 0, '版は数字として比べる(1.14.62 は 1.14.9 より新しい)');
+  assert(inst.compareVersions('1.14.62', '1.14.9') > 0 && inst.compareVersions('1.14.100', '1.14.99') > 0 && inst.compareVersions('1.14.62', '1.14.62') === 0 && inst.compareVersions('0.0.1', '1.0.0') < 0, '版は数字として比べる(1.14.62 は 1.14.9 より新しい)');
   const m = await inst.readManifest(manifestUrl);
   assert(m.version === realVersion && m.sha256 === release.manifest.sha256, '転送をたどってインストーラーの情報(版・SHA-256)を読める');
   let badManifest = '';

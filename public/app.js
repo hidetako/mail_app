@@ -4712,6 +4712,7 @@ $('#ai-generate-btn').onclick = async () => {
         patternId: state.aiPatternId,
         instructions: $('#ai-instructions').value.trim(),
         senderName: fromAcc?.name || '',
+        signature: signatureOf($('#compose-from').value), // (名前を正しい漢字で書かせるため。電話・住所などの行は本体側で除く)
         original: state.replyContext,
         wantSubject,
         recipientLine: state.replyContext ? replyGreeting(state.replyContext.from) : '',
@@ -4728,7 +4729,16 @@ $('#ai-generate-btn').onclick = async () => {
       text += `\n\n----- 元のメッセージ -----\n${state.replyContext.text}`;
     }
     $('#compose-text').value = text;
-    toast(`「${r.pattern}」の下書きを生成しました。内容を確認・編集して送信してください`);
+    if (r.nameDoubtful?.length) {
+      // (送る前に気づけるよう、消えない場所にも出す)
+      errEl.textContent = `⚠️ 本文の「${r.nameDoubtful.join('」「')}」は、登録してあるお名前と違います。ご自分の名前なら直してください`;
+    }
+    toast(
+      r.nameFixed?.length
+        ? `下書きを生成しました。名前の漢字が「${r.nameFixed[0].from}」になっていたので「${r.nameFixed[0].to}」に直しました`
+        : `「${r.pattern}」の下書きを生成しました。内容を確認・編集して送信してください`,
+      r.nameFixed?.length ? { ms: 8000 } : {}
+    );
   } catch (err) {
     errEl.textContent = err.message;
   } finally {

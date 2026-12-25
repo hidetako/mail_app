@@ -2057,7 +2057,17 @@ function importContacts(parsedContacts, stats = {}) {
 
 // ---- AI 返信アシスト (Claude API) ----
 
-const AI_MODEL = 'claude-opus-4-8';
+const AI_MODEL = 'claude-opus-5-6';
+// このモデルは必ず考えてから書く。考える分も max_tokens に数えられるので、上限は書く長さより広く取る。
+// 安全判定で断られたときは、同じ依頼の中で別のモデルが引き継ぐ(fallbacks)
+const askClaude = (client, { effort, ...body }) =>
+  client.beta.messages.create({
+    model: AI_MODEL,
+    output_config: { effort },
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    ...body,
+  });
 const AI_PATTERN_LIMIT = 3; // 返信パターンは 3 種類まで(名前と指示文は自由に変更できる)
 
 // 初期の返信パターン(あくまで初期値。名前・指示文ともAI設定画面で自由に編集・追加・削除できる)
@@ -2133,8 +2143,9 @@ app.post('/api/ai/config', (req, res) => {
 });
 
 // 返信下書きの生成
+const { checkOwnName, nameLines } = require('./lib/ai-names');
 app.post('/api/ai/reply', async (req, res) => {
-  const { original, patternId, instructions, senderName, wantSubject, recipientLine } =
+  const { original, patternId, instructions, senderName, signature, wantSubject, recipientLine } =
     req.body || {};
   const ai = getAiSettings();
   if (!ai.apiKey) {
@@ -2149,7 +2160,16 @@ app.post('/api/ai/reply', async (req, res) => {
     wantSubject
       ? '出力の1行目は「件名: 〜」として簡潔な件名(20文字前後)を書き、空行を1つ挟んでから本文を書いてください。それ以外の前置き・説明・記号による装飾は一切含めないでください。'
       : '出力はメール本文のみとし、件名・前置き・説明・記号による装飾は一切含めないでください。',
-    '差出人は「' + (senderName || '') + '」です。末尾は「よろしくお願いいたします。」等の簡単な結びで終えてください。',
+    '差出人(メールを書く本人)のアカウントの表示名は「' + (senderName || '') + '」です。末尾は「よろしくお願いいたします。」等の簡単な結びで終えてください。',
+    nameLines(signature).length ? '差出人の署名にある名前・所属: 「' + nameLines(signature).join(' / ') + '」' : '',
+    '',
+    '## 名前の書き方(必ず守ること)',
+    '- 差出人の名前や所属を本文に書くときは、上の表示名か署名にある文字を、一字一句そのまま写す。',
+    '  読みが同じ別の漢字にしない。メールアドレスやローマ字・読みから漢字を推測しない。',
+    '- 氏名が上に書かれていなければ、氏名は書かない(分かっている姓や所属だけにする)。',
+    '- 元のメールの中で差出人の名前が違う字で書かれていても、上の表記を使う。',
+    '- 相手やほかの人の名前・組織名も、元のメール・宛名・追加指示にある文字をそのまま写す。',
+    '',
     recipientLine
       ? '本文の書き出しは宛名「' + recipientLine + '」をそのまま書き、その後に挨拶を続けてください。'
       : '',
@@ -2188,14 +2208,18 @@ app.post('/api/ai/reply', async (req, res) => {
 
   const client = new Anthropic({ apiKey: ai.apiKey });
   try {
-    const response = await client.messages.create({
-      model: AI_MODEL,
-      max_tokens: 4096,
+    const response = await askClaude(client, {
+      effort: 'medium',
+      max_tokens: 16000,
       system,
       messages: [{ role: 'user', content: userContent }],
     });
     if (response.stop_reason === 'refusal') {
       return res.status(400).json({ error: 'AIがこの内容の生成を拒否しました' });
+    }
+    // 途中で切れた文面を、書き終わったものとして渡さない
+    if (response.stop_reason === 'max_tokens') {
+      return res.status(502).json({ error: '文章が長くなりすぎて途中で切れました。追加の指示で短くするよう伝えて、もう一度お試しください' });
     }
     let draft = response.content
       .filter((b) => b.type === 'text')
@@ -2212,7 +2236,13 @@ app.post('/api/ai/reply', async (req, res) => {
         draft = draft.slice(m[0].length).trim();
       }
     }
-    res.json({ draft, subject, pattern: pattern.label });
+    // 自分の名前が、読みの同じ別の漢字などになっていないかを確かめる
+    const names = checkOwnName(draft, {
+      senderName,
+      signature,
+      source: [original?.from, original?.subject, original?.text, instructions, recipientLine].filter(Boolean).join('\n'),
+    });
+    res.json({ draft: names.draft, subject, pattern: pattern.label, nameFixed: names.fixed, nameDoubtful: names.doubtful });
   } catch (err) {
     if (err instanceof Anthropic.AuthenticationError) {
       return res.status(400).json({ error: 'Claude APIキーが無効です。「AI設定」を確認してください' });
@@ -2235,9 +2265,9 @@ app.post('/api/ai/subject', async (req, res) => {
   if (!String(text || '').trim()) return res.status(400).json({ error: '本文がありません' });
   const client = new Anthropic({ apiKey: ai.apiKey });
   try {
-    const response = await client.messages.create({
-      model: AI_MODEL,
-      max_tokens: 100,
+    const response = await askClaude(client, {
+      effort: 'low',
+      max_tokens: 4000,
       system:
         'あなたは日本語のメールの件名を考えるアシスタントです。' +
         '与えられた本文にふさわしい簡潔な件名(20文字前後)を、件名だけを1行で出力してください。' +
