@@ -37,15 +37,20 @@ async function sampleMails() {
     { from: '"システム担当" <system@ando-hp.com>', subject: 'メールアプリの使い方(説明書)', at: now - 0.4 * H,
       text: '職員各位\n\nお疲れ様です。\n新しいメールアプリの説明書をお配りしています。\n分からないことがあれば、いつでも声をかけてください。' },
   ];
-  const out = [];
-  for (const [i, d] of defs.entries()) {
-    const raw = await new MailComposer({
-      from: d.from, to: `${LOCAL}@${ORG.domain}`, subject: d.subject, text: d.text, date: new Date(d.at), attachments: d.attachments || [],
-      messageId: `<manual-${i}@ando-hp.com>`,
-    }).compile().build();
-    out.push({ uid: `manual-${i}`, raw: raw.toString('utf8').replace(/\r?\n/g, '\r\n').replace(/\r\n\./g, '\r\n..') });
-  }
-  return out;
+  return Promise.all(defs.map((d, i) => buildMail(d, i)));
+}
+// 「迷惑メールが届いたら」のページで使う 1 通(ふだんの画面の写真には写らないよう、後から届かせる)
+const JUNK = { name: 'お得情報センター', address: 'info@otoku-news.example' };
+const junkMail = () =>
+  buildMail({ from: `"${JUNK.name}" <${JUNK.address}>`, subject: '【本日限り】特別ご優待のお知らせ', at: Date.now() - 60 * 1000,
+    text: 'おめでとうございます!\n\nあなたは特別ご優待の対象に選ばれました。\n本日中にお申し込みください。' }, 'junk');
+
+async function buildMail(d, i) {
+  const raw = await new MailComposer({
+    from: d.from, to: `${LOCAL}@${ORG.domain}`, subject: d.subject, text: d.text, date: new Date(d.at), attachments: d.attachments || [],
+    messageId: `<manual-${i}@ando-hp.com>`,
+  }).compile().build();
+  return { uid: `manual-${i}`, raw: raw.toString('utf8').replace(/\r?\n/g, '\r\n').replace(/\r\n\./g, '\r\n..') };
 }
 
 // ---- 見本用のメールサーバー(POP3) ----
@@ -239,6 +244,38 @@ function manualHtml(img, version) {
     <tr><th><span class="num">5</span>送信</th><td>押すと送信されます。同じメールを二重に送ってしまうことはありません。</td></tr>
   </table>
   <p class="small">書きかけで窓を閉じても、内容は「下書き」に自動で残ります。左の「下書き」から開いて続きを書けます。</p>
+  </div>
+
+  <div class="page">
+  <h2>迷惑メールが届いたら</h2>
+  <p>いらない広告やあやしいメールは「迷惑メール」へ移せます。同じ差出人の次のメールも、自動でそこへ入ります。</p>
+  <h3>迷惑メールにする</h3>
+  <figure><img src="${img.junkMail}"></figure>
+  <div class="two">
+    <div>
+      <ol>
+        <li>そのメールを開いて、<b>「🚫 迷惑メール」</b>(上の写真の赤い枠)を押します。</li>
+        <li>これからの扱いを選びます。ふつうは、<b>はじめに選ばれているまま</b>で大丈夫です。</li>
+        <li><b>「迷惑メールにする」</b>を押します。</li>
+      </ol>
+      <table>
+        <tr><th><span class="num">1</span></th><td>この差出人のメールを、今後もすべて。</td></tr>
+        <tr><th><span class="num">2</span></th><td>@ より後ろが同じ差出人を、今後もすべて。必要な相手がいないときだけ選びます。</td></tr>
+        <tr><th><span class="num">3</span></th><td>このメールだけ。次からは受信トレイに入ります。</td></tr>
+      </table>
+    </div>
+    <div><figure><img src="${img.junkDialog}"><figcaption>これからの扱いを選ぶ画面</figcaption></figure></div>
+  </div>
+  <h3>まちがえて入れたとき・必要なメールが入っていたとき</h3>
+  <p>左の <b>「迷惑メール」</b>を押してそのメールを開き、<b>「✅ 迷惑メールではない」</b>を押します。受信トレイに戻り、その差出人は今後、迷惑メールになりません。</p>
+  <figure><img src="${img.junkBack}"></figure>
+  <p>登録した差出人の一覧は、画面の右上の <b>「🚫 迷惑メール」</b>で見られます。足したり消したりもできます。</p>
+  <div class="warn"><b>あやしいメールは、リンクや添付ファイルを開かないでください。</b>
+  開いてしまったとき、パスワードを入れてしまったときは、すぐに担当者へ知らせてください。
+  「迷惑メール」に移しても、メールは消えません。必要なメールが入っていないか、ときどき見てください。</div>
+  </div>
+
+  <div class="page">
 
   <h2>知っておくと安心なこと</h2>
   <ul>
@@ -254,7 +291,7 @@ function manualHtml(img, version) {
     <tr><th>こんなとき</th><th>こうします</th></tr>
     <tr><td>画面の上に「⚠️ … に接続できません」と出る</td><td>インターネットにつながっているか確かめます。「対処を見る」を押すと、原因と直し方が表示されます。しばらくして自動で消えれば問題ありません。</td></tr>
     <tr><td>パスワードが変わった・分からなくなった</td><td>担当者に確認し、右上の「⚙️ アカウント設定」で自分のアドレスを選んで、新しいパスワードを入れて「接続して保存」を押します。</td></tr>
-    <tr><td>メールが届かない気がする</td><td>左上の「受信」を押します。迷惑メールとして止められていないか、担当者にも確認してください。</td></tr>
+    <tr><td>メールが届かない気がする</td><td>左上の「受信」を押します。左の「迷惑メール」に入っていないかも見てください。どちらにも無いときは、担当者に確認してください。</td></tr>
     <tr><td>アプリが開かない</td><td>パソコンを再起動してから、もう一度アイコンを押します。</td></tr>
     <tr><td>この説明書をもう一度見たい</td><td>右上の「⚙️ アカウント設定」を押すと出る「📖 説明書(PDF)」から開けます。</td></tr>
   </table>
@@ -312,6 +349,48 @@ function manualHtml(img, version) {
     ]);
     img.main = await shot(page);
     await unmark(page);
+    // 迷惑メールのページの写真
+    mails.push(await junkMail());
+    await page.click('#refresh-btn');
+    await page.waitForSelector('#list-items tr:has-text("本日限り")', { timeout: 30000 });
+    await page.click('#list-items tr:has-text("本日限り")');
+    await page.waitForSelector('#junk-btn');
+    await page.mouse.move(600, 690);
+    await sleep(500);
+    // 開いているメールの頭(件名からボタンの並びまで)だけを撮る。押すボタンに赤い枠を付ける
+    const junkButtonShot = async () => {
+      await mark(page, [{ sel: '#junk-btn', n: '' }]);
+      await page.evaluate(() => document.querySelectorAll('.manual-mark:nth-last-child(1)').forEach((el) => el.remove()));
+      const b = await (await page.$('#junk-btn')).boundingBox();
+      const left = 218;
+      const image = await shot(page, { x: left, y: b.y - 88, width: page.viewportSize().width - left, height: 88 + b.height + 12 });
+      await unmark(page);
+      return image;
+    };
+    img.junkMail = await junkButtonShot();
+    await page.click('#junk-btn');
+    await page.waitForSelector('#junk-dialog[open]');
+    await sleep(200);
+    await mark(page, [
+      { sel: '#junk-choices label:nth-of-type(1) input', n: 1, dx: -14, dy: 6 },
+      { sel: '#junk-choices label:nth-of-type(2) input', n: 2, dx: -14, dy: 6 },
+      { sel: '#junk-choices label:nth-of-type(3) input', n: 3, dx: -14, dy: 6 },
+    ]);
+    // 丸い選択ボタンが見えるように、枠は外して番号だけ残す
+    await page.evaluate(() => document.querySelectorAll('.manual-mark').forEach((el) => !el.textContent && el.remove()));
+    img.junkDialog = await dialogShot(page, '#junk-dialog');
+    await unmark(page);
+    await page.click('#junk-confirm');
+    await page.waitForFunction(() => !document.querySelector('#junk-dialog[open]') && ![...document.querySelectorAll('#list-items tr')].some((r) => r.textContent.includes('本日限り')), null, { timeout: 30000 });
+    await page.click('#folder-pane :text("迷惑メール")');
+    await page.waitForSelector('#list-items tr:has-text("本日限り")', { timeout: 30000 });
+    await page.click('#list-items tr:has-text("本日限り")');
+    await page.waitForSelector('#junk-btn:has-text("迷惑メールではない")');
+    await page.setViewportSize({ width: 1260, height: 700 }); // (ボタンの並びが 1 行に収まる幅)
+    await page.mouse.move(600, 690);
+    await sleep(500);
+    img.junkBack = await junkButtonShot();
+    await page.setViewportSize({ width: 1180, height: 700 });
     // メールを書く窓(別ウィンドウ)
     const [cw] = await Promise.all([ctx.waitForEvent('page'), page.click('#compose-btn')]);
     await cw.waitForSelector('#compose-dialog[open]');
