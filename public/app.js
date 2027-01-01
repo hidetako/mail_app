@@ -1089,6 +1089,59 @@ function mailRiskOf(msg) {
 }
 const RISK_ALWAYS_SHOWN = new Set(['dmarc-fail', 'spf-fail']);
 
+// この差出人のメールでは、注意(黄色)を今後出さない(この PC の設定)
+function trustRiskSender(msg) {
+  const sender = extractEmail(msg.from).toLowerCase();
+  state.ui.riskTrusted = [...new Set([...(state.ui.riskTrusted || []), sender])].slice(-500);
+  saveUi();
+  delete msg._risk;
+}
+
+// 答えを選んでもらう窓。ブラウザの確認の窓は「OK」「キャンセル」しか出せず、何が起こるのか分かりにくいため、
+// ボタンに「開く」「開かない」のように書く。最初に選ばれているのは「しない」方(Enter や Esc で進んでしまわないように)。
+// opts: { title, lines: [文], reasons: [理由], yes, no, danger: 危険(赤)か, check: チェック欄の文(省くと出さない) }
+// 戻り値: { ok: yes を押したか, checked: チェックを入れて yes を押したか }
+let askQueue = Promise.resolve();
+function askDialog(opts) {
+  const show = () =>
+    new Promise((resolve) => {
+      const dlg = $('#ask-dialog');
+      const yes = $('#ask-yes');
+      const no = $('#ask-no');
+      $('#ask-title').textContent = opts.title;
+      const fill = (el, tag, texts) => {
+        el.innerHTML = '';
+        for (const t of texts || []) {
+          const row = document.createElement(tag);
+          row.textContent = t;
+          el.appendChild(row);
+        }
+        el.hidden = !el.children.length;
+      };
+      fill($('#ask-lines'), 'p', opts.lines);
+      fill($('#ask-reasons'), 'li', opts.reasons);
+      $('#ask-check').checked = false;
+      $('#ask-check-row').hidden = !opts.check;
+      $('#ask-check-label').textContent = opts.check || '';
+      yes.textContent = opts.yes;
+      no.textContent = opts.no;
+      yes.className = opts.danger ? 'danger' : 'primary';
+      let ok = false;
+      yes.onclick = () => {
+        ok = true;
+        dlg.close();
+      };
+      no.onclick = () => dlg.close();
+      dlg.onclose = () => resolve({ ok, checked: ok && Boolean(opts.check) && $('#ask-check').checked });
+      dlg.showModal();
+      no.focus();
+    });
+  // (続けて 2 つ出そうとしたときは、前のものに答えてから次を出す)
+  const answer = askQueue.then(show);
+  askQueue = answer.catch(() => {});
+  return answer;
+}
+
 // メールの上に、注意の帯を出す(問題が無ければ何も出さない)。
 // rerender: 「この差出人では出さない」を押した後に、本文を描き直す処理
 function renderRiskBanner(el, msg, rerender) {
@@ -1122,11 +1175,15 @@ function renderRiskBanner(el, msg, rerender) {
     btn.className = 'risk-trust-btn';
     btn.textContent = `${sender} からのメールでは、この注意を出さない`;
     btn.title = 'よく知っている相手のメールで毎回出るときに。危険(赤)の知らせと、差出人を確認できないという注意は、これを押しても出ます';
-    btn.onclick = () => {
-      if (!confirm(`${sender} からのメールでは、今後この注意を出しません。\n\nよく知っている相手で、このメールにも心当たりがある場合だけ押してください。よろしいですか?`)) return;
-      state.ui.riskTrusted = [...new Set([...(state.ui.riskTrusted || []), sender])].slice(-500);
-      saveUi();
-      delete msg._risk;
+    btn.onclick = async () => {
+      const ans = await askDialog({
+        title: 'この相手のメールでは、今後この注意を出しませんか?',
+        lines: [`相手: ${sender}`, 'よく知っている相手で、このメールにも心当たりがある場合だけにしてください。'],
+        yes: '今後は出さない',
+        no: 'やめる',
+      });
+      if (!ans.ok) return;
+      trustRiskSender(msg);
       renderRiskBanner(el, msg, rerender);
       if (rerender) rerender();
     };
@@ -1135,9 +1192,9 @@ function renderRiskBanner(el, msg, rerender) {
 }
 
 // リンクを開く(mailto はこのアプリの作成画面で開く)。
-// ctx: { text: メールに表示されていた文字, risk: そのメールの見分けの結果 }
+// ctx: { text: メールに表示されていた文字, risk: そのメールの見分けの結果, msg: そのメール, banner: 注意の帯の要素 }
 // 行き先に問題があるリンクと、注意の出ているメールのリンクは、本当の行き先を見せて確かめてから開く
-function openLink(href, ctx = {}) {
+async function openLink(href, ctx = {}) {
   if (/^mailto:/i.test(href)) {
     const to = decodeURIComponent(href.slice(7).split('?')[0]);
     openCompose({ to });
@@ -1157,13 +1214,30 @@ function openLink(href, ctx = {}) {
     try {
       host = new URL(href).hostname;
     } catch {}
-    const lines = ['このリンクを開きますか?', '', `行き先: ${host || href}`];
-    if (found?.shown) lines.push(`(メールの表示: ${found.shown})`);
-    lines.push('');
-    if (found) lines.push(`⚠ ${found.text}`);
-    else lines.push('⚠ このメールには注意が出ています。');
-    lines.push('心当たりがなければ開かないでください。');
-    if (!confirm(lines.join('\n'))) return;
+    const lines = [`行き先: ${host || href}`];
+    if (found?.shown) lines.push(`メールの表示: ${found.shown}`);
+    lines.push('心当たりがなければ、開かないでください。');
+    // リンクそのものに問題が無ければ、メールに注意が出ている理由を見せる
+    const risk = ctx.risk || { level: '', reasons: [] };
+    const reasons = found ? [found.text] : risk.reasons.slice(0, 3).map((r) => r.text);
+    if (!found && reasons.length) lines.push('このメールに注意が出ている理由:');
+    // よく知っている相手なら、ここから「今後は確かめない」にもできる(帯のボタンと同じ設定。押しても確認が残る場合は出さない)
+    const canTrust = !found && Boolean(ctx.msg) && risk.canTrust && !risk.reasons.some((r) => RISK_ALWAYS_SHOWN.has(r.code));
+    const ans = await askDialog({
+      title: 'このリンクを開きますか?',
+      lines,
+      reasons,
+      yes: '開く',
+      no: '開かない',
+      danger: risk.level === 'danger' || found?.level === 'danger',
+      check: canTrust ? `今後、${extractEmail(ctx.msg.from).toLowerCase()} からのメールでは、この注意を出さない` : '',
+    });
+    if (!ans.ok) return;
+    if (ans.checked) {
+      trustRiskSender(ctx.msg);
+      Object.assign(risk, mailRiskOf(ctx.msg)); // いま表示している本文のリンクにも、すぐ効くように
+      renderRiskBanner(ctx.banner, ctx.msg);
+    }
   }
   window.open(href, '_blank', 'noopener');
 }
@@ -1185,7 +1259,7 @@ function linkifyInto(container, text, ctx = {}) {
       a.rel = 'noopener noreferrer';
       a.onclick = (e) => {
         e.preventDefault(); // 行き先を確かめてから開く(問題が無ければ、そのまま開く)
-        openLink(url, { text: url, risk: ctx.risk });
+        openLink(url, { ...ctx, text: url });
       };
       container.appendChild(a);
       if (tail) container.appendChild(document.createTextNode(tail));
@@ -1217,6 +1291,13 @@ function withRemoteBlocked(html) {
 // 本文表示。HTMLメールは確認してから表示(「常にHTMLで表示」も選べる)
 function renderMailBody(container, msg) {
   const risk = mailRiskOf(msg);
+  const linkCtx = {
+    risk,
+    msg,
+    get banner() {
+      return container.parentElement?.querySelector('.mail-risk');
+    },
+  };
   // 注意の出ているメールは、外部の画像などを読み込まない(開いたことが相手に伝わる・偽の画面を見せられる、を防ぐ)
   const showHtml = (blockRemote = Boolean(risk.level)) => {
     container.innerHTML = '';
@@ -1260,7 +1341,7 @@ function renderMailBody(container, msg) {
           const a = e.target.closest && e.target.closest('a[href], area[href]');
           if (!a) return;
           e.preventDefault();
-          openLink(a.getAttribute('href') || '', { text: a.textContent || '', risk });
+          openLink(a.getAttribute('href') || '', { ...linkCtx, text: a.textContent || '' });
         });
       } catch {}
       setTimeout(fit, 300);
@@ -1269,7 +1350,7 @@ function renderMailBody(container, msg) {
     container.appendChild(iframe);
   };
   if (!msg.html) {
-    linkifyInto(container, msg.text, { risk }); // URL・メールアドレスをリンク化
+    linkifyInto(container, msg.text, linkCtx); // URL・メールアドレスをリンク化
     return;
   }
   // 注意の出ているメールは、「常にHTMLで表示」でも、まず文字だけで見せる
@@ -1343,18 +1424,17 @@ function progressText(received, total) {
 //  「download」という拡張子なしのファイルになってしまうため)
 // 危険な種類のファイルは、保存する前に確かめる。名前と種類で分かるものは取得の前に、
 // 中身を見ないと分からないもの(名前を偽ったプログラム・ZIP の中身・パスワード付き ZIP)は取得の後に
-function confirmRiskySave(found) {
+async function confirmRiskySave(found) {
   if (!found) return true;
-  return confirm(
-    [
-      found.level === 'danger' ? '🚨 危険な可能性が高いファイルです' : '⚠️ 注意が必要なファイルです',
-      '',
-      found.text,
-      '',
-      '送り主に電話などで確かめるまで、保存しないことをおすすめします。',
-      'それでも保存しますか?',
-    ].join('\n')
-  );
+  const ans = await askDialog({
+    title: found.level === 'danger' ? '🚨 危険な可能性が高いファイルです' : '⚠️ 注意が必要なファイルです',
+    lines: ['送り主に電話などで確かめるまで、保存しないことをおすすめします。それでも保存しますか?'],
+    reasons: [found.text],
+    yes: '保存する',
+    no: '保存しない',
+    danger: found.level === 'danger',
+  });
+  return ans.ok;
 }
 async function saveAttachment(url, filename, statusEl, opts = {}) {
   if (statusEl && statusEl.dataset.busy) return; // 二重クリック防止
@@ -1362,7 +1442,7 @@ async function saveAttachment(url, filename, statusEl, opts = {}) {
   try {
     if (!named && !opts.skipNameCheck) named = MailRisk.checkAttachment({ filename, contentType: opts.contentType });
   } catch {}
-  if (!confirmRiskySave(named)) {
+  if (!(await confirmRiskySave(named))) {
     if (statusEl) {
       statusEl.textContent = ' 保存をやめました';
       setTimeout(() => (statusEl.textContent = ''), 4000);
@@ -1384,7 +1464,7 @@ async function saveAttachment(url, filename, statusEl, opts = {}) {
         const part = blob.size <= 64 * 1024 * 1024 ? blob : blob.slice(0, 4096);
         inside = MailRisk.checkAttachmentBytes(new Uint8Array(await part.arrayBuffer()), filename);
       } catch {}
-      if (!confirmRiskySave(inside)) {
+      if (!(await confirmRiskySave(inside))) {
         if (statusEl) statusEl.textContent = ' 保存をやめました';
         return;
       }
