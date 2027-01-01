@@ -7964,7 +7964,7 @@ async function imapCheck(fn) {
             'MIME-Version: 1.0',
             'Content-Type: text/html; charset=utf-8',
             '',
-            '<html><body><p>新商品のお知らせ <a id="trk" href="https://click.mailer-example.net/c/123">https://www.shop-example.com/new</a></p></body></html>',
+            '<html><body><p>新商品のお知らせ <a id="trk" href="https://click.mailer-example.net/c/123">https://www.shop-example.com/new</a> <a id="plain" href="https://click.mailer-example.net/c/456">詳しくはこちら</a></p></body></html>',
           ].join('\r\n'));
           // D: 自分たちと同じドメインを名乗り、受信サーバーが確認できていないメール
           await client.append('INBOX', [
@@ -7983,10 +7983,11 @@ async function imapCheck(fn) {
         assert(/helper\.bank@gmail\.com/.test(msgA.replyTo || '') && /^mx\.test\.example;/.test(msgA.authResults || '') && !/forged/.test(msgA.authResults || ''),
           `本体は返信先と、いちばん上の「差出人の確認の結果」だけを画面へ渡す (実際: ${msgA.replyTo} / ${String(msgA.authResults).slice(0, 40)})`);
 
-        // 画面: 確認の窓(confirm)と、新しいタブ(window.open)を記録に置き換える
+        // 画面: 確認の窓(askDialog)と、新しいタブ(window.open)を記録に置き換える(本物の確認の窓は E の中で試す)
         await page.evaluate(() => {
-          window.__c108 = { confirms: [], opens: [], answer: false, origConfirm: window.confirm, origOpen: window.open, origAlways: state.ui.alwaysHtml };
-          window.confirm = (m) => (window.__c108.confirms.push(String(m)), window.__c108.answer);
+          window.__c108 = { confirms: [], opens: [], answer: false, origAsk: window.askDialog, origOpen: window.open, origAlways: state.ui.alwaysHtml };
+          window.__c108.fake = async (o) => (window.__c108.confirms.push([o.title, ...(o.lines || []), ...(o.reasons || [])].join('\n')), { ok: window.__c108.answer, checked: false });
+          window.askDialog = window.__c108.fake;
           window.open = (u) => (window.__c108.opens.push(String(u)), null);
           state.ui.alwaysHtml = true; // 「常にHTMLで表示」にしてあっても、注意の出るメールは文字から見せる
         });
@@ -8115,6 +8116,47 @@ async function imapCheck(fn) {
         await openBySubject('108 newsletter');
         const warnE = await page.evaluate(() => ({ cls: document.querySelector('#preview-pane .mail-risk').className, btn: document.querySelector('#preview-pane .risk-trust-btn')?.textContent || '', textFirst: Boolean(document.querySelector('#preview-pane .show-html-btn')) }));
         assert(/risk-warn/.test(warnE.cls) && /news@shop-example\.com からのメールでは/.test(warnE.btn) && warnE.textFirst, `表示と行き先の違うリンクだけのメールは「注意」。相手を指定して出さないようにするボタンが付く (実際: ${warnE.cls} / ${warnE.btn})`);
+        // 本物の確認の窓: 「開く」「開かない」と書いたボタンで選ぶ
+        await page.evaluate(() => { window.askDialog = window.__c108.origAsk; });
+        await answer(false);
+        await page.click('#preview-pane .show-html-btn');
+        const plainE = page.frameLocator('#preview-pane .mail-body iframe').locator('#plain');
+        await plainE.click();
+        await page.waitForSelector('#ask-dialog[open]');
+        const askE = await page.evaluate(() => ({
+          buttons: [...document.querySelectorAll('#ask-dialog .dialog-actions button')].map((b) => b.textContent),
+          focus: document.activeElement?.id,
+          text: document.querySelector('#ask-dialog').innerText,
+          check: document.querySelector('#ask-check-row').checkVisibility(),
+        }));
+        assert(askE.buttons.join(',') === '開かない,開く' && askE.focus === 'ask-no', `リンクの確認は「開く」「開かない」のボタンで選ぶ。はじめは「開かない」が選ばれている (実際: ${askE.buttons} / ${askE.focus})`);
+        assert(/行き先: click\.mailer-example\.net/.test(askE.text) && /表示は「www\.shop-example\.com」/.test(askE.text) && askE.check && /news@shop-example\.com/.test(askE.text), `行き先と、注意が出ている理由を見せる。この相手では今後出さないことも選べる (実際: ${askE.text.replace(/\n+/g, ' / ')})`);
+        await page.screenshot({ path: path.join(SHOT_DIR, '108-ask-link.png') });
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('#ask-dialog:not([open])', { state: 'attached' });
+        await plainE.click();
+        await page.click('#ask-no');
+        await page.waitForTimeout(100);
+        assert((await c108()).opens.length === 0, '「開かない」と Esc では開かない');
+        await plainE.click();
+        await page.click('#ask-yes');
+        await page.waitForTimeout(100);
+        rec = await c108();
+        assert(rec.opens.join() === 'https://click.mailer-example.net/c/456' && (await page.$('#preview-pane .risk-trust-btn')), '「開く」を押すと開く(チェックを入れなければ、注意はそのまま)');
+        await plainE.click();
+        await page.check('#ask-check');
+        await page.click('#ask-yes');
+        await page.waitForTimeout(100);
+        await plainE.click();
+        await page.waitForTimeout(100);
+        const trustedE = await page.evaluate(() => ({ open: document.querySelector('#ask-dialog').open, banner: document.querySelector('#preview-pane .mail-risk').textContent, trusted: (state.ui.riskTrusted || []).join(',') }));
+        rec = await c108();
+        assert(!trustedE.open && trustedE.banner === '' && trustedE.trusted === 'news@shop-example.com' && rec.opens.length === 3, `「今後は出さない」にチェックして開くと、帯が消え、次からは確かめずに開く (実際: ${JSON.stringify(trustedE)} / ${rec.opens.length} 回)`);
+        // 元に戻して、帯のボタンからも試す
+        await page.evaluate(() => { state.ui.riskTrusted = []; saveUi(); window.askDialog = window.__c108.fake; });
+        await openBySubject('108 clean');
+        await openBySubject('108 newsletter');
+        await page.waitForSelector('#preview-pane .risk-trust-btn', { timeout: 5000 });
         await answer(true);
         await page.click('#preview-pane .risk-trust-btn');
         await page.waitForFunction(() => document.querySelector('#preview-pane .mail-risk')?.textContent === '', null, { timeout: 5000 }).catch(() => {});
@@ -8137,7 +8179,7 @@ async function imapCheck(fn) {
       } finally {
         await page.evaluate(() => {
           if (!window.__c108) return;
-          window.confirm = window.__c108.origConfirm;
+          window.askDialog = window.__c108.origAsk;
           window.open = window.__c108.origOpen;
           state.ui.alwaysHtml = window.__c108.origAlways;
         }).catch(() => {});

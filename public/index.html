@@ -611,6 +611,18 @@
     </div>
   </dialog>
 
+  <!-- 答えを選んでもらう窓(リンクを開く前・危険な添付を保存する前など。文とボタンは askDialog が入れる) -->
+  <dialog id="ask-dialog" aria-labelledby="ask-title">
+    <h2 id="ask-title"></h2>
+    <div id="ask-lines"></div>
+    <ul id="ask-reasons" class="hint"></ul>
+    <label class="junk-choice" id="ask-check-row"><input type="checkbox" id="ask-check"> <span id="ask-check-label"></span></label>
+    <div class="dialog-actions">
+      <button type="button" id="ask-no"></button>
+      <button type="button" id="ask-yes"></button>
+    </div>
+  </dialog>
+
   <!-- メール移動ダイアログ -->
   <dialog id="move-dialog">
     <h2>📁 メールの移動</h2>

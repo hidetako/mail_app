@@ -510,6 +510,10 @@ body.dark #ctx-menu { background: #2c2c34; }
 .spam-auto input, .junk-choice input { width: auto !important; margin: 3px 0 0 !important; flex: none; }
 .junk-choice { padding: 6px 0; overflow-wrap: anywhere; }
 .junk-choice[hidden] { display: none !important; }
+#ask-dialog { width: 460px; }
+#ask-lines p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#ask-reasons { margin: 4px 0 10px; padding-left: 26px; overflow-wrap: anywhere; }
+#ask-dialog .dialog-actions button { min-width: 96px; padding: 8px 16px; font-size: 14px; justify-content: center; text-align: center; }
 .spam-add { display: flex; gap: 8px; }
 .spam-add input { flex: 1; min-width: 0; margin-top: 0; }
 .spam-add button { flex: none; }
